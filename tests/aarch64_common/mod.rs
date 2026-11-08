@@ -11,6 +11,11 @@ use std::path::Path;
 use capstone::prelude::*;
 use truant::{RewriteConfig, RewriteResult, rewrite};
 
+/// A small AArch64 interpreter and fake kernel, for tests that have to run generated code.
+pub mod emu;
+/// A persistent-mode target program and a stand-in for afl-fuzz.
+pub mod target;
+
 /// Where the synthetic executable's first `PT_LOAD` segment starts.
 pub const BASE_VA: u64 = 0x40_0000;
 /// File offset (and offset from `BASE_VA`) of `.text` in the synthetic executable.
@@ -81,6 +86,16 @@ fn put64(v: &mut Vec<u8>, x: u64) {
 /// The file has the sections `.text`, `.symtab`, `.strtab`, `.shstrtab`, one `PT_LOAD`
 /// (read + execute) and a `PT_NOTE`, which the rewrite turns into the segment it adds.
 pub fn build_elf(text: &[u8], entry: u64, symbols: &[Sym]) -> Vec<u8> {
+    build_elf_with_data(text, entry, symbols, &[])
+}
+
+/// Where [`build_elf_with_data`] loads its data segment (read + write, 4 KiB long).
+pub const DATA_VA: u64 = 0x60_0000;
+
+/// [`build_elf`] plus, when `data` is not empty, a second `PT_LOAD` (read + write) at
+/// [`DATA_VA`] holding `data` and zeroes up to 4 KiB.
+pub fn build_elf_with_data(text: &[u8], entry: u64, symbols: &[Sym], data: &[u8]) -> Vec<u8> {
+    assert!(data.len() <= 0x1000, "the data segment is one page");
     // String tables.
     let mut strtab = vec![0u8];
     let mut name_offsets = Vec::new();
@@ -124,6 +139,9 @@ pub fn build_elf(text: &[u8], entry: u64, symbols: &[Sym]) -> Vec<u8> {
     let shdr_off = (shstrtab_off + shstrtab.len()).next_multiple_of(8);
     let note_off = 0x100usize; // inside the first page, after the program headers
     let load_filesz = text_end as u64;
+    // The data segment follows the five section headers, at a page boundary of the file.
+    let data_off = (shdr_off + 5 * 64).next_multiple_of(0x1000);
+    let phnum: u16 = if data.is_empty() { 2 } else { 3 };
 
     let mut f: Vec<u8> = Vec::new();
     // ELF header.
@@ -138,7 +156,7 @@ pub fn build_elf(text: &[u8], entry: u64, symbols: &[Sym]) -> Vec<u8> {
     put32(&mut f, 0); // e_flags
     put16(&mut f, 64); // e_ehsize
     put16(&mut f, 56); // e_phentsize
-    put16(&mut f, 2); // e_phnum
+    put16(&mut f, phnum); // e_phnum
     put16(&mut f, 64); // e_shentsize
     put16(&mut f, 5); // e_shnum
     put16(&mut f, 4); // e_shstrndx
@@ -161,6 +179,17 @@ pub fn build_elf(text: &[u8], entry: u64, symbols: &[Sym]) -> Vec<u8> {
     put64(&mut f, 16);
     put64(&mut f, 16);
     put64(&mut f, 4);
+    if !data.is_empty() {
+        // PT_LOAD: the data, read + write.
+        put32(&mut f, 1);
+        put32(&mut f, 6);
+        put64(&mut f, data_off as u64);
+        put64(&mut f, DATA_VA);
+        put64(&mut f, DATA_VA);
+        put64(&mut f, data.len() as u64);
+        put64(&mut f, 0x1000);
+        put64(&mut f, 0x1000);
+    }
 
     f.resize(note_off, 0);
     f.extend_from_slice(&[0u8; 16]);
@@ -270,6 +299,10 @@ pub fn build_elf(text: &[u8], entry: u64, symbols: &[Sym]) -> Vec<u8> {
             entsize: 0,
         },
     );
+    if !data.is_empty() {
+        f.resize(data_off, 0);
+        f.extend_from_slice(data);
+    }
     f
 }
 

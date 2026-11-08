@@ -59,21 +59,6 @@ pub(crate) fn encode_ret() -> [u8; 4] {
     0xD65F_03C0u32.to_le_bytes()
 }
 
-/// Encode CBZ xN, #offset (compare and branch if zero; offset in bytes).
-#[inline]
-pub(crate) fn encode_cbz(xn: u32, offset_bytes: i32) -> [u8; 4] {
-    let imm19 = ((offset_bytes / 4) as u32) & 0x7FFFF;
-    let word = 0xB400_0000u32 | (imm19 << 5) | xn;
-    word.to_le_bytes()
-}
-
-/// Encode CBNZ xN, #offset (compare and branch if non-zero; offset in bytes).
-#[inline]
-pub(crate) fn encode_cbnz(xn: u32, offset_bytes: i32) -> [u8; 4] {
-    let imm19 = ((offset_bytes / 4) as u32) & 0x7FFFF;
-    (0xB500_0000u32 | (imm19 << 5) | xn).to_le_bytes()
-}
-
 /// Encode B.cond with a 19-bit signed instruction offset.
 /// `cond`: 4-bit condition code (0=EQ, 1=NE, ...).
 #[inline]
@@ -424,13 +409,6 @@ pub(crate) fn encode_mul(xd: u32, xn: u32, xm: u32) -> [u8; 4] {
 // Compare instructions
 // ============================================================
 
-/// Encode CMP xN, #0 (via SUBS xzr, xN, #0).
-#[inline]
-pub(crate) fn encode_cmp_imm0(xn: u32) -> [u8; 4] {
-    let word = 0xF100_001Fu32 | (xn << 5);
-    word.to_le_bytes()
-}
-
 /// Encode CMP xN, xM (64-bit register compare, via SUBS xzr, xN, xM).
 #[inline]
 pub(crate) fn encode_cmp_reg(xn: u32, xm: u32) -> [u8; 4] {
@@ -620,4 +598,254 @@ pub(crate) fn emit_mov64(code: &mut Vec<u8>, xn: u32, val: u64) {
 pub(crate) fn emit_syscall(code: &mut Vec<u8>, syscall_nr: u32) {
     emit_mov32(code, 8, syscall_nr);
     code.extend_from_slice(&encode_svc0());
+}
+
+// ============================================================
+// More encodings
+// ============================================================
+
+/// Encode CMP xN, #imm12 (64-bit compare immediate, via SUBS xzr, xN, #imm12).
+#[inline]
+pub(crate) fn encode_cmp_imm(xn: u32, imm12: u32) -> [u8; 4] {
+    (0xF100_001Fu32 | ((imm12 & 0xFFF) << 10) | (xn << 5)).to_le_bytes()
+}
+
+/// Encode AND wD, wN, #0xFF (32-bit bitmask immediate).
+#[inline]
+pub(crate) fn encode_and_w_0xff(wd: u32, wn: u32) -> [u8; 4] {
+    (0x1200_1C00u32 | (wn << 5) | wd).to_le_bytes()
+}
+
+// ============================================================
+// Label-based assembler
+// ============================================================
+
+/// A place in the code being assembled; see [`Asm::label`] and [`Asm::bind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Label(usize);
+
+#[derive(Clone, Copy, Debug)]
+enum FixKind {
+    B,
+    BCond(u32),
+    Cbz { rt: u32, nonzero: bool, wide: bool },
+    Tbz { rt: u32, bit: u32, nonzero: bool },
+    Adr { rd: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fixup {
+    at: usize,
+    label: Label,
+    kind: FixKind,
+}
+
+/// Straight-line AArch64 assembly with labels.
+///
+/// Branches to labels are emitted as placeholders and resolved by [`Asm::finish`], which
+/// checks every displacement against the reach of its instruction and fails instead of
+/// wrapping. The code knows its own virtual address, so references to absolute addresses
+/// ([`Asm::adr_va`], [`Asm::b_to`]) are checked where they are emitted.
+pub(crate) struct Asm {
+    base_va: u64,
+    pub(crate) code: Vec<u8>,
+    labels: Vec<Option<usize>>,
+    fixups: Vec<Fixup>,
+}
+
+impl Asm {
+    /// An empty block that will be placed at `base_va`.
+    pub(crate) fn new(base_va: u64) -> Self {
+        Asm {
+            base_va,
+            code: Vec::with_capacity(512),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+        }
+    }
+
+    /// Virtual address of the next instruction.
+    pub(crate) fn va(&self) -> u64 {
+        self.base_va + self.code.len() as u64
+    }
+
+    pub(crate) fn emit(&mut self, insn: [u8; 4]) {
+        self.code.extend_from_slice(&insn);
+    }
+
+    /// A new label, not bound to a position yet.
+    pub(crate) fn label(&mut self) -> Label {
+        self.labels.push(None);
+        Label(self.labels.len() - 1)
+    }
+
+    /// Bind `label` to the next instruction.
+    pub(crate) fn bind(&mut self, label: Label) {
+        assert!(self.labels[label.0].is_none(), "label bound twice");
+        self.labels[label.0] = Some(self.code.len());
+    }
+
+    fn placeholder(&mut self, label: Label, kind: FixKind) {
+        self.fixups.push(Fixup {
+            at: self.code.len(),
+            label,
+            kind,
+        });
+        self.emit(encode_nop());
+    }
+
+    /// `b label`
+    pub(crate) fn b(&mut self, label: Label) {
+        self.placeholder(label, FixKind::B);
+    }
+
+    /// `b.<cond> label`
+    pub(crate) fn b_cond(&mut self, cond: u32, label: Label) {
+        self.placeholder(label, FixKind::BCond(cond));
+    }
+
+    /// `cbz xN, label`
+    pub(crate) fn cbz(&mut self, rt: u32, label: Label) {
+        self.placeholder(
+            label,
+            FixKind::Cbz {
+                rt,
+                nonzero: false,
+                wide: true,
+            },
+        );
+    }
+
+    /// `cbz wN, label`
+    pub(crate) fn cbz_w(&mut self, rt: u32, label: Label) {
+        self.placeholder(
+            label,
+            FixKind::Cbz {
+                rt,
+                nonzero: false,
+                wide: false,
+            },
+        );
+    }
+
+    /// `cbnz wN, label`
+    pub(crate) fn cbnz_w(&mut self, rt: u32, label: Label) {
+        self.placeholder(
+            label,
+            FixKind::Cbz {
+                rt,
+                nonzero: true,
+                wide: false,
+            },
+        );
+    }
+
+    /// `tbnz xN, #bit, label`
+    pub(crate) fn tbnz(&mut self, rt: u32, bit: u32, label: Label) {
+        self.placeholder(
+            label,
+            FixKind::Tbz {
+                rt,
+                bit,
+                nonzero: true,
+            },
+        );
+    }
+
+    /// `adr xN, label` (the label must be within +-1 MiB)
+    pub(crate) fn adr(&mut self, rd: u32, label: Label) {
+        self.placeholder(label, FixKind::Adr { rd });
+    }
+
+    /// `b target_va` for a target outside this block.
+    pub(crate) fn b_to(&mut self, target_va: u64) -> Result<()> {
+        let off = branch_offset(self.va(), target_va)?;
+        self.emit(encode_b(off));
+        Ok(())
+    }
+
+    /// `adrp` + `add`: the address `target_va` in `rd` (always 8 bytes, +-4 GiB).
+    pub(crate) fn adr_va(&mut self, rd: u32, target_va: u64) -> Result<()> {
+        let pc = self.va();
+        let pages = (i128::from(target_va & !0xFFF) - i128::from(pc & !0xFFF)) >> 12;
+        if !(-(1 << 20)..(1 << 20)).contains(&pages) {
+            anyhow::bail!(
+                "address 0x{target_va:x} is out of reach of an ADRP at 0x{pc:x} ({pages} pages, \
+                 at most +-1M pages)"
+            );
+        }
+        self.code
+            .extend_from_slice(&encode_adr_wide(rd, pc, target_va));
+        Ok(())
+    }
+
+    /// `mov xN, #val` for a 32-bit value.
+    pub(crate) fn mov32(&mut self, rd: u32, val: u32) {
+        emit_mov32(&mut self.code, rd, val);
+    }
+
+    /// `mov x8, #nr; svc #0`
+    pub(crate) fn syscall(&mut self, nr: u32) {
+        emit_syscall(&mut self.code, nr);
+    }
+
+    /// Resolve the labels and return the code.
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>> {
+        for fix in std::mem::take(&mut self.fixups) {
+            let target = self.labels[fix.label.0]
+                .ok_or_else(|| anyhow::anyhow!("internal error: a label was never bound"))?;
+            let delta = target as i64 - fix.at as i64;
+            let site = self.base_va + fix.at as u64;
+            // A displacement of `bits` + 1 signed bits of instructions, in bytes.
+            let fits = |bits: u32| {
+                delta % 4 == 0 && (-(1i64 << (bits + 2))..(1i64 << (bits + 2))).contains(&delta)
+            };
+            let out_of_range = |what: &str| {
+                anyhow::anyhow!("{what} at 0x{site:x} cannot reach its target ({delta} bytes away)")
+            };
+            let word = match fix.kind {
+                FixKind::B => {
+                    if !fits(25) {
+                        return Err(out_of_range("branch"));
+                    }
+                    0x1400_0000 | ((delta / 4) as u32 & 0x03FF_FFFF)
+                }
+                FixKind::BCond(cond) => {
+                    if !fits(18) {
+                        return Err(out_of_range("conditional branch"));
+                    }
+                    0x5400_0000 | (((delta / 4) as u32 & 0x7_FFFF) << 5) | cond
+                }
+                FixKind::Cbz { rt, nonzero, wide } => {
+                    if !fits(18) {
+                        return Err(out_of_range("compare and branch"));
+                    }
+                    0x3400_0000
+                        | (u32::from(wide) << 31)
+                        | (u32::from(nonzero) << 24)
+                        | (((delta / 4) as u32 & 0x7_FFFF) << 5)
+                        | rt
+                }
+                FixKind::Tbz { rt, bit, nonzero } => {
+                    if !fits(13) {
+                        return Err(out_of_range("test and branch"));
+                    }
+                    0x3600_0000
+                        | ((bit >> 5) << 31)
+                        | (u32::from(nonzero) << 24)
+                        | ((bit & 31) << 19)
+                        | (((delta / 4) as u32 & 0x3FFF) << 5)
+                        | rt
+                }
+                FixKind::Adr { rd } => {
+                    if !adr_in_range(delta) {
+                        return Err(out_of_range("adr"));
+                    }
+                    u32::from_le_bytes(encode_adr(rd, delta))
+                }
+            };
+            self.code[fix.at..fix.at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(self.code)
+    }
 }

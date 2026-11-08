@@ -2,7 +2,10 @@ use anyhow::Result;
 
 use crate::disasm::BasicBlock;
 use crate::traits::TrampolineGenerator;
-use crate::trampoline::{InitCode, PREV_LOC_OFFSET, PersistentWrapper, Trampoline};
+use crate::trampoline::{
+    InitCode, PD_CHILD_STOPPED, PD_COUNTER, PD_FIRST_PASS, PD_FS_STARTED, PREV_LOC_OFFSET,
+    PersistentWrapper, Trampoline,
+};
 
 /// AArch64 trampoline generator implementing the TrampolineGenerator trait.
 ///
@@ -34,18 +37,24 @@ const SYS_OPENAT: u32 = 56;
 const SYS_READ: u32 = 63;
 const SYS_WRITE: u32 = 64;
 const SYS_CLOSE: u32 = 57;
-const SYS_EXIT: u32 = 93;
+const SYS_EXIT_GROUP: u32 = 94;
 const SYS_SHMAT: u32 = 196; // CRITICAL: ARM64=196, NOT x86_64=30
 const SYS_CLONE: u32 = 220; // ARM64 has no fork(); use clone(SIGCHLD,0,0,0,0) instead
 const SYS_WAIT4: u32 = 260;
 const SYS_GETPID: u32 = 172;
 const SYS_KILL: u32 = 129;
 
-/// Condition code HS (unsigned higher or same, a.k.a. CS): the loops compare addresses.
+/// Condition codes.
+const COND_EQ: u32 = 0x0;
+const COND_NE: u32 = 0x1;
+/// HS (unsigned higher or same, a.k.a. CS): the loops compare addresses.
 const COND_HS: u32 = 0x2;
 
 /// SIGCHLD signal number (for clone-as-fork: clone(SIGCHLD, 0, 0, 0, 0))
 const SIGCHLD: u32 = 17;
+
+/// SIGCONT signal number: resumes a child that stopped itself
+const SIGCONT: u32 = 18;
 
 /// SIGSTOP signal number (Linux=19, macOS=17)
 const SIGSTOP: u32 = 19;
@@ -56,7 +65,7 @@ const FORKSRV_FD: u32 = 198;
 /// AT_FDCWD encoded as u32 = 0xFFFFFF9C (-100 two's complement)
 const AT_FDCWD_U32: u32 = 0xFFFF_FF9C;
 
-use super::asm;
+use super::asm::{self, Asm, Label};
 use super::relocation::{
     decode_call, emit_call_as_jump, is_pc_relative, relocate_pc_relative, sign_extend,
 };
@@ -400,7 +409,7 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         data_va: u64,
         entry_point: u64,
         enable_forkserver: bool,
-        _persistent_data_va: Option<u64>,
+        persistent_data_va: Option<u64>,
     ) -> Result<InitCode> {
         let mut code: Vec<u8> = Vec::with_capacity(512);
 
@@ -718,7 +727,15 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         // ── Forkserver (optional) ─────────────────────────────────────────
         let forkserver_start = code.len();
         if enable_forkserver {
-            emit_forkserver_arm64(&mut code);
+            // The forkserver needs 16 bytes of scratch space at [sp]. A persistent-mode
+            // child parks itself between iterations, which it has to know about.
+            code.extend_from_slice(&asm::encode_sub_sp_imm(16));
+            let mut forkserver = Asm::new(init_va + code.len() as u64);
+            let done = forkserver.label();
+            emit_forkserver(&mut forkserver, persistent_data_va, done)?;
+            forkserver.bind(done);
+            code.extend_from_slice(&forkserver.finish()?);
+            code.extend_from_slice(&asm::encode_add_sp_imm(16));
         }
 
         // ── Epilogue: restore registers and jump to original entry point ──
@@ -1119,138 +1136,163 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
 /// Emit the AFL forkserver loop in ARM64 assembly.
 ///
 /// Protocol:
-/// 1. Write 4-byte "hello" (0x00000000) to FORKSRV_FD+1 (fd=199)
+/// 1. Write 4-byte "hello" (0x00000000) to FORKSRV_FD+1 (fd=199). If that fails nobody is
+///    listening: continue at `done` without a forkserver.
 /// 2. Loop:
-///    a. Read 4-byte control from FORKSRV_FD (fd=198)
-///    b. If read returns <= 0: exit (pipe closed)
-///    c. Fork
-///    d. Child: break out of loop
+///    a. Read 4-byte control from FORKSRV_FD (fd=198); anything but 4 bytes (the fuzzer
+///    closed the pipe) ends the forkserver.
+///    b. [persistent] if the child stopped itself at the end of its iteration, resume it
+///    with SIGCONT instead of forking
+///    c. Fork (clone(SIGCHLD)); a failure ends the forkserver with status 1
+///    d. Child: close the pipes and continue at `done`
 ///    e. Parent: write child_pid (4 bytes) to fd=199
-///    f. Parent: wait4(child_pid, &status, 0, NULL)
-///    g. Parent: write exit status (4 bytes) to fd=199
-///    h. Loop back to a.
+///    f. Parent: wait4(child_pid, &status, WUNTRACED when persistent, NULL)
+///    g. [persistent] a stopped child is reported as a normal end (status 0)
+///    h. Parent: write the status (4 bytes) to fd=199, loop back to a.
 ///
-/// Uses registers x19-x28 (callee-saved, backed up by caller).
-/// Stack layout: [sp] = pid_buf (8 bytes), [sp+8] = status_buf (8 bytes)
-/// Caller must have allocated stack space before calling this.
-fn emit_forkserver_arm64(code: &mut Vec<u8>) {
-    // Allocate local stack for pid and status buffers.
-    code.extend_from_slice(&asm::encode_sub_sp_imm(16));
+/// `persistent_data_va` is the persistent-mode data area, when the process is run in
+/// persistent mode (the child parks itself between iterations).
+///
+/// Registers: x0-x4 and x8 for system calls, x9/x10 as scratch, x27 holds the child pid
+/// (the caller has saved the callee-saved registers). The caller has allocated 16 bytes at
+/// `[sp]`: `[sp]` holds the 4-byte hello, command and pid, `[sp+8]` the wait status.
+fn emit_forkserver(a: &mut Asm, persistent_data_va: Option<u64>, done: Label) -> Result<()> {
+    let fork_loop = a.label();
+    let do_fork = a.label();
+    let do_wait = a.label();
+    let not_stopped = a.label();
+    let report = a.label();
+    let child = a.label();
+    let exit_eof = a.label();
+    let exit_fork_failed = a.label();
 
-    // Write 4-byte hello to FORKSRV_FD+1 (fd=199)
-    // Store 0 at [sp] for the hello value.
-    code.extend_from_slice(&asm::encode_movz(27, 0)); // x27 = 0
-    code.extend_from_slice(&asm::encode_str_sp_imm(27, 0)); // STR x27, [sp]
+    // write(FORKSRV_FD + 1, sp + offset, 4)
+    let write_word = |a: &mut Asm, offset: u32| {
+        a.mov32(0, FORKSRV_FD + 1);
+        a.emit(asm::encode_add_imm(1, 31, offset));
+        a.emit(asm::encode_movz(2, 4));
+        a.syscall(SYS_WRITE);
+    };
 
-    // sys_write(199, &hello, 4)
-    asm::emit_mov32(code, 0, FORKSRV_FD + 1); // fd
-    code.extend_from_slice(&asm::encode_add_imm(1, 31, 0)); // buf = sp + 0
-    code.extend_from_slice(&asm::encode_movz(2, 4)); // len = 4
-    asm::emit_syscall(code, SYS_WRITE);
+    // Hello. A negative result means the pipes do not exist: the program was started by
+    // hand, run it without a forkserver.
+    a.emit(asm::encode_movz(27, 0));
+    a.emit(asm::encode_str_sp_imm(27, 0));
+    write_word(a, 0);
+    a.tbnz(0, 63, done);
 
-    // Check if hello write succeeded — if x0 is negative, forkserver
-    // pipes don't exist. Skip forkserver entirely and run standalone.
-    // TBNZ x0, #63, .no_forkserver
-    let tbnz_no_fork_pos = code.len();
-    code.extend_from_slice(&[0x00, 0x00, 0xF8, 0xB7]); // TBNZ x0, #63, placeholder
+    a.bind(fork_loop);
 
-    // .fork_loop:
-    let fork_loop = code.len();
+    // read(FORKSRV_FD, sp, 4): the go from the fuzzer. Anything but four bytes means the
+    // fuzzer is gone.
+    a.mov32(0, FORKSRV_FD);
+    a.emit(asm::encode_add_imm(1, 31, 0));
+    a.emit(asm::encode_movz(2, 4));
+    a.syscall(SYS_READ);
+    a.emit(asm::encode_cmp_imm(0, 4));
+    a.b_cond(COND_NE, exit_eof);
 
-    // Read 4-byte control from FORKSRV_FD (fd=198)
-    asm::emit_mov32(code, 0, FORKSRV_FD);
-    code.extend_from_slice(&asm::encode_add_imm(1, 31, 0));
-    code.extend_from_slice(&asm::encode_movz(2, 4));
-    asm::emit_syscall(code, SYS_READ);
+    if let Some(pd_va) = persistent_data_va {
+        // A child parked between iterations is resumed, not replaced.
+        a.adr_va(9, pd_va)?;
+        a.emit(asm::encode_ldrb_imm(10, 9, PD_CHILD_STOPPED as u32));
+        a.cbz_w(10, do_fork);
+        a.emit(asm::encode_mov_reg(0, 27));
+        a.emit(asm::encode_movz(1, SIGCONT as u16));
+        a.syscall(SYS_KILL);
+        a.emit(asm::encode_str_sp_imm(27, 0));
+        write_word(a, 0);
+        a.b(do_wait);
+    }
 
-    // If x0 <= 0: exit (pipe closed)
-    code.extend_from_slice(&asm::encode_cmp_imm0(0)); // CMP x0, #0
-    // B.LE .exit_forkserver (cond LE = 0xD)
-    let ble_exit_pos = code.len();
-    code.extend_from_slice(&[0x00, 0x00, 0x00, 0x54]);
+    // Fork via clone(SIGCHLD, 0, 0, 0, 0): AArch64 has no fork().
+    a.bind(do_fork);
+    a.emit(asm::encode_movz(0, SIGCHLD as u16));
+    a.emit(asm::encode_movz(1, 0));
+    a.emit(asm::encode_movz(2, 0));
+    a.emit(asm::encode_movz(3, 0));
+    a.emit(asm::encode_movz(4, 0));
+    a.syscall(SYS_CLONE);
+    // A negative result is an error (-errno): there is no child.
+    a.tbnz(0, 63, exit_fork_failed);
+    a.emit(asm::encode_mov_reg(27, 0));
+    a.cbz(27, child);
 
-    // Fork via clone(SIGCHLD, 0, 0, 0, 0) — ARM64 has no fork() syscall.
-    // clone with flags=SIGCHLD and all other args 0 is equivalent to fork().
-    code.extend_from_slice(&asm::encode_movz(0, SIGCHLD as u16)); // x0 = SIGCHLD
-    code.extend_from_slice(&asm::encode_movz(1, 0)); // x1 = 0 (child_stack = NULL → share parent stack)
-    code.extend_from_slice(&asm::encode_movz(2, 0)); // x2 = 0 (parent_tid)
-    code.extend_from_slice(&asm::encode_movz(3, 0)); // x3 = 0 (tls)
-    code.extend_from_slice(&asm::encode_movz(4, 0)); // x4 = 0 (child_tid)
-    asm::emit_syscall(code, SYS_CLONE);
-    code.extend_from_slice(&asm::encode_mov_reg(27, 0)); // x27 = child_pid or 0
+    // Parent: tell the fuzzer the pid, wait for the child.
+    a.emit(asm::encode_str_sp_imm(27, 0));
+    write_word(a, 0);
 
-    // CBZ x27, .child_path (x27 == 0 means we're in child)
-    let cbz_child_pos = code.len();
-    code.extend_from_slice(&asm::encode_cbz(27, 0)); // placeholder
+    a.bind(do_wait);
+    a.emit(asm::encode_mov_reg(0, 27));
+    a.emit(asm::encode_add_imm(1, 31, 8)); // &status
+    // WUNTRACED (2): a persistent child stops itself between iterations.
+    a.emit(asm::encode_movz(
+        2,
+        if persistent_data_va.is_some() { 2 } else { 0 },
+    ));
+    a.emit(asm::encode_movz(3, 0));
+    a.syscall(SYS_WAIT4);
 
-    // ── Parent path ───────────────────────────────────────────────────────
-    // Write child_pid to FORKSRV_FD+1
-    // Store x27 (pid) at [sp]
-    code.extend_from_slice(&asm::encode_str_sp_imm(27, 0));
-    // sys_write(199, &child_pid, 4)
-    asm::emit_mov32(code, 0, FORKSRV_FD + 1);
-    code.extend_from_slice(&asm::encode_add_imm(1, 31, 0));
-    code.extend_from_slice(&asm::encode_movz(2, 4));
-    asm::emit_syscall(code, SYS_WRITE);
+    if let Some(pd_va) = persistent_data_va {
+        // WIFSTOPPED: (status & 0xFF) == 0x7F
+        a.emit(asm::encode_ldr_w_imm(10, 31, 8));
+        a.emit(asm::encode_and_w_0xff(10, 10));
+        a.emit(asm::encode_cmp_w_imm(10, 0x7F));
+        a.b_cond(COND_NE, not_stopped);
+        // The child is parked: the iteration is over, report it as a normal end.
+        a.adr_va(9, pd_va)?;
+        a.emit(asm::encode_movz(10, 1));
+        a.emit(asm::encode_strb_imm(10, 9, PD_CHILD_STOPPED as u32));
+        a.emit(asm::encode_str_sp_imm(31, 8)); // status = 0
+        a.b(report);
+        a.bind(not_stopped);
+        a.adr_va(9, pd_va)?;
+        a.emit(asm::encode_strb_imm(31, 9, PD_CHILD_STOPPED as u32));
+    }
 
-    // sys_wait4(child_pid, &status, 0, NULL)
-    code.extend_from_slice(&asm::encode_mov_reg(0, 27)); // x0 = child_pid
-    code.extend_from_slice(&asm::encode_add_imm(1, 31, 8)); // x1 = &status = sp+8
-    code.extend_from_slice(&asm::encode_movz(2, 0)); // x2 = 0 (WNOHANG=0)
-    code.extend_from_slice(&asm::encode_movz(3, 0)); // x3 = NULL
-    asm::emit_syscall(code, SYS_WAIT4);
+    a.bind(report);
+    write_word(a, 8);
+    a.b(fork_loop);
 
-    // Write exit status to FORKSRV_FD+1
-    asm::emit_mov32(code, 0, FORKSRV_FD + 1);
-    code.extend_from_slice(&asm::encode_add_imm(1, 31, 8));
-    code.extend_from_slice(&asm::encode_movz(2, 4));
-    asm::emit_syscall(code, SYS_WRITE);
+    // Child: the pipes belong to the forkserver.
+    a.bind(child);
+    a.mov32(0, FORKSRV_FD);
+    a.syscall(SYS_CLOSE);
+    a.mov32(0, FORKSRV_FD + 1);
+    a.syscall(SYS_CLOSE);
+    a.b(done);
 
-    // B .fork_loop
-    let fl_back = code.len();
-    let delta = fork_loop as i64 - fl_back as i64;
-    code.extend_from_slice(&asm::encode_b((delta / 4) as i32));
+    // The fuzzer closed the control pipe: this process has nothing left to do. Running the
+    // target here would execute it outside the fuzzer's control.
+    a.bind(exit_eof);
+    a.emit(asm::encode_movz(0, 0));
+    a.syscall(SYS_EXIT_GROUP);
 
-    // ── .exit_forkserver: sys_exit(0) ─────────────────────────────────────
-    let exit_target = code.len();
-    asm::patch_b_cond(
-        code,
-        ble_exit_pos,
-        (exit_target as i64 - ble_exit_pos as i64) as i32,
-        0xD,
-    ); // LE
+    // No child can be created. Exit non-zero: the fuzzer sees the status pipe close.
+    a.bind(exit_fork_failed);
+    a.emit(asm::encode_movz(0, 1));
+    a.syscall(SYS_EXIT_GROUP);
 
-    code.extend_from_slice(&asm::encode_movz(0, 0));
-    asm::emit_syscall(code, SYS_EXIT);
-
-    // ── .child_path: patch CBZ and fall through ───────────────────────────
-    let child_target = code.len();
-    let cbz_delta = (child_target as i64 - cbz_child_pos as i64) as i32;
-    let cbz_enc = asm::encode_cbz(27, cbz_delta);
-    code[cbz_child_pos..cbz_child_pos + 4].copy_from_slice(&cbz_enc);
-
-    // Child falls through to original entry point (caller handles the jump).
-    // Deallocate local stack.
-    code.extend_from_slice(&asm::encode_add_sp_imm(16));
-
-    // ── .no_forkserver: forkserver pipes don't exist — run standalone ───
-    // This is where TBNZ lands when write(199) returns -EBADF.
-    // We need the same stack cleanup and fall-through as the child path.
-    // However, since we just emitted ADD sp, sp, #16 above, and the
-    // no_forkserver path needs the same, we can jump BACK to the child
-    // cleanup. But for simplicity and correctness, we'll patch TBNZ to
-    // jump to the child_target (same as CBZ child path).
-
-    // Patch TBNZ x0, #63, .no_forkserver → targets child_target
-    // (which does ADD sp, #16 and falls through to caller).
-    let tbnz_delta = ((child_target as i64 - tbnz_no_fork_pos as i64) / 4) as u32;
-    let tbnz_word = 0xB7F80000u32 | ((tbnz_delta & 0x3FFF) << 5);
-    code[tbnz_no_fork_pos..tbnz_no_fork_pos + 4].copy_from_slice(&tbnz_word.to_le_bytes());
+    Ok(())
 }
 
 // ============================================================
 // Persistent wrapper for ELF AArch64
 // ============================================================
+
+/// Persistent data layout. The first eight bytes are the fields every architecture shares
+/// (`PD_*` in `crate::trampoline`); the rest is AArch64's.
+///
+///   +0:   first_pass (u8)
+///   +1:   child_stopped (u8)
+///   +2:   forkserver_started (u8)
+///   +4:   counter (u32)
+///   +8:   save_sp (u64)
+///   +16:  save_lr (u64)
+///   +24:  save_x0 .. save_x7 (8 x u64)
+const PD_SAVE_SP: u32 = 8;
+const PD_SAVE_LR: u32 = 16;
+const PD_SAVE_ARGS: u32 = 24;
 
 /// Generate a persistent mode wrapper for ELF AArch64 binaries.
 ///
@@ -1260,21 +1302,8 @@ fn emit_forkserver_arm64(code: &mut Vec<u8>) {
 /// - Linux SIGSTOP = 19 (macOS = 17)
 /// - x0 = return value after clone: 0 in child, pid in parent (no x1 trick like macOS)
 ///
-/// Persistent data layout (160 bytes):
-///   +0:   first_pass (u8)
-///   +1:   child_stopped (u8)
-///   +2:   forkserver_started (u8)
-///   +4:   counter (u32)
-///   +8:   save_sp (u64)
-///   +16:  save_lr (u64)
-///   +24:  save_x0 (u64)
-///   +32:  save_x1 (u64)
-///   +40:  save_x2 (u64)
-///   +48:  save_x3 (u64)
-///   +56:  save_x4 (u64)
-///   +64:  save_x5 (u64)
-///   +72:  save_x6 (u64)
-///   +80:  save_x7 (u64)
+/// Every reference to the data areas is an `ADRP` + `ADD`, so the areas may be anywhere in
+/// +-4 GiB; the segment holding them can be much larger than the 1 MiB `ADR` reaches.
 pub fn generate_persistent_wrapper_aarch64(
     params: &crate::trampoline::PersistentWrapperParams,
 ) -> Result<PersistentWrapper> {
@@ -1282,443 +1311,164 @@ pub fn generate_persistent_wrapper_aarch64(
     let persistent_data_va = params.persistent_data_va;
     let data_va = params.data_va;
     let persistent_addr = params.persistent_addr;
-    let displaced_bytes = params.displaced_bytes;
     let displaced_len = params.displaced_len;
     let persistent_count = params.persistent_count;
-    let include_forkserver = params.include_forkserver;
-    let mut code = Vec::with_capacity(if include_forkserver { 2048 } else { 1024 });
+    if displaced_len == 0
+        || !displaced_len.is_multiple_of(4)
+        || params.displaced_bytes.len() < displaced_len
+    {
+        anyhow::bail!(
+            "persistent wrapper: the {displaced_len}-byte window at 0x{persistent_addr:x} \
+             does not hold whole instructions ({} bytes available)",
+            params.displaced_bytes.len()
+        );
+    }
     let return_va = persistent_addr + displaced_len as u64;
 
-    // Offsets within persistent data area
-    const OFF_FIRST_PASS: u32 = 0;
-    const OFF_CHILD_STOPPED: u32 = 1;
-    const OFF_FS_STARTED: u32 = 2;
-    const OFF_COUNTER: u32 = 4;
-    const OFF_SAVE_SP: u32 = 8;
-    const OFF_SAVE_LR: u32 = 16;
-    // x0 at +24, x1 at +32, ..., x7 at +80 — all 8 argument registers
-    // so the target function receives correct args on every iteration.
-    const OFF_SAVE_ARGS: u32 = 24;
+    let mut a = Asm::new(wrapper_va);
+    let persistent_section = a.label();
+    let setup_and_run = a.label();
+    let iteration_boundary = a.label();
+    let exit_child = a.label();
 
-    // Literal pool entries — we use ADR to get pointers.
-    struct LitPoolEntry {
-        instr_pos: usize,
-        value: u64,
-    }
-    let mut lit_pool: Vec<LitPoolEntry> = Vec::new();
-
-    let emit_adr_placeholder = |code: &mut Vec<u8>, reg: u32| -> usize {
-        let pos = code.len();
-        code.extend_from_slice(&asm::encode_adr(reg, 0));
-        pos
+    // x0-x7 <-> the save area; x9 must hold the address of the persistent data.
+    let save_args = |a: &mut Asm| {
+        for reg in 0..8u32 {
+            a.emit(asm::encode_str_imm_base(reg, 9, PD_SAVE_ARGS + reg * 8));
+        }
+    };
+    let load_args = |a: &mut Asm| {
+        for reg in 0..8u32 {
+            a.emit(asm::encode_ldr_imm(reg, 9, PD_SAVE_ARGS + reg * 8));
+        }
     };
 
     // === Section 0: Deferred forkserver (optional) ===
-    if include_forkserver {
-        // Load persistent_data_va into x9
-        let adr_data = emit_adr_placeholder(&mut code, 9);
-        lit_pool.push(LitPoolEntry {
-            instr_pos: adr_data,
-            value: persistent_data_va,
-        });
+    // Runs once, the first time the wrapper is entered, in the process that every test
+    // case is forked from.
+    if params.include_forkserver {
+        let done = a.label();
+        a.adr_va(9, persistent_data_va)?;
+        a.emit(asm::encode_ldrb_imm(10, 9, PD_FS_STARTED as u32));
+        a.cbnz_w(10, persistent_section);
+        a.emit(asm::encode_movz(10, 1));
+        a.emit(asm::encode_strb_imm(10, 9, PD_FS_STARTED as u32));
 
-        // Check forkserver_started: LDRB w10, [x9, #OFF_FS_STARTED]
-        code.extend_from_slice(&asm::encode_ldrb_imm(10, 9, OFF_FS_STARTED));
-        // CBNZ w10, .persistent_section
-        let cbnz_persistent_pos = code.len();
-        code.extend_from_slice(&asm::encode_cbnz(10, 0)); // placeholder
-
-        // Set forkserver_started = 1
-        code.extend_from_slice(&asm::encode_movz(10, 1));
-        code.extend_from_slice(&asm::encode_strb_imm(10, 9, OFF_FS_STARTED));
-
-        // Save argument registers (x0-x7) to persistent_data BEFORE the forkserver
-        // loop clobbers them with syscall arguments and clone() return values.
-        // Without this, the child gets x0=0 (clone return) instead of argc, and
-        // main() immediately returns without calling the target function.
-        // x9 still holds persistent_data_va from the ADR above.
-        for reg in 0..8u32 {
-            code.extend_from_slice(&asm::encode_str_imm_base(reg, 9, OFF_SAVE_ARGS + reg * 8));
-        }
+        // The forkserver clobbers the argument registers (system calls, clone's result):
+        // keep them where the child finds them again.
+        save_args(&mut a);
 
         // Save callee-saved regs to stack
-        code.extend_from_slice(&asm::encode_sub_sp_imm(160));
+        a.emit(asm::encode_sub_sp_imm(160));
         for i in 0..5i32 {
-            code.extend_from_slice(&asm::encode_stp_offset(
+            a.emit(asm::encode_stp_offset(
                 (19 + i * 2) as u32,
                 (20 + i * 2) as u32,
                 i * 16,
             ));
         }
-        code.extend_from_slice(&asm::encode_stp_offset(29, 30, 80)); // fp, lr
+        a.emit(asm::encode_stp_offset(29, 30, 80)); // fp, lr
+        a.emit(asm::encode_sub_sp_imm(16)); // scratch space of the forkserver
 
-        // sub sp, sp, 16 (scratch space)
-        code.extend_from_slice(&asm::encode_sub_sp_imm(16));
+        emit_forkserver(&mut a, Some(persistent_data_va), done)?;
 
-        // Hello: write(FORKSRV_FD+1, &zero, 4)
-        code.extend_from_slice(&asm::encode_movz(10, 0));
-        code.extend_from_slice(&asm::encode_str_sp_imm(10, 0)); // [sp] = 0
-        asm::emit_mov32(&mut code, 0, FORKSRV_FD + 1);
-        code.extend_from_slice(&asm::encode_add_imm(1, 31, 0)); // x1 = sp
-        code.extend_from_slice(&asm::encode_movz(2, 4));
-        asm::emit_syscall(&mut code, SYS_WRITE);
-
-        // Check error: if x0 < 0 (sign bit set), no parent
-        // TBNZ x0, #63, .no_parent
-        let tbnz_no_parent_pos = code.len();
-        code.extend_from_slice(&[0x00, 0x00, 0xF8, 0xB7]); // placeholder
-
-        // .fork_loop:
-        let fork_loop = code.len();
-
-        // read(FORKSRV_FD, &cmd, 4)
-        asm::emit_mov32(&mut code, 0, FORKSRV_FD);
-        code.extend_from_slice(&asm::encode_add_imm(1, 31, 0));
-        code.extend_from_slice(&asm::encode_movz(2, 4));
-        asm::emit_syscall(&mut code, SYS_READ);
-
-        // Check child_stopped
-        let adr_data2 = emit_adr_placeholder(&mut code, 9);
-        lit_pool.push(LitPoolEntry {
-            instr_pos: adr_data2,
-            value: persistent_data_va,
-        });
-        code.extend_from_slice(&asm::encode_ldrb_imm(10, 9, OFF_CHILD_STOPPED));
-        // CBZ w10, .do_fork
-        let cbz_do_fork_pos = code.len();
-        code.extend_from_slice(&asm::encode_cbz(10, 0)); // placeholder
-
-        // Resume stopped child: kill(x27, SIGCONT=18)
-        code.extend_from_slice(&asm::encode_mov_reg(0, 27)); // pid
-        code.extend_from_slice(&asm::encode_movz(1, 18)); // SIGCONT
-        asm::emit_syscall(&mut code, SYS_KILL);
-
-        // Write child PID
-        code.extend_from_slice(&asm::encode_str_sp_imm(27, 0));
-        asm::emit_mov32(&mut code, 0, FORKSRV_FD + 1);
-        code.extend_from_slice(&asm::encode_add_imm(1, 31, 0));
-        code.extend_from_slice(&asm::encode_movz(2, 4));
-        asm::emit_syscall(&mut code, SYS_WRITE);
-
-        // B .do_waitpid
-        let b_waitpid_pos = code.len();
-        code.extend_from_slice(&asm::encode_b(0)); // placeholder
-
-        // .do_fork:
-        let do_fork = code.len();
-        let cd = (do_fork as i64 - cbz_do_fork_pos as i64) as i32;
-        code[cbz_do_fork_pos..cbz_do_fork_pos + 4].copy_from_slice(&asm::encode_cbz(10, cd));
-
-        // clone(SIGCHLD, 0, 0, 0, 0) — Linux ARM64 has no fork()
-        asm::emit_mov32(&mut code, 0, SIGCHLD);
-        code.extend_from_slice(&asm::encode_movz(1, 0)); // newsp=0
-        code.extend_from_slice(&asm::encode_movz(2, 0)); // parent_tidptr=0
-        code.extend_from_slice(&asm::encode_movz(3, 0)); // tls=0
-        code.extend_from_slice(&asm::encode_movz(4, 0)); // child_tidptr=0
-        asm::emit_syscall(&mut code, SYS_CLONE);
-        // x0 = pid in parent, 0 in child
-        code.extend_from_slice(&asm::encode_mov_reg(27, 0)); // save pid
-
-        // CBZ x0, .child (x0==0 means child)
-        let cbz_child_pos = code.len();
-        code.extend_from_slice(&asm::encode_cbz(0, 0)); // placeholder
-
-        // Parent: write child PID
-        code.extend_from_slice(&asm::encode_str_sp_imm(27, 0));
-        asm::emit_mov32(&mut code, 0, FORKSRV_FD + 1);
-        code.extend_from_slice(&asm::encode_add_imm(1, 31, 0));
-        code.extend_from_slice(&asm::encode_movz(2, 4));
-        asm::emit_syscall(&mut code, SYS_WRITE);
-
-        // .do_waitpid:
-        let do_waitpid = code.len();
-        let brel = ((do_waitpid as i64 - b_waitpid_pos as i64) / 4) as i32;
-        code[b_waitpid_pos..b_waitpid_pos + 4].copy_from_slice(&asm::encode_b(brel));
-
-        // wait4(x27, &status, WUNTRACED=2, NULL)
-        code.extend_from_slice(&asm::encode_mov_reg(0, 27));
-        code.extend_from_slice(&asm::encode_add_imm(1, 31, 4)); // &status at [sp+4]
-        code.extend_from_slice(&asm::encode_movz(2, 2)); // WUNTRACED
-        code.extend_from_slice(&asm::encode_movz(3, 0));
-        asm::emit_syscall(&mut code, SYS_WAIT4);
-
-        // Check WIFSTOPPED: (status & 0xFF) == 0x7F
-        code.extend_from_slice(&asm::encode_ldr_w_imm(10, 31, 4)); // w10 = [sp+4]
-        code.extend_from_slice(&[0x4A, 0x1D, 0x00, 0x12]); // AND w10, w10, #0xFF
-        code.extend_from_slice(&asm::encode_cmp_w_imm(10, 0x7F));
-        // B.NE .not_stopped
-        let bne_not_stopped_pos = code.len();
-        code.extend_from_slice(&[0x01, 0x00, 0x00, 0x54]); // placeholder B.NE
-
-        // WIFSTOPPED: set child_stopped=1, synthetic status=0
-        let adr_data3 = emit_adr_placeholder(&mut code, 9);
-        lit_pool.push(LitPoolEntry {
-            instr_pos: adr_data3,
-            value: persistent_data_va,
-        });
-        code.extend_from_slice(&asm::encode_movz(10, 1));
-        code.extend_from_slice(&asm::encode_strb_imm(10, 9, OFF_CHILD_STOPPED));
-        code.extend_from_slice(&asm::encode_movz(10, 0));
-        code.extend_from_slice(&asm::encode_str_sp_imm(10, 4)); // status=0
-        // B .report_status
-        let b_report_pos = code.len();
-        code.extend_from_slice(&asm::encode_b(0)); // placeholder
-
-        // .not_stopped:
-        let not_stopped = code.len();
-        asm::patch_b_cond(
-            &mut code,
-            bne_not_stopped_pos,
-            (not_stopped as i64 - bne_not_stopped_pos as i64) as i32,
-            0x1,
-        );
-
-        let adr_data4 = emit_adr_placeholder(&mut code, 9);
-        lit_pool.push(LitPoolEntry {
-            instr_pos: adr_data4,
-            value: persistent_data_va,
-        });
-        code.extend_from_slice(&asm::encode_movz(10, 0));
-        code.extend_from_slice(&asm::encode_strb_imm(10, 9, OFF_CHILD_STOPPED));
-
-        // .report_status:
-        let report_status = code.len();
-        let brel = ((report_status as i64 - b_report_pos as i64) / 4) as i32;
-        code[b_report_pos..b_report_pos + 4].copy_from_slice(&asm::encode_b(brel));
-
-        // write(FORKSRV_FD+1, &status, 4)
-        asm::emit_mov32(&mut code, 0, FORKSRV_FD + 1);
-        code.extend_from_slice(&asm::encode_add_imm(1, 31, 4));
-        code.extend_from_slice(&asm::encode_movz(2, 4));
-        asm::emit_syscall(&mut code, SYS_WRITE);
-
-        // B .fork_loop
-        let bl2 = code.len();
-        code.extend_from_slice(&asm::encode_b(((fork_loop as i64 - bl2 as i64) / 4) as i32));
-
-        // .child:
-        let child = code.len();
-        let cd = (child as i64 - cbz_child_pos as i64) as i32;
-        code[cbz_child_pos..cbz_child_pos + 4].copy_from_slice(&asm::encode_cbz(0, cd));
-
-        // Close forkserver FDs
-        asm::emit_mov32(&mut code, 0, FORKSRV_FD);
-        asm::emit_syscall(&mut code, SYS_CLOSE);
-        asm::emit_mov32(&mut code, 0, FORKSRV_FD + 1);
-        asm::emit_syscall(&mut code, SYS_CLOSE);
-
-        // .no_parent:
-        let no_parent = code.len();
-        // Patch TBNZ x0, #63 → .no_parent
-        let tbnz_delta = ((no_parent as i64 - tbnz_no_parent_pos as i64) / 4) as u32;
-        let tbnz_word = 0xB7F80000u32 | ((tbnz_delta & 0x3FFF) << 5);
-        code[tbnz_no_parent_pos..tbnz_no_parent_pos + 4].copy_from_slice(&tbnz_word.to_le_bytes());
-
-        // Deallocate scratch
-        code.extend_from_slice(&asm::encode_add_sp_imm(16));
-
-        // Restore callee-saved regs
+        // The child (or a process without a fuzzer) continues here.
+        a.bind(done);
+        a.emit(asm::encode_add_sp_imm(16));
         for i in 0..5i32 {
-            code.extend_from_slice(&asm::encode_ldp_offset(
+            a.emit(asm::encode_ldp_offset(
                 (19 + i * 2) as u32,
                 (20 + i * 2) as u32,
                 i * 16,
             ));
         }
-        code.extend_from_slice(&asm::encode_ldp_offset(29, 30, 80));
-        code.extend_from_slice(&asm::encode_add_sp_imm(160));
-
-        // Restore argument registers (x0-x7) from persistent_data so the child
-        // gets the original argc/argv/envp values, not clone()'s return values.
-        let adr_data_restore = emit_adr_placeholder(&mut code, 9);
-        lit_pool.push(LitPoolEntry {
-            instr_pos: adr_data_restore,
-            value: persistent_data_va,
-        });
-        for reg in 0..8u32 {
-            code.extend_from_slice(&asm::encode_ldr_imm(reg, 9, OFF_SAVE_ARGS + reg * 8));
-        }
-
-        // B .persistent_section (placeholder)
-        let b_persistent_pos = code.len();
-        code.extend_from_slice(&asm::encode_b(0));
-
-        // .exit_parent: exit(0)
-        code.extend_from_slice(&asm::encode_movz(0, 0));
-        asm::emit_syscall(&mut code, SYS_EXIT);
-
-        // .persistent_section:
-        let persistent_section = code.len();
-        let cd = (persistent_section as i64 - cbnz_persistent_pos as i64) as i32;
-        code[cbnz_persistent_pos..cbnz_persistent_pos + 4]
-            .copy_from_slice(&asm::encode_cbnz(10, cd));
-        let brel = ((persistent_section as i64 - b_persistent_pos as i64) / 4) as i32;
-        code[b_persistent_pos..b_persistent_pos + 4].copy_from_slice(&asm::encode_b(brel));
+        a.emit(asm::encode_ldp_offset(29, 30, 80));
+        a.emit(asm::encode_add_sp_imm(160));
+        a.adr_va(9, persistent_data_va)?;
+        load_args(&mut a);
     }
 
-    // === Section A: Entry — check first_pass ===
-    let adr_data_a = emit_adr_placeholder(&mut code, 9);
-    lit_pool.push(LitPoolEntry {
-        instr_pos: adr_data_a,
-        value: persistent_data_va,
-    });
+    // === Section A: Entry, check first_pass ===
+    a.bind(persistent_section);
+    a.adr_va(9, persistent_data_va)?;
+    a.emit(asm::encode_ldrb_imm(10, 9, PD_FIRST_PASS as u32));
+    a.cbz_w(10, setup_and_run); // not the first pass
 
-    // LDRB w10, [x9, #OFF_FIRST_PASS]
-    code.extend_from_slice(&asm::encode_ldrb_imm(10, 9, OFF_FIRST_PASS));
-    // CBZ w10, .setup_and_run (first_pass==0 means not first pass)
-    let cbz_setup_pos = code.len();
-    code.extend_from_slice(&asm::encode_cbz(10, 0)); // placeholder
-
-    // First pass: set first_pass=0
-    code.extend_from_slice(&asm::encode_movz(10, 0));
-    code.extend_from_slice(&asm::encode_strb_imm(10, 9, OFF_FIRST_PASS));
-
-    // Save SP, LR, x0-x7 to persistent data
-    code.extend_from_slice(&asm::encode_mov_reg(10, 31)); // x10 = sp
-    code.extend_from_slice(&asm::encode_str_imm_base(10, 9, OFF_SAVE_SP));
-    code.extend_from_slice(&asm::encode_str_imm_base(30, 9, OFF_SAVE_LR)); // lr
-    // Save all 8 argument registers so the target function
-    // receives correct arguments (argc, argv, envp, etc.) on every iteration.
-    for reg in 0..8u32 {
-        code.extend_from_slice(&asm::encode_str_imm_base(reg, 9, OFF_SAVE_ARGS + reg * 8));
-    }
-
-    // Set counter
-    asm::emit_mov32(&mut code, 10, persistent_count);
-    code.extend_from_slice(&asm::encode_str_w_imm_base(10, 9, OFF_COUNTER));
+    // First pass: first_pass = 0; save SP, LR and the argument registers so that every
+    // iteration calls the function the way it was called the first time.
+    a.emit(asm::encode_strb_imm(31, 9, PD_FIRST_PASS as u32));
+    a.emit(asm::encode_add_from_sp(10, 0)); // x10 = sp ("mov x10, sp" would copy xzr)
+    a.emit(asm::encode_str_imm_base(10, 9, PD_SAVE_SP));
+    a.emit(asm::encode_str_imm_base(30, 9, PD_SAVE_LR));
+    save_args(&mut a);
+    a.mov32(10, persistent_count);
+    a.emit(asm::encode_str_w_imm_base(10, 9, PD_COUNTER as u32));
 
     // === Section B: .setup_and_run ===
-    let setup_and_run = code.len();
-    let cd = (setup_and_run as i64 - cbz_setup_pos as i64) as i32;
-    code[cbz_setup_pos..cbz_setup_pos + 4].copy_from_slice(&asm::encode_cbz(10, cd));
+    a.bind(setup_and_run);
+    // The function returns to the iteration boundary.
+    a.adr(30, iteration_boundary);
+    a.adr_va(9, persistent_data_va)?;
+    load_args(&mut a);
 
-    // Set LR to iteration_boundary so function return comes back here
-    let adr_lr_iter_pos = code.len();
-    code.extend_from_slice(&asm::encode_adr(30, 0)); // placeholder
-
-    // Restore x0-x7 from save area
-    let adr_data_b = emit_adr_placeholder(&mut code, 9);
-    lit_pool.push(LitPoolEntry {
-        instr_pos: adr_data_b,
-        value: persistent_data_va,
-    });
-    for reg in 0..8u32 {
-        code.extend_from_slice(&asm::encode_ldr_imm(reg, 9, OFF_SAVE_ARGS + reg * 8));
-    }
-
-    // Emit displaced instructions with PC-relative relocation
-    let num_insns = displaced_len / 4;
-    for i in 0..num_insns {
-        let offset = i * 4;
+    // The displaced instructions, relocated: a PC-relative one that cannot reach its target
+    // from here would compute a different address, so that is an error.
+    for i in 0..displaced_len / 4 {
+        let at = i * 4;
         let raw = u32::from_le_bytes([
-            displaced_bytes[offset],
-            displaced_bytes[offset + 1],
-            displaced_bytes[offset + 2],
-            displaced_bytes[offset + 3],
+            params.displaced_bytes[at],
+            params.displaced_bytes[at + 1],
+            params.displaced_bytes[at + 2],
+            params.displaced_bytes[at + 3],
         ]);
-        let original_va = persistent_addr + offset as u64;
-        let new_va = wrapper_va + code.len() as u64;
-
-        if is_pc_relative(raw) {
-            match relocate_pc_relative(raw, original_va, new_va) {
-                Ok(relocated) => code.extend_from_slice(&relocated.to_le_bytes()),
-                Err(_) => code.extend_from_slice(&raw.to_le_bytes()), // fallback: raw copy
-            }
+        let original_va = persistent_addr + at as u64;
+        let new_va = a.va();
+        let word = if is_pc_relative(raw) {
+            relocate_pc_relative(raw, original_va, new_va).map_err(|e| {
+                anyhow::anyhow!(
+                    "persistent wrapper: cannot relocate the instruction 0x{raw:08x} at \
+                     0x{original_va:x} to 0x{new_va:x}: {e}"
+                )
+            })?
         } else {
-            code.extend_from_slice(&raw.to_le_bytes());
-        }
+            raw
+        };
+        a.emit(word.to_le_bytes());
     }
+    // Back into the function, after the displaced instructions.
+    a.b_to(return_va)
+        .map_err(|e| anyhow::anyhow!("persistent wrapper cannot reach the function: {e}"))?;
 
-    // B return_va (persistent_addr + displaced_len)
-    let b_return_pos = code.len();
-    let brel = ((return_va as i64 - (wrapper_va + b_return_pos as u64) as i64) / 4) as i32;
-    code.extend_from_slice(&asm::encode_b(brel));
+    // === Section C: iteration_boundary (the function returned) ===
+    a.bind(iteration_boundary);
+    a.adr_va(9, persistent_data_va)?;
+    a.emit(asm::encode_ldr_w_imm(10, 9, PD_COUNTER as u32));
+    a.emit(asm::encode_subs_w_imm(10, 10, 1));
+    a.emit(asm::encode_str_w_imm_base(10, 9, PD_COUNTER as u32));
+    a.b_cond(COND_EQ, exit_child);
 
-    // === Section C: iteration_boundary ===
-    let iteration_boundary = code.len();
-    // Fix up ADR lr, iteration_boundary
-    let iter_va = wrapper_va + iteration_boundary as u64;
-    let adr_lr_va = wrapper_va + adr_lr_iter_pos as u64;
-    let adr_off = iter_va as i64 - adr_lr_va as i64;
-    code[adr_lr_iter_pos..adr_lr_iter_pos + 4].copy_from_slice(&asm::encode_adr(30, adr_off));
-
-    // Load persistent data, decrement counter
-    let adr_data_c = emit_adr_placeholder(&mut code, 9);
-    lit_pool.push(LitPoolEntry {
-        instr_pos: adr_data_c,
-        value: persistent_data_va,
-    });
-
-    code.extend_from_slice(&asm::encode_ldr_w_imm(10, 9, OFF_COUNTER));
-    // SUBS w10, w10, #1
-    code.extend_from_slice(&asm::encode_subs_w_imm(10, 10, 1));
-    code.extend_from_slice(&asm::encode_str_w_imm_base(10, 9, OFF_COUNTER));
-
-    // B.EQ .exit_child (counter == 0)
-    let beq_exit_pos = code.len();
-    code.extend_from_slice(&[0x00, 0x00, 0x00, 0x54]); // placeholder B.EQ
-
-    // getpid()
-    asm::emit_syscall(&mut code, SYS_GETPID);
-    // kill(self, SIGSTOP=19)
-    code.extend_from_slice(&asm::encode_movz(1, SIGSTOP as u16));
-    asm::emit_syscall(&mut code, SYS_KILL);
+    // kill(getpid(), SIGSTOP): wait here until the forkserver resumes the process.
+    a.syscall(SYS_GETPID);
+    a.emit(asm::encode_movz(1, SIGSTOP as u16));
+    a.syscall(SYS_KILL);
 
     // After SIGCONT: clear prev_loc
-    let prev_loc_va = data_va + PREV_LOC_OFFSET;
-    let adr_prevloc = emit_adr_placeholder(&mut code, 9);
-    lit_pool.push(LitPoolEntry {
-        instr_pos: adr_prevloc,
-        value: prev_loc_va,
-    });
-    code.extend_from_slice(&asm::encode_strh_zero(9, 0)); // STRH wzr, [x9]
+    a.adr_va(9, data_va + PREV_LOC_OFFSET)?;
+    a.emit(asm::encode_strh_zero(9, 0));
 
-    // Restore SP, LR from persistent data (x0-x7 restored in setup_and_run)
-    let adr_data_d = emit_adr_placeholder(&mut code, 9);
-    lit_pool.push(LitPoolEntry {
-        instr_pos: adr_data_d,
-        value: persistent_data_va,
-    });
-
-    code.extend_from_slice(&asm::encode_ldr_imm(10, 9, OFF_SAVE_SP));
-    code.extend_from_slice(&asm::encode_mov_reg(31, 10)); // sp = x10
-    code.extend_from_slice(&asm::encode_ldr_imm(30, 9, OFF_SAVE_LR)); // lr
-
-    // B .setup_and_run (which restores x0-x7 before executing displaced bytes)
-    let b_setup_pos = code.len();
-    let brel = ((setup_and_run as i64 - b_setup_pos as i64) / 4) as i32;
-    code.extend_from_slice(&asm::encode_b(brel));
+    // Restore SP and LR (x0-x7 are restored in setup_and_run)
+    a.adr_va(9, persistent_data_va)?;
+    a.emit(asm::encode_ldr_imm(10, 9, PD_SAVE_SP));
+    a.emit(asm::encode_add_imm(31, 10, 0)); // sp = x10 ("mov sp, x10" would write xzr)
+    a.emit(asm::encode_ldr_imm(30, 9, PD_SAVE_LR));
+    a.b(setup_and_run);
 
     // === Section D: .exit_child ===
-    let exit_child = code.len();
-    asm::patch_b_cond(
-        &mut code,
-        beq_exit_pos,
-        (exit_child as i64 - beq_exit_pos as i64) as i32,
-        0x0,
-    );
+    a.bind(exit_child);
+    a.emit(asm::encode_movz(0, 0));
+    a.syscall(SYS_EXIT_GROUP);
 
-    // exit(0)
-    code.extend_from_slice(&asm::encode_movz(0, 0));
-    asm::emit_syscall(&mut code, SYS_EXIT);
-
-    // === Literal pool: patch all ADR instructions ===
-    for entry in &lit_pool {
-        let instr_va = wrapper_va + entry.instr_pos as u64;
-        let offset = entry.value as i64 - instr_va as i64;
-        if !(-0x100000..=0xFFFFF).contains(&offset) {
-            anyhow::bail!(
-                "persistent wrapper: ADR offset out of range ({} bytes) for target 0x{:x} from 0x{:x}",
-                offset,
-                entry.value,
-                instr_va,
-            );
-        }
-        let rd = (code[entry.instr_pos] & 0x1F) as u32;
-        code[entry.instr_pos..entry.instr_pos + 4].copy_from_slice(&asm::encode_adr(rd, offset));
-    }
-
-    Ok(PersistentWrapper { code })
+    Ok(PersistentWrapper { code: a.finish()? })
 }
 
 #[cfg(test)]
