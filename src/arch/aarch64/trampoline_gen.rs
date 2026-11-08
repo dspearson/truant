@@ -1042,14 +1042,9 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         code.extend_from_slice(&asm::encode_str_reg(19, 20)); // STR x19, [x20] -- shm_ptr
         code.extend_from_slice(&asm::encode_strh_zero(20, PREV_LOC_OFFSET as u32)); // clear prev_loc
 
-        // ── Chain to original DT_INIT if present ─────────────────────────
-        if let Some(dt_init_va) = dt_init {
-            let adr_dtinit_pc = init_va + code.len() as u64;
-            asm::emit_adr_auto(&mut code, 16, adr_dtinit_pc, dt_init_va);
-            code.extend_from_slice(&asm::encode_blr(16)); // BLR x16
-        }
-
-        // ── Epilogue: restore registers and return ────────────────────────
+        // ── Epilogue: chain to the original DT_INIT, restore registers, return ──
+        // Every path comes here, with or without shared memory: the library has to
+        // initialise itself whether or not a fuzzer is running it.
         let so_epilogue = code.len();
         // Patch B .epilogue from the not_found path
         let b_soepi_delta = (so_epilogue as i64 - b_so_epilogue_pos as i64) / 4;
@@ -1061,6 +1056,12 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         let tbnz_so_word = 0xB7F80000u32 | ((tbnz_so_delta & 0x3FFF) << 5);
         code[tbnz_so_shmat_err_pos..tbnz_so_shmat_err_pos + 4]
             .copy_from_slice(&tbnz_so_word.to_le_bytes());
+
+        if let Some(dt_init_va) = dt_init {
+            let adr_dtinit_pc = init_va + code.len() as u64;
+            asm::emit_adr_auto(&mut code, 16, adr_dtinit_pc, dt_init_va);
+            code.extend_from_slice(&asm::encode_blr(16)); // BLR x16
+        }
 
         code.extend_from_slice(&asm::encode_ldp_offset(19, 20, 80));
         code.extend_from_slice(&asm::encode_ldp_offset(21, 22, 64));
