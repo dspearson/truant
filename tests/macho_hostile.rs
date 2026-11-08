@@ -249,9 +249,8 @@ impl Harness {
                             .insert(key, (format!("{location} [{what}, mode {mode}]"), keep));
                     }
                 }
-                // The output of a rewrite that writes one. (Hooks without coverage are left out
-                // until the chained fixups are rebuilt for the segments they add.)
-                Ok(Ok(_)) if input_was_valid && matches!(mode, 0 | 3 | 4) => {
+                // The output of a rewrite that writes one (all but the dry run).
+                Ok(Ok(_)) if input_was_valid && mode != 2 => {
                     self.accepted += 1;
                     self.inspected += 1;
                     let out = std::fs::read(&output).unwrap();

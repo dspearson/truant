@@ -1172,11 +1172,13 @@ fn patch_code_sites(
 }
 
 /// Build chained fixups blob if needed (must happen before file layout restructuring).
+///
+/// The new segments have to be described by the blob whether or not coverage is on: dyld
+/// requires one entry per segment, and hooks add a segment of their own.
 fn build_fixups_blob(
     data: &[u8],
     ctx: &MachOContext,
     layout: &MachoLayout,
-    no_coverage: bool,
 ) -> Result<Option<Vec<u8>>> {
     if layout.use_got_shmat {
         let (blob, _ordinal) = build_chained_fixups_with_shmat(
@@ -1195,7 +1197,7 @@ fn build_fixups_blob(
             ctx.libsystem_ordinal,
         );
         Ok(Some(blob))
-    } else if ctx.chained_fixups_lc_offset.is_some() && !no_coverage {
+    } else if ctx.chained_fixups_lc_offset.is_some() {
         let extra_segs: u32 = if layout.arm64_split { 2 } else { 1 };
         let blob = rebuild_chained_fixups_add_n_empty_segments(data, ctx, extra_segs)
             .context("failed to rebuild chained fixups (empty segment entries)")?;
@@ -1250,6 +1252,8 @@ fn restructure_file_layout(
         data.extend_from_slice(&linkedit_data);
 
         if let Some(ref blob) = *new_fixups_blob {
+            // dyld wants the blob of a linkedit-data command aligned to 8 bytes.
+            data.resize(align_up(data.len() as u64, 8) as usize, 0);
             new_fixups_fileoff = data.len() as u32;
             new_fixups_size = blob.len() as u32;
             data.extend_from_slice(blob);
@@ -1605,7 +1609,7 @@ fn patch_macho(
     )?;
 
     // Step 11: Build chained fixups blob (needs original LINKEDIT data intact).
-    let new_fixups_blob = build_fixups_blob(&data, ctx, &layout, no_coverage)?;
+    let new_fixups_blob = build_fixups_blob(&data, ctx, &layout)?;
 
     // Step 12: Restructure file layout — insert segments before __LINKEDIT.
     let mut file_layout = restructure_file_layout(
@@ -1616,6 +1620,13 @@ fn patch_macho(
         &code_segment_data,
         &new_fixups_blob,
     );
+    // The file offsets in the load commands are 32 bits wide.
+    if u32::try_from(data.len()).is_err() {
+        bail!(
+            "the rewritten file ({} bytes) is larger than 4 GiB, which the 32-bit offsets of the load commands cannot address",
+            data.len()
+        );
+    }
 
     // Compute LINKEDIT layout fields now that data is restructured.
     if ctx.linkedit_segment_offset.is_some() && file_layout.new_linkedit_fileoff > 0 {
@@ -1779,6 +1790,22 @@ const LC_SEGMENT_SPLIT_INFO: u32 = 0x1E;
 const LC_FUNCTION_STARTS: u32 = 0x26;
 const LC_DATA_IN_CODE: u32 = 0x29;
 const LC_DYLD_EXPORTS_TRIE: u32 = 0x80000033;
+const LC_TWOLEVEL_HINTS: u32 = 0x16;
+
+/// The load commands whose payload is a `linkedit_data_command { dataoff, datasize }`, other
+/// than the chained fixups (rebuilt) and the code signature (removed). The data of each lives
+/// in __LINKEDIT, so each `dataoff` moves with it.
+const LINKEDIT_DATA_LCS: &[u32] = &[
+    LC_SEGMENT_SPLIT_INFO,
+    LC_FUNCTION_STARTS,
+    LC_DATA_IN_CODE,
+    0x2B, // LC_DYLIB_CODE_SIGN_DRS
+    0x2E, // LC_LINKER_OPTIMIZATION_HINT
+    LC_DYLD_EXPORTS_TRIE,
+    0x36, // LC_ATOM_INFO
+    0x37, // LC_FUNCTION_VARIANTS
+    0x38, // LC_FUNCTION_VARIANT_FIXUPS
+];
 
 /// Shift a u32 field at `offset` in `data` by `shift` bytes.
 /// Skips fields that are zero (unused in LC_DYSYMTAB, etc.).
@@ -1843,10 +1870,12 @@ fn update_linkedit_lc_offsets(
                     shift_lc_u32_field(data, lc_off + field_off, linkedit_shift);
                 }
             }
-            LC_FUNCTION_STARTS | LC_DATA_IN_CODE | LC_DYLD_EXPORTS_TRIE | LC_SEGMENT_SPLIT_INFO
-                if lc.size >= 16 =>
-            {
+            cmd if LINKEDIT_DATA_LCS.contains(&cmd) && lc.size >= 16 => {
                 // linkedit_data_command: dataoff(+8)
+                shift_lc_u32_field(data, lc_off + 8, linkedit_shift);
+            }
+            LC_TWOLEVEL_HINTS if lc.size >= 16 => {
+                // twolevel_hints_command: offset(+8)
                 shift_lc_u32_field(data, lc_off + 8, linkedit_shift);
             }
             LC_DYLD_CHAINED_FIXUPS if lc.size >= 16 => {
@@ -1985,6 +2014,51 @@ impl<'a> FixupsBlob<'a> {
     }
 }
 
+/// Size in bytes of one import of a chained fixups blob: `DYLD_CHAINED_IMPORT` (1, 4 bytes),
+/// `DYLD_CHAINED_IMPORT_ADDEND` (2, 8 bytes) or `DYLD_CHAINED_IMPORT_ADDEND64` (3, 16 bytes).
+fn chained_import_size(format: u32) -> Result<usize> {
+    match format {
+        1 => Ok(4),
+        2 => Ok(8),
+        3 => Ok(16),
+        other => bail!("unsupported chained fixups imports_format: {other}"),
+    }
+}
+
+/// An import of the given format: the library with the 1-based `ordinal`, the symbol whose
+/// name is `name_offset` bytes into the symbol strings, not weak, with no addend.
+fn chained_import_record(format: u32, ordinal: u32, name_offset: u32) -> Result<Vec<u8>> {
+    match format {
+        // lib_ordinal:8, weak_import:1, name_offset:23 (and for 2 an i32 addend). The
+        // ordinals from 254 on mean "self", "main executable" and the like.
+        1 | 2 => {
+            if ordinal > 0xFD || name_offset >= 1 << 23 {
+                bail!(
+                    "an import of format {format} cannot name dylib ordinal {ordinal} and a symbol at {name_offset}"
+                );
+            }
+            let mut record = (ordinal | (name_offset << 9)).to_le_bytes().to_vec();
+            if format == 2 {
+                record.extend_from_slice(&0i32.to_le_bytes());
+            }
+            Ok(record)
+        }
+        // lib_ordinal:16, weak_import:1, reserved:15, name_offset:32, then an u64 addend.
+        // The ordinals from 0xFFF0 on are the special ones.
+        3 => {
+            if ordinal >= 0xFFF0 {
+                bail!("an import of format 3 cannot name dylib ordinal {ordinal}");
+            }
+            let mut record = (u64::from(ordinal) | (u64::from(name_offset) << 32))
+                .to_le_bytes()
+                .to_vec();
+            record.extend_from_slice(&0u64.to_le_bytes());
+            Ok(record)
+        }
+        other => bail!("unsupported chained fixups imports_format: {other}"),
+    }
+}
+
 /// Rebuild the chained fixups blob adding `extra_count` empty entries for new segments.
 ///
 /// dyld validates that seg_count in the chained fixups header matches the number of
@@ -1999,13 +2073,12 @@ fn rebuild_chained_fixups_add_n_empty_segments(
     extra_count: u32,
 ) -> Result<Vec<u8>> {
     let fixups = FixupsBlob::read(data, ctx)?;
-    // The imports are copied as 4-byte DYLD_CHAINED_IMPORT records.
-    if fixups.imports_count > 0 && fixups.imports_format != 1 {
-        bail!(
-            "unsupported chained fixups imports_format: {} (only DYLD_CHAINED_IMPORT supported)",
-            fixups.imports_format,
-        );
-    }
+    // The imports are copied as they are, whatever their format.
+    let import_size = if fixups.imports_count > 0 {
+        chained_import_size(fixups.imports_format)?
+    } else {
+        4
+    };
     let orig_size = fixups.bytes.len();
     let starts_offset = fixups.starts_offset;
     let imports_count = fixups.imports_count;
@@ -2055,7 +2128,7 @@ fn rebuild_chained_fixups_add_n_empty_segments(
     starts_data.extend_from_slice(orig_sis_data);
 
     // Copy original imports and symbols verbatim
-    let orig_imports_data = fixups.imports(4)?;
+    let orig_imports_data = fixups.imports(import_size)?;
     let orig_symbols = fixups.symbols();
 
     // Recompute offsets (starts_offset unchanged; imports/symbols shift by extra_count*4)
@@ -2116,21 +2189,7 @@ fn build_chained_fixups_with_shmat(
     let starts_offset = fixups.starts_offset;
     let imports_count = fixups.imports_count;
     let imports_format = fixups.imports_format;
-
-    if imports_format != 1 {
-        bail!(
-            "unsupported chained fixups imports_format: {} (only DYLD_CHAINED_IMPORT supported)",
-            imports_format,
-        );
-    }
-
-    // The import is a 4-byte record whose library ordinal has 8 bits; the values from 254
-    // on mean something else, so a higher ordinal cannot be written.
-    if libsystem_ordinal > 0xFD {
-        bail!(
-            "libSystem is dylib ordinal {libsystem_ordinal}, which a DYLD_CHAINED_IMPORT cannot encode"
-        );
-    }
+    let import_size = chained_import_size(imports_format)?;
 
     // Parse starts_in_image
     let orig_seg_count = fixups.seg_offsets.len() as u32;
@@ -2213,21 +2272,18 @@ fn build_chained_fixups_with_shmat(
     starts_data.extend_from_slice(orig_sis_data);
     starts_data.extend_from_slice(&tr_cov_sis);
 
-    // Copy original imports (4 bytes each for format 1)
-    let orig_imports_data = fixups.imports(4)?;
+    // Copy original imports (in whatever format they are)
+    let orig_imports_data = fixups.imports(import_size)?;
 
     // Copy original symbols
     let orig_symbols = fixups.symbols();
 
-    // Build new _shmat import: lib_ordinal(8) | weak_import(1) | name_offset(23)
-    // lib_ordinal is 1-based index into LC_LOAD_DYLIB commands; use the libSystem ordinal.
-    // shmat is in /usr/lib/libSystem.B.dylib (re-exported from libsystem_kernel.dylib).
+    // Build the new _shmat import, in the format of the others. The library ordinal is the
+    // 1-based index of libSystem among the dylib load commands; shmat is in
+    // /usr/lib/libSystem.B.dylib (re-exported from libsystem_kernel.dylib).
     let shmat_name_offset = u32::try_from(orig_symbols.len())
-        .ok()
-        .filter(|&offset| offset < 1 << 23)
         .context("chained fixups: the symbol strings are too long to name another import")?;
-    let shmat_import: u32 = libsystem_ordinal /* lib_ordinal in bits 0-7, weak_import=0 in bit 8 */
-        | (shmat_name_offset << 9);
+    let shmat_import = chained_import_record(imports_format, libsystem_ordinal, shmat_name_offset)?;
 
     // Compute final offsets (all relative to blob start)
     let new_starts_offset = starts_offset as u32; // keep same padding as original
@@ -2238,7 +2294,7 @@ fn build_chained_fixups_with_shmat(
         .checked_add(1)
         .context("chained fixups: too many imports")?;
     let new_symbols_offset =
-        u32::try_from(new_imports_offset as usize + orig_imports_data.len() + 4)
+        u32::try_from(new_imports_offset as usize + orig_imports_data.len() + shmat_import.len())
             .context("chained fixups: blob is too large")?;
 
     // Assemble final blob
@@ -2261,7 +2317,7 @@ fn build_chained_fixups_with_shmat(
 
     // Imports (original + new)
     blob.extend_from_slice(orig_imports_data);
-    blob.extend_from_slice(&shmat_import.to_le_bytes());
+    blob.extend_from_slice(&shmat_import);
 
     // Symbols (original + "_shmat\0")
     blob.extend_from_slice(orig_symbols);
@@ -4319,6 +4375,36 @@ mod tests {
                 .expect("the intact blob");
         assert_eq!(ordinal, blob.imports_count);
         assert!(rebuilt.len() > blob.bytes.len());
+    }
+
+    #[test]
+    fn test_chained_import_records_follow_their_formats() {
+        assert_eq!(chained_import_size(1).unwrap(), 4);
+        assert_eq!(chained_import_size(2).unwrap(), 8);
+        assert_eq!(chained_import_size(3).unwrap(), 16);
+        assert!(chained_import_size(0).is_err());
+        assert!(chained_import_size(4).is_err());
+
+        // lib_ordinal:8, weak_import:1, name_offset:23
+        let one = chained_import_record(1, 2, 0x10).unwrap();
+        assert_eq!(one, ((0x10u32 << 9) | 2).to_le_bytes());
+        // The same, then an i32 addend.
+        let two = chained_import_record(2, 2, 0x10).unwrap();
+        assert_eq!(&two[..4], &one[..]);
+        assert_eq!(&two[4..], &0i32.to_le_bytes());
+        // lib_ordinal:16, weak_import:1, reserved:15, name_offset:32, then an u64 addend.
+        let three = chained_import_record(3, 300, 0x1_0000).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(three[..8].try_into().unwrap()),
+            300 | (0x1_0000u64 << 32)
+        );
+        assert_eq!(&three[8..], &0u64.to_le_bytes());
+
+        // What a format cannot hold is refused, not truncated.
+        assert!(chained_import_record(1, 254, 0).is_err());
+        assert!(chained_import_record(2, 1, 1 << 23).is_err());
+        assert!(chained_import_record(3, 0xFFF0, 0).is_err());
+        assert!(chained_import_record(3, 300, u32::MAX).is_ok());
     }
 
     #[test]
