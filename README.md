@@ -399,8 +399,10 @@ cd fuzz
 cargo +nightly fuzz run fuzz_elf_patch corpus/fuzz_elf_patch seeds/elf
 ```
 
-`fuzz/seeds/` is the starting corpus. `cargo test --test rewrite_bytes_e2e` also damages real
-programs at random for a bounded time (`TRUANT_SMOKE_ITERATIONS=40000` makes that run much longer).
+`fuzz/seeds/` is the starting corpus. An input that has crashed a target goes into
+`fuzz/regressions/<format>/`, and `cargo test --test rewrite_bytes_e2e` replays every file there.
+The same test file also damages real programs at random for a bounded time
+(`TRUANT_SMOKE_ITERATIONS=40000` makes that run much longer).
 
 ### CI matrix
 

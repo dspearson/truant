@@ -336,3 +336,120 @@ fn damaged_elf_files_give_errors_not_panics() {
         }
     }
 }
+
+/// The configuration `fuzz_elf_patch` derives from the last byte of its input (and the entry
+/// point from the ELF header), so that the checked-in inputs replay exactly what the fuzzer
+/// ran.
+fn fuzz_config(data: &[u8]) -> Option<truant::RewriteConfig> {
+    let &flags = data.last()?;
+    let entry = data
+        .get(0x18..0x20)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(u64::from_le_bytes);
+    let mut config = memory_config(Path::new("/nonexistent/output"));
+    config.forkserver = flags & 1 != 0;
+    config.heap_san = flags & 2 != 0;
+    config.persistent_addr = if flags & 4 != 0 { entry } else { None };
+    config.persistent_count = 1 + u32::from(flags >> 4);
+    config.defer = flags & 8 != 0 && flags & 1 != 0 && flags & 4 != 0;
+    config.no_coverage = flags & 0x80 != 0 && flags & 4 == 0;
+    Some(config)
+}
+
+/// Every input in fuzz/regressions (inputs that once crashed a fuzz target) goes through the
+/// same code as the fuzz targets and must not panic. Add new crashers there, in the directory
+/// of their format.
+#[test]
+fn the_inputs_that_crashed_the_fuzzer_do_not_panic_any_more() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions");
+    let mut replayed = 0;
+    for format in ["elf", "pe", "macho"] {
+        let Ok(entries) = std::fs::read_dir(root.join(format)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let data = std::fs::read(entry.path()).unwrap();
+            let Some(config) = fuzz_config(&data) else {
+                continue;
+            };
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                truant::rewrite_bytes(data.clone(), &config)
+            }));
+            assert!(
+                outcome.is_ok(),
+                "{} makes rewrite_bytes panic",
+                entry.path().display()
+            );
+            replayed += 1;
+        }
+    }
+    assert!(
+        replayed >= 1,
+        "no regression inputs found in {}",
+        root.display()
+    );
+}
+
+/// Set a field of the `.text` section header of an ELF64 image.
+fn set_text_header_field(elf: &mut [u8], field_offset: usize, value: u64) {
+    let word = |elf: &[u8], at: usize, width: usize| -> usize {
+        let mut bytes = [0u8; 8];
+        bytes[..width].copy_from_slice(&elf[at..at + width]);
+        u64::from_le_bytes(bytes) as usize
+    };
+    let shoff = word(elf, 0x28, 8);
+    let shentsize = word(elf, 0x3A, 2);
+    let shnum = word(elf, 0x3C, 2);
+    let shstrndx = word(elf, 0x3E, 2);
+    let strtab = word(elf, shoff + shstrndx * shentsize + 0x18, 8);
+    for i in 0..shnum {
+        let header = shoff + i * shentsize;
+        let name = strtab + word(elf, header, 4);
+        if elf[name..].starts_with(b".text\0") {
+            elf[header + field_offset..header + field_offset + 8]
+                .copy_from_slice(&value.to_le_bytes());
+            return;
+        }
+    }
+    panic!("no .text section");
+}
+
+/// A `.text` section header that claims bytes beyond the end of the file used to be trusted:
+/// the persistent-mode entry (and others) sliced the file with it and panicked. Found by
+/// `fuzz_elf_patch`.
+#[test]
+fn a_text_section_that_leaves_the_file_is_refused_not_sliced() {
+    let seed = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/elf/rewritable_static.bin"),
+    )
+    .unwrap();
+    let entry = u64::from_le_bytes(seed[0x18..0x20].try_into().unwrap());
+    let healthy = truant::rewrite_bytes(seed.clone(), &memory_config(Path::new("/x")))
+        .expect("the undamaged seed rewrites");
+    assert!(healthy.result.blocks_instrumented > 0);
+
+    for (what, field, value) in [
+        ("sh_size", 0x20usize, 0x4000_0000u64),
+        ("sh_size", 0x20, u64::MAX),
+        ("sh_offset", 0x18, 0xFFFF_FFFF_0000),
+        ("sh_offset", 0x18, u64::MAX - 4),
+        ("sh_addr", 0x10, u64::MAX - 8),
+    ] {
+        let mut damaged = seed.clone();
+        set_text_header_field(&mut damaged, field, value);
+        for persistent in [None, Some(entry)] {
+            let mut config = memory_config(Path::new("/x"));
+            config.persistent_addr = persistent;
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                truant::rewrite_bytes(damaged.clone(), &config)
+            }));
+            let result = outcome.unwrap_or_else(|_| {
+                panic!("{what}={value:#x} persistent={persistent:x?}: rewrite panicked")
+            });
+            assert!(
+                result.is_err(),
+                "{what}={value:#x} persistent={persistent:x?}: expected a refusal"
+            );
+        }
+    }
+}

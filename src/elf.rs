@@ -165,8 +165,20 @@ impl ElfContext {
             );
         }
 
+        check_segment_extents(&elf)?;
+
         // Find .text section
         let text = find_text_section(&elf).context("no .text section found")?;
+        if !extent_in_file(text.offset, text.size, data.len())
+            || text.va.checked_add(text.size).is_none()
+        {
+            bail!(
+                ".text section (offset 0x{:x}, size 0x{:x}, address 0x{:x}) lies outside the file",
+                text.offset,
+                text.size,
+                text.va
+            );
+        }
 
         // Find PT_NOTE segment (candidate for conversion)
         let note_segment = find_note_segment(&elf);
@@ -237,7 +249,7 @@ impl ElfContext {
         };
 
         // Find PLT ranges
-        let plt_ranges = find_plt_ranges(&elf);
+        let plt_ranges = find_plt_ranges(&elf, data.len());
 
         // Program header entry size
         let phdr_entry_size = elf.header.e_phentsize as u64;
@@ -650,11 +662,48 @@ fn va_to_file_offset(loads: &[&goblin::elf::ProgramHeader], va: u64) -> Option<u
     None
 }
 
-fn find_plt_ranges(elf: &Elf) -> Vec<PltRange> {
+/// Whether `size` bytes at file offset `offset` lie inside a file of `file_len` bytes.
+fn extent_in_file(offset: u64, size: u64, file_len: usize) -> bool {
+    offset
+        .checked_add(size)
+        .is_some_and(|end| end <= file_len as u64)
+}
+
+/// Reject loadable segments whose file or address extent overflows 64 bits, so that the
+/// offset and address arithmetic done on them everywhere else cannot.
+fn check_segment_extents(elf: &Elf) -> Result<()> {
+    for (i, ph) in elf.program_headers.iter().enumerate() {
+        if ph.p_type != program_header::PT_LOAD {
+            continue;
+        }
+        let in_file = ph.p_offset.checked_add(ph.p_filesz).is_some();
+        let in_memory = ph
+            .p_vaddr
+            .checked_add(ph.p_filesz.max(ph.p_memsz))
+            .is_some();
+        if !in_file || !in_memory {
+            bail!(
+                "program header {i}: the loadable segment (offset 0x{:x}, address 0x{:x}, \
+                 file size 0x{:x}, memory size 0x{:x}) runs past the end of the address space",
+                ph.p_offset,
+                ph.p_vaddr,
+                ph.p_filesz,
+                ph.p_memsz
+            );
+        }
+    }
+    Ok(())
+}
+
+fn find_plt_ranges(elf: &Elf, file_len: usize) -> Vec<PltRange> {
     let mut ranges = Vec::new();
     for sh in &elf.section_headers {
         let name = elf.shdr_strtab.get_at(sh.sh_name).unwrap_or("");
-        if name == ".plt" || name == ".plt.sec" || name == ".plt.got" {
+        if (name == ".plt" || name == ".plt.sec" || name == ".plt.got")
+            // A section that leaves the file (or the address space) cannot hold code.
+            && extent_in_file(sh.sh_offset, sh.sh_size, file_len)
+            && sh.sh_addr.checked_add(sh.sh_size).is_some()
+        {
             ranges.push(PltRange {
                 va: sh.sh_addr,
                 size: sh.sh_size,

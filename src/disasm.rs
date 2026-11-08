@@ -323,21 +323,28 @@ pub fn extract_displaced_bytes(
             "VA 0x{:x} is not in any executable section (.text 0x{:x}..0x{:x}, {} PLT ranges)",
             va,
             ctx.text.va,
-            ctx.text.va + ctx.text.size,
+            ctx.text.va.saturating_add(ctx.text.size),
             ctx.plt_ranges.len(),
         )
     })?;
 
-    let offset_in_sec = (va - sec_va) as usize;
-    let file_offset = sec_offset as usize + offset_in_sec;
-    let remaining = sec_size as usize - offset_in_sec;
+    // The section headers say where the bytes are; they may be wrong about the file.
+    let outside = || anyhow::anyhow!("the code at VA 0x{va:x} lies outside the file");
+    let offset_in_sec = va.checked_sub(sec_va).ok_or_else(outside)?;
+    let remaining = sec_size.checked_sub(offset_in_sec).ok_or_else(outside)?;
+    let file_offset = sec_offset
+        .checked_add(offset_in_sec)
+        .and_then(|o| usize::try_from(o).ok())
+        .ok_or_else(outside)?;
+    let available = data.get(file_offset..).ok_or_else(outside)?;
+    let slice = &available[..available
+        .len()
+        .min(usize::try_from(remaining).unwrap_or(usize::MAX))];
 
     // AArch64: fixed 4-byte instruction width, no variable-length decoding needed.
-    if min_bytes == 4 && remaining >= 4 {
-        return Ok((data[file_offset..file_offset + 4].to_vec(), 4));
+    if min_bytes == 4 && slice.len() >= 4 {
+        return Ok((slice[..4].to_vec(), 4));
     }
-
-    let slice = &data[file_offset..file_offset + remaining];
 
     let mut decoder = Decoder::with_ip(64, slice, va, DecoderOptions::NONE);
     let mut total = 0usize;
@@ -347,7 +354,7 @@ pub fn extract_displaced_bytes(
         if instr.is_invalid() {
             anyhow::bail!(
                 "invalid instruction at 0x{:x} while extracting displaced bytes",
-                va + total as u64,
+                va.wrapping_add(total as u64),
             );
         }
         total += instr.len();
@@ -362,7 +369,7 @@ pub fn extract_displaced_bytes(
         );
     }
 
-    Ok((data[file_offset..file_offset + total].to_vec(), total))
+    Ok((slice[..total].to_vec(), total))
 }
 
 /// FNV-1a hash of a u64, folded to 16 bits via XOR.
