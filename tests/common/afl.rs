@@ -271,11 +271,27 @@ impl Drop for ForkServer {
     }
 }
 
+/// A pipe whose ends are closed on exec. Linux creates it that way atomically; elsewhere
+/// (there is no `pipe2` on macOS) the flag is set right after.
 fn pipe() -> (RawFd, RawFd) {
     let mut fds = [0 as RawFd; 2];
-    // SAFETY: `fds` has room for the two descriptors pipe2 writes.
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    assert_eq!(rc, 0, "pipe2 failed: {}", std::io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `fds` has room for the two descriptors pipe2 writes.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(rc, 0, "pipe2 failed: {}", std::io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `fds` has room for the two descriptors pipe writes.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "pipe failed: {}", std::io::Error::last_os_error());
+        for fd in fds {
+            // SAFETY: `fd` was just returned by pipe(2) and is open.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(rc, 0, "fcntl failed: {}", std::io::Error::last_os_error());
+        }
+    }
     (fds[0], fds[1])
 }
 
