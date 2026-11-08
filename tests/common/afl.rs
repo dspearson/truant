@@ -134,7 +134,8 @@ impl Exec {
 /// A target running under a forkserver driven by this test, like afl-fuzz would.
 pub struct ForkServer {
     child: Child,
-    control: File,
+    /// Our end of the control pipe; `None` once the fuzzer has hung up.
+    control: Option<File>,
     status: File,
     input: File,
     last_pid: Option<i32>,
@@ -191,7 +192,7 @@ impl ForkServer {
         let mut server = ForkServer {
             child: child.expect("spawned"),
             // SAFETY: freshly created descriptors that nothing else owns.
-            control: unsafe { File::from_raw_fd(control_write) },
+            control: Some(unsafe { File::from_raw_fd(control_write) }),
             status: unsafe { File::from_raw_fd(status_read) },
             input,
             last_pid: None,
@@ -202,6 +203,28 @@ impl ForkServer {
             .read_answer(&mut hello)
             .expect("the target did not say hello: no forkserver in the rewritten binary?");
         server
+    }
+
+    /// pid of the child of the most recent execution.
+    pub fn last_pid(&self) -> Option<i32> {
+        self.last_pid
+    }
+
+    /// Close the control pipe, as afl-fuzz does when it is done, and wait for the forkserver
+    /// to exit. Panics if it does not do so promptly (it would be running the target).
+    pub fn hang_up(&mut self) -> std::process::ExitStatus {
+        self.control = None;
+        let deadline = Instant::now() + ANSWER_LIMIT;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait failed") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the forkserver did not exit after the control pipe closed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn read_answer(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
@@ -218,6 +241,8 @@ impl ForkServer {
         self.shm.clear();
 
         self.control
+            .as_mut()
+            .expect("the fuzzer already hung up")
             .write_all(&[0; 4])
             .expect("the forkserver is gone");
         let mut word = [0u8; 4];

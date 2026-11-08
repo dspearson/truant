@@ -69,9 +69,11 @@ pub struct RewriteConfig {
     pub sidecar_san: bool,
     /// Virtual address of function to wrap for persistent mode (skip re-fork).
     pub persistent_addr: Option<u64>,
-    /// Number of iterations before re-forking in persistent mode (default 1000).
+    /// Number of iterations before re-forking in persistent mode (default 1000). Must be at
+    /// least 1 when `persistent_addr` is set.
     pub persistent_count: u32,
-    /// Defer forkserver to persistent entry point (requires persistent_addr).
+    /// Defer forkserver to persistent entry point (requires `persistent_addr` and
+    /// `forkserver`).
     /// Target runs all init code (dlopen, etc.) before forking — forked children
     /// inherit loaded libraries with zero re-init overhead.
     pub defer: bool,
@@ -406,8 +408,42 @@ int main(int argc, char **argv) {{
     })
 }
 
+/// Reject combinations of persistent-mode settings that cannot work, before touching the
+/// input.
+fn check_persistent_config(config: &RewriteConfig) -> error::Result<()> {
+    if config.persistent_addr.is_some() && config.persistent_count == 0 {
+        return Err(TruantError::InvalidConfig(
+            "persistent_count must be at least 1".into(),
+        ));
+    }
+    if config.defer {
+        if config.persistent_addr.is_none() {
+            return Err(TruantError::InvalidConfig(
+                "defer places the forkserver at the persistent address, so it needs \
+                 persistent_addr"
+                    .into(),
+            ));
+        }
+        if !config.forkserver {
+            return Err(TruantError::InvalidConfig(
+                "defer starts the forkserver at the persistent address, so it cannot be \
+                 combined with forkserver: false (--no-forkserver)"
+                    .into(),
+            ));
+        }
+    }
+    if config.persistent_addr.is_some() && !config.forkserver {
+        tracing::warn!(
+            "persistent mode without a forkserver cannot loop: the output runs the function \
+             once, like the original"
+        );
+    }
+    Ok(())
+}
+
 /// Rewrite an ELF binary with AFL-compatible coverage instrumentation.
 pub fn rewrite(config: &RewriteConfig) -> error::Result<RewriteResult> {
+    check_persistent_config(config)?;
     let data = std::fs::read(&config.input)
         .with_context(|| format!("failed to read {}", config.input.display()))?;
 

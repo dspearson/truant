@@ -57,7 +57,10 @@ fn main() -> Result<()> {
             Arg::new("no_forkserver")
                 .long("no-forkserver")
                 .action(ArgAction::SetTrue)
-                .help("Omit forkserver from init code"),
+                .help(
+                    "Omit forkserver from init code (persistent mode then runs the function \
+                     once, like the original)",
+                ),
         )
         .arg(
             Arg::new("dry_run")
@@ -92,9 +95,9 @@ fn main() -> Result<()> {
         .arg(
             Arg::new("persistent_count")
                 .long("persistent-count")
-                .value_parser(clap::value_parser!(u64))
+                .value_parser(clap::value_parser!(u32).range(1..))
                 .default_value("1000")
-                .help("Iterations per forkserver child in persistent mode"),
+                .help("Iterations per forkserver child in persistent mode (1 to 4294967295)"),
         )
         .arg(
             Arg::new("no_defer")
@@ -195,14 +198,15 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
     let heap_san = matches.get_flag("heap_san");
     let sidecar_san = matches.get_flag("sidecar_san");
     let persistent_count = matches
-        .get_one::<u64>("persistent_count")
+        .get_one::<u32>("persistent_count")
         .copied()
-        .unwrap_or(1000) as u32;
+        .unwrap_or(1000);
 
     let persistent_addr: Option<u64> = matches.get_one::<u64>("persistent_addr").copied();
 
     let no_defer = matches.get_flag("no_defer");
-    let defer = persistent_addr.is_some() && !no_defer;
+    // The deferred forkserver is a forkserver: without one there is nothing to defer.
+    let defer = persistent_addr.is_some() && !no_defer && !no_forkserver;
 
     let instrument_modules: Option<Vec<String>> = matches
         .get_many::<String>("instrument_modules")

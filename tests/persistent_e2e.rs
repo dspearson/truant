@@ -197,3 +197,135 @@ fn a_crash_is_reported_and_the_next_execution_starts_a_new_process() {
         assert_eq!(after.exit_code(), Some(0));
     }
 }
+
+/// The state letter of a process from /proc, or `None` when it no longer exists.
+fn process_state(pid: i32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // "pid (name) S ..." where the name may itself contain spaces or parentheses.
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
+#[test]
+fn hanging_up_ends_the_forkserver_and_the_child_parked_between_iterations() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    for (forkserver, defer) in SETUPS {
+        let dir = test_dir();
+        let b = build(dir.path(), "-no-pie", 1000, forkserver, defer);
+        let (mut server, mut out) = start_server(&b.rewritten);
+        let run = server.run(b"a");
+        let label = format!("forkserver={forkserver} defer={defer}");
+        // After one execution the child is parked, waiting for the next one.
+        assert_eq!(process_state(run.pid), Some('T'), "{label}");
+
+        let status = server.hang_up();
+        assert!(
+            status.success(),
+            "{label}: forkserver ended with {status:?}"
+        );
+        // Nobody is left to resume it, so it has to go away: gone or a zombie, not stopped.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !matches!(process_state(run.pid), None | Some('Z')) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{label}: the parked child {} is still around ({:?})",
+                run.pid,
+                process_state(run.pid)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // And the forkserver did not run the target itself on the way out.
+        assert_eq!(contents(&mut out), "scale=2.50 paths=1\n", "{label}");
+    }
+}
+
+#[test]
+fn contradictory_persistent_settings_are_refused() {
+    let dir = test_dir();
+    let output = dir.path().join("out");
+    let base = || coverage_config(Path::new("/usr/bin/true"), &output);
+
+    let mut zero = base();
+    zero.persistent_addr = Some(0x1000);
+    zero.persistent_count = 0;
+    let err = truant::rewrite(&zero).expect_err("a count of zero");
+    assert!(format!("{err:#}").contains("persistent_count"), "{err:#}");
+
+    let mut no_server = base();
+    no_server.persistent_addr = Some(0x1000);
+    no_server.defer = true;
+    no_server.forkserver = false;
+    let err = truant::rewrite(&no_server).expect_err("deferred without a forkserver");
+    assert!(format!("{err:#}").contains("forkserver"), "{err:#}");
+
+    let mut no_address = base();
+    no_address.defer = true;
+    let err = truant::rewrite(&no_address).expect_err("deferred without an address");
+    assert!(format!("{err:#}").contains("persistent"), "{err:#}");
+
+    assert!(
+        !output.exists(),
+        "nothing may be written for a refused config"
+    );
+}
+
+#[test]
+fn the_command_line_rejects_counts_that_do_not_fit() {
+    // 4294967296 used to wrap to 0 on its way into the u32 field.
+    for (bad, names_the_option) in [
+        ("0", true),
+        ("4294967296", true),
+        ("lots", true),
+        // clap reads a leading dash as the start of another option.
+        ("-1", false),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_truant"))
+            .args([
+                "/usr/bin/true",
+                "-o",
+                "/dev/null",
+                "--persistent-addr",
+                "0x1000",
+            ])
+            .args(["--persistent-count", bad])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "--persistent-count {bad} was accepted"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if names_the_option {
+            assert!(stderr.contains("persistent-count"), "{bad}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn without_a_forkserver_there_is_no_deferred_forkserver() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let original = compile_bin_flags(dir.path(), "target", TARGET, &["-O1", "-no-pie"]);
+    let addr = find_symbol_va(&original, "fuzz_one").unwrap();
+    let run = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_truant"))
+            .arg(&original)
+            .arg("-o")
+            .arg(dir.path().join("out"))
+            .args(["--persistent-addr", &format!("{addr:#x}")])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(run(&[]).contains("(deferred forkserver)"));
+    assert!(!run(&["--no-forkserver"]).contains("(deferred forkserver)"));
+}

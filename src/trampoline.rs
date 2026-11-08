@@ -201,6 +201,33 @@ fn relocate_instructions(bytes: &[u8], orig_ip: u64, new_ip: u64) -> Result<Vec<
     )
 }
 
+/// Emit `if (child_stopped) kill(<pid register>, SIGKILL);` for a forkserver that is about
+/// to exit. The pid is in r13d; `rex`, `op` and `modrm` encode the `mov edi, r13d`.
+fn emit_kill_parked_child(
+    code: &mut Vec<u8>,
+    base_va: u64,
+    persistent_data_va: u64,
+    rex: u8,
+    op: u8,
+    modrm: u8,
+) {
+    // cmp byte [rip+child_stopped], 0     ; 7 bytes: 80 3D <disp32> 00
+    let ip = base_va + code.len() as u64 + 7;
+    code.extend_from_slice(&[0x80, 0x3D]);
+    code.extend_from_slice(
+        &(((persistent_data_va + PD_CHILD_STOPPED) as i64 - ip as i64) as i32).to_le_bytes(),
+    );
+    code.push(0x00);
+    // je +15 (skip the kill)
+    code.extend_from_slice(&[0x74, 0x0F]);
+    code.push(0xB8); // mov eax, 62 (SYS_kill)
+    code.extend_from_slice(&62u32.to_le_bytes());
+    code.extend_from_slice(&[rex, op, modrm]); // mov edi, r13d
+    code.push(0xBE); // mov esi, 9 (SIGKILL)
+    code.extend_from_slice(&9u32.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+}
+
 /// Generate the init + forkserver code.
 ///
 /// This code:
@@ -651,6 +678,28 @@ pub fn generate_init_code(
         let jmp_epilogue_pos = code.len();
         code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // placeholder
 
+        // .exit_eof: the fuzzer closed the control pipe: it is done with this forkserver.
+        // The process must end here. Falling into the epilogue would run the whole target
+        // once more inside the forkserver, with whatever side effects that has.
+        let exit_eof = code.len();
+        if let Some(pd_va) = persistent_data_va {
+            // A persistent child is parked in SIGSTOP and nobody else will ever resume or
+            // collect it: kill it (r13d still holds its pid).
+            emit_kill_parked_child(&mut code, init_va, pd_va, 0x44, 0x89, 0xEF);
+        }
+        code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
+        code.push(0xB8); // mov eax, 231 (SYS_exit_group)
+        code.extend_from_slice(&231u32.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0x05]); // syscall
+
+        // .exit_fork_failed: no child can be created. Exit non-zero; the fuzzer sees the
+        // status pipe close instead of a target that ran outside its control.
+        let exit_fork_failed = code.len();
+        code.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1
+        code.push(0xB8); // mov eax, 231 (SYS_exit_group)
+        code.extend_from_slice(&231u32.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0x05]); // syscall
+
         // .no_forkserver: (forkserver handshake failed — run without)
         let no_forkserver = code.len();
         let rel = (no_forkserver as i32) - (js_no_fork_pos as i32 + 6);
@@ -658,10 +707,10 @@ pub fn generate_init_code(
 
         // .epilogue:
         let epilogue = code.len();
-        // Fix up jne_epilogue_pos, js_epilogue_pos, jmp_epilogue_pos
-        let rel = (epilogue as i32) - (jne_epilogue_pos as i32 + 6);
+        // Fix up the exits and the child's jump to the epilogue
+        let rel = (exit_eof as i32) - (jne_epilogue_pos as i32 + 6);
         code[jne_epilogue_pos + 2..jne_epilogue_pos + 6].copy_from_slice(&rel.to_le_bytes());
-        let rel = (epilogue as i32) - (js_epilogue_pos as i32 + 6);
+        let rel = (exit_fork_failed as i32) - (js_epilogue_pos as i32 + 6);
         code[js_epilogue_pos + 2..js_epilogue_pos + 6].copy_from_slice(&rel.to_le_bytes());
         let rel = (epilogue as i32) - (jmp_epilogue_pos as i32 + 5);
         code[jmp_epilogue_pos + 1..jmp_epilogue_pos + 5].copy_from_slice(&rel.to_le_bytes());
@@ -1371,6 +1420,9 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
         code[jne_exit_parent_pos + 2..jne_exit_parent_pos + 6].copy_from_slice(&rel.to_le_bytes());
         let rel = (exit_parent as i32) - (js_exit_parent_pos as i32 + 6);
         code[js_exit_parent_pos + 2..js_exit_parent_pos + 6].copy_from_slice(&rel.to_le_bytes());
+
+        // A child parked in SIGSTOP would never be resumed or collected: kill it.
+        emit_kill_parked_child(&mut code, wrapper_va, persistent_data_va, 0x44, 0x89, 0xEF);
 
         // SYS_exit_group(0)
         code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
