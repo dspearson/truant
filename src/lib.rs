@@ -998,9 +998,11 @@ fn rewrite_impl(
                 // All modern macOS executables (and dylibs) are PIE.
                 true
             } else {
+                // PIE executables and shared objects are both ET_DYN; `is_shared_object`
+                // is only true for the latter.
                 ctx.as_any()
                     .downcast_ref::<ElfBinaryContext>()
-                    .map(|e| e.inner().is_shared_object)
+                    .map(|e| hook_preload::elf_is_pie(e.inner().e_type))
                     .unwrap_or(false)
             };
             let hook_data_va = patch_result.hook_data_va;

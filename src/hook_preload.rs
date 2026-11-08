@@ -6,7 +6,12 @@
 //! function pointers to the data slots in the rewritten binary's new segment.
 //!
 //! This module generates the C source for that companion .so and compiles it.
+//!
+//! The companion is preloaded into every process the hooked program starts
+//! (`system()`, `fork` + `exec`), so its constructor first looks for the rewritten
+//! object in the process and does nothing when there is none.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -22,13 +27,35 @@ pub struct HookPreloadSpec {
     /// Toggle byte VAs: (toggle_index, toggle_va) for each hook.
     /// Used to write initial toggle values from the companion .so.
     pub toggle_vas: Vec<(usize, u64)>,
-    /// Whether the rewritten binary is PIE (position-independent executable).
+    /// Whether the rewritten binary is position independent (ELF `ET_DYN`: a PIE
+    /// executable or a shared object; every Mach-O image). The generated code finds the
+    /// load base at run time either way, so this is informational for ELF.
     pub is_pie: bool,
     /// Whether the target is a Mach-O binary (macOS).
     pub is_macho: bool,
 }
 
+/// Whether an ELF with this `e_type` is loaded at a run-time chosen base address: PIE
+/// executables and shared objects are `ET_DYN`; only `ET_EXEC` has fixed addresses.
+#[must_use]
+pub fn elf_is_pie(e_type: u16) -> bool {
+    e_type == goblin::elf::header::ET_DYN
+}
+
+/// Whether `name` is a C identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+///
+/// Handler names end up in generated C source, so anything else is rejected.
+#[must_use]
+pub fn is_c_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
 /// Build a HookPreloadSpec from resolved hooks and config.
+///
+/// A relative `library_path` is made absolute against the current directory: the
+/// companion runs in whatever directory the hooked program is started from.
 pub fn build_preload_spec(
     hooks: &[ResolvedHook],
     library_path: &Path,
@@ -57,6 +84,8 @@ pub fn build_preload_spec(
         return None;
     }
 
+    let library_path =
+        std::path::absolute(library_path).unwrap_or_else(|_| library_path.to_path_buf());
     Some(HookPreloadSpec {
         library_path: library_path.to_string_lossy().into_owned(),
         handlers,
@@ -66,9 +95,33 @@ pub fn build_preload_spec(
     })
 }
 
+/// `s` as a C string literal, quotes included.
+fn c_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            // Trigraph introducer; octal (not hex) escapes below so that a following
+            // digit cannot extend them.
+            '?' => out.push_str("\\?"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\{:03o}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Generate C source for the companion preload library.
 fn generate_source(spec: &HookPreloadSpec) -> String {
-    let mut src = String::with_capacity(2048);
+    let mut src = String::with_capacity(4096);
 
     src.push_str(
         r#"/* truant hook companion -- preload handler resolver.
@@ -153,119 +206,131 @@ static int write_via_remap(uintptr_t addr, const void *src, size_t len) {
     mach_vm_deallocate(task, alias, region_sz);
     return 0;
 }
-"#,
-        );
-    }
 
-    if spec.is_pie {
-        if spec.is_macho {
-            src.push_str(
-                r#"
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 
-static uintptr_t find_binary_base(void) {
-    /* When loaded via DYLD_INSERT_LIBRARIES, image index 0 may be the
-     * preload dylib rather than the main executable.  Iterate images
-     * and find the one with filetype == MH_EXECUTE. */
+/* The rewritten image is the one that has a truant segment (__TR_COV, or __TR_DAT
+ * when the data page is split off) containing the hook data slots. Any other
+ * process that inherited DYLD_INSERT_LIBRARIES has no such image and is left alone.
+ * On success *base is the image's slide, so slot addresses are base + VA. */
+static int truant_find_image(uintptr_t slot_va, uintptr_t *base) {
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
-        const struct mach_header *hdr = _dyld_get_image_header(i);
-        if (hdr && hdr->filetype == MH_EXECUTE) {
-            return (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+        const struct mach_header_64 *mh =
+            (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!mh || mh->magic != MH_MAGIC_64) {
+            continue;
+        }
+        const struct load_command *lc = (const struct load_command *)(mh + 1);
+        for (uint32_t c = 0; c < mh->ncmds; c++) {
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg =
+                    (const struct segment_command_64 *)lc;
+                if ((strncmp(seg->segname, "__TR_COV", 16) == 0 ||
+                     strncmp(seg->segname, "__TR_DAT", 16) == 0) &&
+                    slot_va >= seg->vmaddr && slot_va - seg->vmaddr < seg->vmsize) {
+                    *base = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+                    return 1;
+                }
+            }
+            lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
         }
     }
-    /* Fallback — should never reach here. */
-    return (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+    return 0;
 }
 "#,
-            );
-        } else {
-            src.push_str(
-                r#"
+        );
+    } else {
+        src.push_str(&format!(
+            r#"
 #include <link.h>
 
-static uintptr_t find_binary_base(void) {
-    /* dl_iterate_phdr callback: find the main binary's load base.
-     * The main binary is the first entry with an empty name. */
-    struct cb_data { uintptr_t base; };
-    static int cb(struct dl_phdr_info *info, size_t size, void *data) {
-        struct cb_data *d = (struct cb_data *)data;
-        if (info->dlpi_name == NULL || info->dlpi_name[0] == '\0') {
-            d->base = info->dlpi_addr;
+/* The rewritten object is the one with a PT_LOAD that carries truant's marker
+ * (p_paddr) and contains the hook data slots. It may be the main executable (PIE or
+ * not) or a shared object. Any other process that inherited LD_PRELOAD (system(),
+ * fork + exec of another program) has no such object and is left alone. */
+struct truant_find {{
+    uintptr_t slot_va;
+    uintptr_t base; /* load bias: slot address = base + VA (0 for a non-PIE executable) */
+    int found;
+}};
+
+static int truant_find_cb(struct dl_phdr_info *info, size_t size, void *data) {{
+    struct truant_find *f = (struct truant_find *)data;
+    (void)size;
+    for (int i = 0; i < info->dlpi_phnum; i++) {{
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_LOAD && ph->p_paddr == 0x{marker:x}ULL &&
+            f->slot_va >= ph->p_vaddr && f->slot_va - ph->p_vaddr < ph->p_memsz) {{
+            f->base = (uintptr_t)info->dlpi_addr;
+            f->found = 1;
             return 1; /* stop iteration */
-        }
-        return 0;
-    }
-    struct cb_data d = { 0 };
-    dl_iterate_phdr(cb, &d);
-    return d.base;
-}
+        }}
+    }}
+    return 0;
+}}
 "#,
-            );
-        }
+            marker = crate::elf::TRUANT_SEGMENT_PADDR,
+        ));
     }
 
     src.push_str("\n__attribute__((constructor))\nstatic void truant_hook_init(void) {\n");
 
+    // Only the process that contains the rewritten object is patched.
+    let first_slot = spec.handlers.first().map_or(0, |(_, va)| *va);
+    if spec.is_macho {
+        src.push_str(&format!(
+            "    uintptr_t base = 0;\n    if (!truant_find_image(0x{first_slot:x}ULL, &base)) {{\n"
+        ));
+    } else {
+        src.push_str(&format!(
+            "    struct truant_find f = {{ 0x{first_slot:x}ULL, 0, 0 }};\n    dl_iterate_phdr(truant_find_cb, &f);\n    uintptr_t base = f.base;\n    if (!f.found) {{\n"
+        ));
+    }
+    src.push_str("        /* Not the rewritten program (a child that inherited the preload). */\n");
+    src.push_str("        return;\n");
+    src.push_str("    }\n\n");
+
     // dlopen the user's hook library
     src.push_str(&format!(
-        "    void *lib = dlopen(\"{}\", RTLD_NOW);\n",
-        spec.library_path.replace('\\', "\\\\").replace('"', "\\\""),
+        "    void *lib = dlopen({}, RTLD_NOW);\n",
+        c_string(&spec.library_path),
     ));
     src.push_str("    if (!lib) {\n");
     src.push_str("        fprintf(stderr, \"truant hook: dlopen failed: %s\\n\", dlerror());\n");
     src.push_str("        abort();\n");
     src.push_str("    }\n\n");
 
-    if spec.is_pie {
-        src.push_str("    uintptr_t base = find_binary_base();\n\n");
-    }
-
-    // For each handler, dlsym and write to the data slot VA.
+    // For each handler, dlsym and write to the data slot VA. Two hooks may name the same
+    // handler, so the pointer variables are numbered rather than named after it.
     // On macOS ARM64, code-signing prevents direct writes to the binary's
     // address space — use write_via_remap() instead.
-    for (name, slot_va) in &spec.handlers {
+    for (i, (name, slot_va)) in spec.handlers.iter().enumerate() {
+        let literal = c_string(name);
         src.push_str(&format!(
-            "    void *{name}_ptr = dlsym(lib, \"{name}\");\n",
-            name = name,
+            "    void *hook_ptr_{i} = dlsym(lib, {literal});\n"
         ));
-        src.push_str(&format!("    if (!{name}_ptr) {{\n", name = name,));
+        src.push_str(&format!("    if (!hook_ptr_{i}) {{\n"));
         src.push_str(&format!(
-            "        fprintf(stderr, \"truant hook: dlsym({name}) failed: %s\\n\", dlerror());\n",
-            name = name,
+            "        fprintf(stderr, \"truant hook: dlsym(%s) failed: %s\\n\", {literal}, dlerror());\n"
         ));
         src.push_str("        abort();\n");
         src.push_str("    }\n");
 
         if spec.is_macho {
             // Use mach_vm_remap alias technique to write through code-signed pages.
-            if spec.is_pie {
-                src.push_str(&format!(
-                    "    if (write_via_remap(base + 0x{:x}ULL, &{}_ptr, sizeof(void *)) != 0) {{\n",
-                    slot_va, name,
-                ));
-            } else {
-                src.push_str(&format!(
-                    "    if (write_via_remap(0x{:x}ULL, &{}_ptr, sizeof(void *)) != 0) {{\n",
-                    slot_va, name,
-                ));
-            }
             src.push_str(&format!(
-                "        fprintf(stderr, \"truant hook: write_via_remap({}) failed\\n\");\n",
-                name,
+                "    if (write_via_remap(base + 0x{slot_va:x}ULL, &hook_ptr_{i}, sizeof(void *)) != 0) {{\n"
+            ));
+            src.push_str(&format!(
+                "        fprintf(stderr, \"truant hook: write_via_remap(%s) failed\\n\", {literal});\n"
             ));
             src.push_str("        abort();\n");
             src.push_str("    }\n\n");
-        } else if spec.is_pie {
-            src.push_str(&format!(
-                "    *(void **)(base + 0x{:x}ULL) = {}_ptr;\n\n",
-                slot_va, name,
-            ));
         } else {
             src.push_str(&format!(
-                "    *(void **)(0x{:x}ULL) = {}_ptr;\n\n",
-                slot_va, name,
+                "    *(void **)(base + 0x{slot_va:x}ULL) = hook_ptr_{i};\n\n"
             ));
         }
     }
@@ -283,39 +348,68 @@ static uintptr_t find_binary_base(void) {
     src
 }
 
+/// The compiler arguments that turn `source` into the companion library `lib`.
+///
+/// `-ldl` comes after the source: with `--as-needed`, which many toolchains default to,
+/// a library named before the objects that use it is dropped and `dlopen` stays
+/// undefined (on glibc before 2.34, where `dlopen` is in libdl).
+fn compiler_args(is_macho: bool, lib: &Path, source: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = if is_macho {
+        vec!["-dynamiclib".into(), "-O2".into()]
+    } else {
+        vec!["-shared".into(), "-fPIC".into(), "-O2".into()]
+    };
+    args.push("-o".into());
+    args.push(lib.into());
+    args.push(source.into());
+    args.push("-ldl".into());
+    args
+}
+
+/// Removes the generated source file when it goes out of scope, whether or not the
+/// compile succeeded.
+struct RemoveOnDrop<'a>(&'a Path);
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
 /// Generate the companion preload .so.
 ///
-/// Writes a C source file next to `output_path`, compiles it, and returns
-/// the path to the resulting `.so`.
+/// Writes a C source file next to `output_path`, compiles it (and removes the source
+/// again), and returns the absolute path to the resulting `.so`.
 pub fn generate_hook_preload_lib(
     output_path: &Path,
     spec: &HookPreloadSpec,
     is_macho: bool,
 ) -> Result<PathBuf> {
+    // Handler names are pasted into C source; refuse anything that is not an identifier.
+    for (name, _) in &spec.handlers {
+        if !is_c_identifier(name) {
+            bail!(
+                "hook handler name {name:?} is not a C identifier \
+                 ([A-Za-z_][A-Za-z0-9_]*)"
+            );
+        }
+    }
+
     let lib_path = hook_preload_lib_path(output_path, is_macho);
+    let lib_path = std::path::absolute(&lib_path).unwrap_or(lib_path);
     let src_path = lib_path.with_extension("c");
 
     let source = generate_source(spec);
     std::fs::write(&src_path, &source)
         .with_context(|| format!("failed to write {}", src_path.display()))?;
+    let _remove_source = RemoveOnDrop(&src_path);
 
     let compilers = ["cc", "gcc", "clang"];
-    let mut last_err = String::new();
-
-    let compile_args: Vec<&str> = if is_macho {
-        vec!["-dynamiclib", "-O2", "-ldl"]
-    } else {
-        vec!["-shared", "-fPIC", "-O2", "-ldl"]
-    };
+    let mut errors = Vec::new();
+    let args = compiler_args(is_macho, &lib_path, &src_path);
 
     for compiler in &compilers {
-        let result = std::process::Command::new(compiler)
-            .args(&compile_args)
-            .args(["-o", lib_path.to_str().unwrap_or("")])
-            .arg(src_path.to_str().unwrap_or(""))
-            .output();
-
-        match result {
+        match std::process::Command::new(compiler).args(&args).output() {
             Ok(output) if output.status.success() => {
                 tracing::info!(
                     "hook preload: compiled companion library {} ({} bytes)",
@@ -324,20 +418,17 @@ pub fn generate_hook_preload_lib(
                 );
                 return Ok(lib_path);
             }
-            Ok(output) => {
-                last_err = String::from_utf8_lossy(&output.stderr).into_owned();
-            }
-            Err(e) => {
-                last_err = e.to_string();
-            }
+            Ok(output) => errors.push(format!(
+                "{compiler}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(e) => errors.push(format!("{compiler}: {e}")),
         }
     }
 
-    let _ = std::fs::remove_file(&src_path);
     bail!(
-        "failed to compile hook companion preload library (tried: {}): {}",
-        compilers.join(", "),
-        last_err,
+        "failed to compile hook companion preload library:\n  {}",
+        errors.join("\n  "),
     );
 }
 
@@ -355,6 +446,16 @@ pub fn hook_preload_lib_path(output_path: &Path, is_macho: bool) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec(handlers: &[(&str, u64)], is_pie: bool, is_macho: bool) -> HookPreloadSpec {
+        HookPreloadSpec {
+            library_path: "/opt/hooks/libhook.so".to_string(),
+            handlers: handlers.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+            toggle_vas: vec![(0, 0x22100)],
+            is_pie,
+            is_macho,
+        }
+    }
 
     #[test]
     fn test_hook_preload_lib_path() {
@@ -386,38 +487,56 @@ mod tests {
         assert!(src.contains("dlsym(lib, \"my_replace\")"));
         assert!(src.contains("0x600100"));
         assert!(src.contains("0x600108"));
-        assert!(!src.contains("find_binary_base"));
     }
 
     #[test]
     fn test_generate_source_pie() {
-        let spec = HookPreloadSpec {
-            library_path: "/opt/hooks/libhook.so".to_string(),
-            handlers: vec![("handler_a".to_string(), 0x22000)],
-            toggle_vas: vec![(0, 0x22100)],
-            is_pie: true,
-            is_macho: false,
-        };
-        let src = generate_source(&spec);
-        assert!(src.contains("find_binary_base"));
+        let src = generate_source(&spec(&[("handler_a", 0x22000)], true, false));
         assert!(src.contains("dl_iterate_phdr"));
         assert!(src.contains("base + 0x22000"));
     }
 
+    /// The load base comes from the object that carries truant's marker, for a PIE
+    /// executable, a non-PIE one and a shared object alike, and a process without that
+    /// object is left alone.
+    #[test]
+    fn test_generate_source_finds_the_rewritten_object() {
+        for is_pie in [false, true] {
+            let src = generate_source(&spec(&[("handler_a", 0x22000)], is_pie, false));
+            let marker = format!("{:x}ULL", crate::elf::TRUANT_SEGMENT_PADDR);
+            assert!(src.contains(&marker), "marker {marker} missing:\n{src}");
+            assert!(src.contains("if (!f.found)"), "{src}");
+            // The gate comes before anything is loaded or written.
+            let gate = src.find("if (!f.found)").unwrap();
+            assert!(gate < src.find("dlopen(").unwrap());
+            assert!(gate < src.find("*(void **)").unwrap());
+        }
+    }
+
+    /// `static` is not allowed on a nested function: the helper is at file scope.
+    #[test]
+    fn test_generate_source_has_no_nested_functions() {
+        for macho in [false, true] {
+            let src = generate_source(&spec(&[("handler_a", 0x22000)], true, macho));
+            let mut depth = 0i32;
+            for line in src.lines() {
+                if depth > 0 && line.trim_start().starts_with("static ") && line.contains('(') {
+                    panic!("nested function definition: {line}");
+                }
+                depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            }
+        }
+    }
+
     #[test]
     fn test_generate_source_pie_macho() {
-        let spec = HookPreloadSpec {
-            library_path: "/opt/hooks/libhook.dylib".to_string(),
-            handlers: vec![("handler_a".to_string(), 0x22000)],
-            toggle_vas: vec![(0, 0x22100)],
-            is_pie: true,
-            is_macho: true,
-        };
-        let src = generate_source(&spec);
-        assert!(src.contains("find_binary_base"));
+        let src = generate_source(&spec(&[("handler_a", 0x22000)], true, true));
         assert!(src.contains("_dyld_get_image_vmaddr_slide"));
+        assert!(src.contains("__TR_COV"));
         assert!(!src.contains("dl_iterate_phdr"));
         assert!(src.contains("base + 0x22000"));
+        // The image is found by its truant segment, like the ELF object by its marker.
+        assert!(src.contains("truant_find_image"));
         // Must use mach_vm_remap alias technique on macOS
         assert!(
             src.contains("write_via_remap"),
@@ -431,6 +550,119 @@ mod tests {
             src.contains("mach/mach_vm.h"),
             "macOS source must include mach/mach_vm.h"
         );
+    }
+
+    /// Two hooks may use the same handler: each gets its own pointer variable (they used
+    /// to be named after the handler, so the second one was a redefinition).
+    #[test]
+    fn test_generate_source_numbers_pointer_variables() {
+        for macho in [false, true] {
+            let src = generate_source(&spec(&[("h", 0x22000), ("h", 0x22008)], true, macho));
+            assert!(
+                src.contains("void *hook_ptr_0 = dlsym(lib, \"h\");"),
+                "{src}"
+            );
+            assert!(
+                src.contains("void *hook_ptr_1 = dlsym(lib, \"h\");"),
+                "{src}"
+            );
+            assert_eq!(src.matches("void *h_ptr").count(), 0);
+        }
+    }
+
+    #[test]
+    fn test_generate_source_escapes_the_library_path() {
+        let mut s = spec(&[("h", 0x22000)], true, false);
+        s.library_path = "/tmp/a\"b\\c\nd?e.so".to_string();
+        let src = generate_source(&s);
+        assert!(
+            src.contains(r#"dlopen("/tmp/a\"b\\c\nd\?e.so", RTLD_NOW)"#),
+            "{src}"
+        );
+    }
+
+    /// The generated C compiles (syntax only), for both the PIE-style and the fixed-address
+    /// executable and with duplicate handlers.
+    #[test]
+    fn test_generated_source_is_valid_c() {
+        use std::io::Write;
+        let have_cc = std::process::Command::new("cc")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !have_cc {
+            eprintln!("SKIP: no C compiler");
+            return;
+        }
+        for is_pie in [false, true] {
+            let src = generate_source(&spec(
+                &[("h", 0x22000), ("h", 0x22008), ("g", 0x22010)],
+                is_pie,
+                false,
+            ));
+            let mut child = std::process::Command::new("cc")
+                .args(["-fsyntax-only", "-Wall", "-Werror", "-x", "c", "-"])
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn cc");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(src.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "generated C does not compile (is_pie={is_pie}):\n{}\n{src}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn test_c_identifier_check() {
+        for ok in ["h", "_h", "my_handler", "a1", "_Z3foov", "H_2"] {
+            assert!(is_c_identifier(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "1a",
+            "a-b",
+            "a b",
+            "a\"; system(\"id\"); //",
+            "a.b",
+            "é",
+            "a\n",
+        ] {
+            assert!(!is_c_identifier(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_generate_hook_preload_lib_rejects_odd_handler_names() {
+        let s = spec(&[("a\"; system(\"id\"); //", 0x22000)], true, false);
+        let err = generate_hook_preload_lib(Path::new("/nonexistent/out"), &s, false)
+            .expect_err("odd handler name must be refused before anything is written");
+        assert!(err.to_string().contains("not a C identifier"), "{err}");
+    }
+
+    #[test]
+    fn test_elf_is_pie() {
+        assert!(elf_is_pie(goblin::elf::header::ET_DYN));
+        assert!(!elf_is_pie(goblin::elf::header::ET_EXEC));
+    }
+
+    #[test]
+    fn test_compiler_args_put_ldl_after_the_source() {
+        for macho in [false, true] {
+            let args = compiler_args(macho, Path::new("/o/lib.so"), Path::new("/o/lib.c"));
+            let pos = |what: &str| args.iter().position(|a| a == what).unwrap();
+            assert!(pos("-ldl") > pos("/o/lib.c"), "{args:?}");
+            assert_eq!(args[pos("-o") + 1], "/o/lib.so");
+        }
     }
 
     #[test]
@@ -490,5 +722,12 @@ mod tests {
         assert_eq!(spec.handlers.len(), 1);
         assert_eq!(spec.handlers[0].0, "my_hook");
         assert_eq!(spec.handlers[0].1, 0x500000);
+        // The library path is absolute: the program is started from any directory.
+        assert!(
+            Path::new(&spec.library_path).is_absolute(),
+            "{}",
+            spec.library_path
+        );
+        assert!(spec.library_path.ends_with("lib.so"));
     }
 }

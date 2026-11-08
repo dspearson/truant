@@ -275,6 +275,11 @@ trait HookResolver {
     fn is_pe32(&self) -> bool {
         false
     }
+    /// Whether library handler names are pasted into generated C source (the companion
+    /// preload library of ELF and Mach-O), and so have to be C identifiers.
+    fn handler_names_are_c_identifiers(&self) -> bool {
+        false
+    }
 }
 
 /// Generic hook resolution using a platform-specific `HookResolver`.
@@ -309,6 +314,17 @@ fn resolve_hooks_generic(
 
         let source = match (&hook.handler, &hook.shellcode) {
             (Some(name), _) => {
+                if resolver.handler_names_are_c_identifiers()
+                    && !crate::hook_preload::is_c_identifier(name)
+                {
+                    bail!(
+                        "hook[{}] (target={}): handler name {:?} is not a C identifier \
+                         ([A-Za-z_][A-Za-z0-9_]*)",
+                        i,
+                        hook.target,
+                        name,
+                    );
+                }
                 let idx = data_slot_index;
                 data_slot_index += 1;
                 HookSource::LibrarySymbol {
@@ -406,6 +422,10 @@ impl HookResolver for ElfResolver<'_> {
 
     fn is_aarch64(&self) -> bool {
         self.ctx.e_machine == 183
+    }
+
+    fn handler_names_are_c_identifiers(&self) -> bool {
+        true
     }
 }
 
@@ -539,6 +559,10 @@ impl HookResolver for MachOResolver<'_> {
 
     fn is_aarch64(&self) -> bool {
         self.ctx.cputype == CPU_TYPE_ARM64
+    }
+
+    fn handler_names_are_c_identifiers(&self) -> bool {
+        true
     }
 }
 
