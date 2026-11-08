@@ -650,7 +650,6 @@ pub fn patch(
     }
 
     // Patch basic blocks in the original binary with a branch to the trampoline.
-    let branch_size = tramp_gen.branch_instruction_size();
     let mut blocks_patched = 0usize;
     for (block, tramp) in &trampolines {
         let file_offset = block.file_offset as usize;
@@ -659,11 +658,10 @@ pub fn patch(
             Ok(branch_bytes) => {
                 data[file_offset..file_offset + branch_bytes.len()].copy_from_slice(&branch_bytes);
 
-                // NOP-pad remaining displaced bytes (x86_64: 0x90 per byte).
-                // On AArch64, displaced_len == branch_size == 4, so this loop is a no-op.
-                for i in branch_size..block.displaced_len {
-                    data[file_offset + i] = 0x90;
-                }
+                // NOP-pad the rest of the displaced window with the architecture's NOP
+                // (x86_64: 0x90 per byte; AArch64: an 8-byte ADRP pair leaves one word).
+                tramp_gen
+                    .pad_after_branch(&mut data[file_offset..file_offset + block.displaced_len]);
                 blocks_patched += 1;
             }
             Err(e) => {
@@ -685,10 +683,9 @@ pub fn patch(
         match tramp_gen.encode_branch(hook.target_va, tramp.va) {
             Ok(branch_bytes) => {
                 data[file_offset..file_offset + branch_bytes.len()].copy_from_slice(&branch_bytes);
-                // NOP-pad remaining displaced bytes (x86_64: 0x90, AArch64: displaced_len == branch_size).
-                for i in branch_size..hook.displaced_len {
-                    data[file_offset + i] = 0x90;
-                }
+                // NOP-pad the rest of the displaced window with the architecture's NOP.
+                tramp_gen
+                    .pad_after_branch(&mut data[file_offset..file_offset + hook.displaced_len]);
                 hooks_applied += group_size;
                 tracing::info!(
                     "hook: patched 0x{:x} → branch 0x{:x} (mode={:?})",

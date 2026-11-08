@@ -40,4 +40,22 @@ pub trait TrampolineGenerator: Send + Sync + std::fmt::Debug {
     /// Size of the branch instruction used to patch block starts.
     /// x86_64: 5 (JMP rel32), AArch64: 4 (B imm26).
     fn branch_instruction_size(&self) -> usize;
+
+    /// The encoding of one NOP, repeated to fill what is left of a displaced window after
+    /// the branch to the trampoline. x86_64: `90` (one byte). AArch64: `D503201F`
+    /// (four bytes, little-endian); an x86 `0x90` in AArch64 code is the high byte of a
+    /// different instruction (`0x90909090` is an `ADRP`).
+    fn padding_unit(&self) -> &'static [u8] {
+        &[0x90]
+    }
+
+    /// Fill `window`, the bytes of a displaced window starting with the ones the branch
+    /// replaced, with NOPs from the end of the branch to the end of the window.
+    fn pad_after_branch(&self, window: &mut [u8]) {
+        let unit = self.padding_unit();
+        let start = self.branch_instruction_size();
+        for (i, byte) in window.iter_mut().skip(start).enumerate() {
+            *byte = unit[i % unit.len()];
+        }
+    }
 }

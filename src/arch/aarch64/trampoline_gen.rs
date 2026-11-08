@@ -1094,6 +1094,11 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
     fn branch_instruction_size(&self) -> usize {
         4
     }
+
+    fn padding_unit(&self) -> &'static [u8] {
+        // NOP = D503201F
+        &[0x1F, 0x20, 0x03, 0xD5]
+    }
 }
 
 // ============================================================

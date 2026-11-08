@@ -1,0 +1,434 @@
+//! Support for the AArch64 tests.
+//!
+//! Nothing AArch64 can run on the machines these tests are written on, so they check what
+//! truant generates by looking at it: a tiny AArch64 ELF is assembled from instruction
+//! words, rewritten with the real pipeline, and the result is decoded with capstone.
+
+#![allow(dead_code)]
+
+use std::path::Path;
+
+use capstone::prelude::*;
+use truant::{RewriteConfig, RewriteResult, rewrite};
+
+/// Where the synthetic executable's first `PT_LOAD` segment starts.
+pub const BASE_VA: u64 = 0x40_0000;
+/// File offset (and offset from `BASE_VA`) of `.text` in the synthetic executable.
+pub const TEXT_OFF: usize = 0x1000;
+/// Virtual address of `.text` in the synthetic executable.
+pub const TEXT_VA: u64 = BASE_VA + TEXT_OFF as u64;
+
+/// A NOP, the AArch64 filler instruction.
+pub const NOP: u32 = 0xD503_201F;
+/// RET (via x30).
+pub const RET: u32 = 0xD65F_03C0;
+
+/// What a symbol in the synthetic file stands for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SymKind {
+    /// A global function (`STT_FUNC`).
+    Func,
+    /// A local mapping symbol (`$x` starts code, `$d` starts data), `STT_NOTYPE`.
+    Mapping,
+}
+
+/// One entry of the synthetic `.symtab`.
+pub struct Sym {
+    pub name: String,
+    pub addr: u64,
+    pub size: u64,
+    pub kind: SymKind,
+}
+
+impl Sym {
+    pub fn func(name: &str, addr: u64, size: u64) -> Self {
+        Sym {
+            name: name.to_string(),
+            addr,
+            size,
+            kind: SymKind::Func,
+        }
+    }
+
+    pub fn mapping(name: &str, addr: u64) -> Self {
+        Sym {
+            name: name.to_string(),
+            addr,
+            size: 0,
+            kind: SymKind::Mapping,
+        }
+    }
+}
+
+/// Little-endian bytes of instruction words.
+pub fn words(w: &[u32]) -> Vec<u8> {
+    w.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn put16(v: &mut Vec<u8>, x: u16) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+fn put32(v: &mut Vec<u8>, x: u32) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+fn put64(v: &mut Vec<u8>, x: u64) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+
+/// Build a statically linked AArch64 `ET_EXEC` file around `text` (raw bytes, loaded at
+/// [`TEXT_VA`]). `entry` is the entry point; `symbols` go into `.symtab`.
+///
+/// The file has the sections `.text`, `.symtab`, `.strtab`, `.shstrtab`, one `PT_LOAD`
+/// (read + execute) and a `PT_NOTE`, which the rewrite turns into the segment it adds.
+pub fn build_elf(text: &[u8], entry: u64, symbols: &[Sym]) -> Vec<u8> {
+    // String tables.
+    let mut strtab = vec![0u8];
+    let mut name_offsets = Vec::new();
+    for s in symbols {
+        name_offsets.push(strtab.len() as u32);
+        strtab.extend_from_slice(s.name.as_bytes());
+        strtab.push(0);
+    }
+    let shstr_names = ["", ".text", ".symtab", ".strtab", ".shstrtab"];
+    let mut shstrtab = vec![0u8];
+    let mut shname = vec![0u32];
+    for n in &shstr_names[1..] {
+        shname.push(shstrtab.len() as u32);
+        shstrtab.extend_from_slice(n.as_bytes());
+        shstrtab.push(0);
+    }
+
+    // Symbol table: the null symbol, the locals (mapping symbols), then the globals.
+    let mut ordered: Vec<usize> = (0..symbols.len())
+        .filter(|&i| symbols[i].kind == SymKind::Mapping)
+        .collect();
+    let first_global = ordered.len() + 1;
+    ordered.extend((0..symbols.len()).filter(|&i| symbols[i].kind == SymKind::Func));
+    let mut symtab = vec![0u8; 24];
+    for &i in &ordered {
+        let s = &symbols[i];
+        put32(&mut symtab, name_offsets[i]);
+        // st_info: (bind << 4) | type. Local NOTYPE = 0x00; global FUNC = 0x12.
+        symtab.push(if s.kind == SymKind::Func { 0x12 } else { 0x00 });
+        symtab.push(0); // st_other
+        put16(&mut symtab, 1); // st_shndx: .text
+        put64(&mut symtab, s.addr);
+        put64(&mut symtab, s.size);
+    }
+
+    // Layout.
+    let text_end = TEXT_OFF + text.len();
+    let symtab_off = text_end.next_multiple_of(8);
+    let strtab_off = symtab_off + symtab.len();
+    let shstrtab_off = strtab_off + strtab.len();
+    let shdr_off = (shstrtab_off + shstrtab.len()).next_multiple_of(8);
+    let note_off = 0x100usize; // inside the first page, after the program headers
+    let load_filesz = text_end as u64;
+
+    let mut f: Vec<u8> = Vec::new();
+    // ELF header.
+    f.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    f.extend_from_slice(&[0; 8]);
+    put16(&mut f, 2); // ET_EXEC
+    put16(&mut f, 183); // EM_AARCH64
+    put32(&mut f, 1);
+    put64(&mut f, entry);
+    put64(&mut f, 64); // e_phoff
+    put64(&mut f, shdr_off as u64); // e_shoff
+    put32(&mut f, 0); // e_flags
+    put16(&mut f, 64); // e_ehsize
+    put16(&mut f, 56); // e_phentsize
+    put16(&mut f, 2); // e_phnum
+    put16(&mut f, 64); // e_shentsize
+    put16(&mut f, 5); // e_shnum
+    put16(&mut f, 4); // e_shstrndx
+
+    // PT_LOAD: the headers and the text.
+    put32(&mut f, 1);
+    put32(&mut f, 5); // R + X
+    put64(&mut f, 0);
+    put64(&mut f, BASE_VA);
+    put64(&mut f, BASE_VA);
+    put64(&mut f, load_filesz);
+    put64(&mut f, load_filesz);
+    put64(&mut f, 0x1_0000);
+    // PT_NOTE
+    put32(&mut f, 4);
+    put32(&mut f, 4);
+    put64(&mut f, note_off as u64);
+    put64(&mut f, BASE_VA + note_off as u64);
+    put64(&mut f, BASE_VA + note_off as u64);
+    put64(&mut f, 16);
+    put64(&mut f, 16);
+    put64(&mut f, 4);
+
+    f.resize(note_off, 0);
+    f.extend_from_slice(&[0u8; 16]);
+    f.resize(TEXT_OFF, 0);
+    f.extend_from_slice(text);
+    f.resize(symtab_off, 0);
+    f.extend_from_slice(&symtab);
+    f.extend_from_slice(&strtab);
+    f.extend_from_slice(&shstrtab);
+    f.resize(shdr_off, 0);
+
+    // Section headers.
+    struct Shdr {
+        name: u32,
+        ty: u32,
+        flags: u64,
+        addr: u64,
+        off: u64,
+        size: u64,
+        link: u32,
+        info: u32,
+        align: u64,
+        entsize: u64,
+    }
+    let put_shdr = |f: &mut Vec<u8>, h: Shdr| {
+        put32(f, h.name);
+        put32(f, h.ty);
+        put64(f, h.flags);
+        put64(f, h.addr);
+        put64(f, h.off);
+        put64(f, h.size);
+        put32(f, h.link);
+        put32(f, h.info);
+        put64(f, h.align);
+        put64(f, h.entsize);
+    };
+    let null = Shdr {
+        name: 0,
+        ty: 0,
+        flags: 0,
+        addr: 0,
+        off: 0,
+        size: 0,
+        link: 0,
+        info: 0,
+        align: 0,
+        entsize: 0,
+    };
+    put_shdr(&mut f, null);
+    put_shdr(
+        &mut f,
+        Shdr {
+            name: shname[1],
+            ty: 1,
+            flags: 6, // SHF_ALLOC | SHF_EXECINSTR
+            addr: TEXT_VA,
+            off: TEXT_OFF as u64,
+            size: text.len() as u64,
+            link: 0,
+            info: 0,
+            align: 4,
+            entsize: 0,
+        },
+    );
+    put_shdr(
+        &mut f,
+        Shdr {
+            name: shname[2],
+            ty: 2, // SHT_SYMTAB
+            flags: 0,
+            addr: 0,
+            off: symtab_off as u64,
+            size: symtab.len() as u64,
+            link: 3,
+            info: first_global as u32,
+            align: 8,
+            entsize: 24,
+        },
+    );
+    put_shdr(
+        &mut f,
+        Shdr {
+            name: shname[3],
+            ty: 3,
+            flags: 0,
+            addr: 0,
+            off: strtab_off as u64,
+            size: strtab.len() as u64,
+            link: 0,
+            info: 0,
+            align: 1,
+            entsize: 0,
+        },
+    );
+    put_shdr(
+        &mut f,
+        Shdr {
+            name: shname[4],
+            ty: 3,
+            flags: 0,
+            addr: 0,
+            off: shstrtab_off as u64,
+            size: shstrtab.len() as u64,
+            link: 0,
+            info: 0,
+            align: 1,
+            entsize: 0,
+        },
+    );
+    f
+}
+
+/// The settings every test starts from: coverage only, no forkserver.
+pub fn config(input: &Path, output: &Path) -> RewriteConfig {
+    RewriteConfig {
+        input: input.to_path_buf(),
+        output: output.to_path_buf(),
+        forkserver: false,
+        dry_run: false,
+        heap_san: false,
+        sidecar_san: false,
+        persistent_addr: None,
+        persistent_count: 1000,
+        defer: false,
+        #[cfg(feature = "coverage")]
+        validate: false,
+        instrument_modules: None,
+        hooks: None,
+        no_coverage: false,
+    }
+}
+
+/// Write `elf` to a temporary directory and rewrite it with `tweak` applied to the default
+/// configuration. Returns the result and the bytes of the rewritten file.
+pub fn rewrite_bytes(
+    elf: &[u8],
+    tweak: impl FnOnce(&mut RewriteConfig),
+) -> Result<(RewriteResult, Vec<u8>), String> {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = dir.path().join("in");
+    let output = dir.path().join("out");
+    std::fs::write(&input, elf).expect("write input");
+    let mut cfg = config(&input, &output);
+    tweak(&mut cfg);
+    match rewrite(&cfg) {
+        Ok(r) => {
+            let out = std::fs::read(&output).expect("read output");
+            dump_for_inspection(elf, &out);
+            Ok((r, out))
+        }
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+/// With `TRUANT_A64_DUMP=<dir>` set, keep a copy of every input and output so they can be
+/// looked at with `llvm-objdump -d --triple=aarch64`.
+fn dump_for_inspection(input: &[u8], output: &[u8]) {
+    let Some(dir) = std::env::var_os("TRUANT_A64_DUMP") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let _ = std::fs::create_dir_all(dir);
+    let n = std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0) / 2;
+    let _ = std::fs::write(dir.join(format!("{n:03}-in.elf")), input);
+    let _ = std::fs::write(dir.join(format!("{n:03}-out.elf")), output);
+}
+
+/// A decoded instruction: address, mnemonic and operand text, as capstone prints them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Insn {
+    pub addr: u64,
+    pub word: u32,
+    pub mnemonic: String,
+    pub ops: String,
+}
+
+impl Insn {
+    /// `mnemonic ops` on one line.
+    pub fn text(&self) -> String {
+        if self.ops.is_empty() {
+            self.mnemonic.clone()
+        } else {
+            format!("{} {}", self.mnemonic, self.ops)
+        }
+    }
+}
+
+/// Decode `bytes` (a multiple of four long) as AArch64, one word at a time. A word capstone
+/// cannot decode comes back with the mnemonic `<undecodable>`.
+pub fn decode(bytes: &[u8], base: u64) -> Vec<Insn> {
+    let cs = Capstone::new()
+        .arm64()
+        .mode(arch::arm64::ArchMode::Arm)
+        .build()
+        .expect("capstone");
+    let mut out = Vec::new();
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        let addr = base + (i as u64) * 4;
+        let word = u32::from_le_bytes(chunk.try_into().unwrap());
+        let one = cs.disasm_count(chunk, addr, 1).expect("disassembly");
+        match one.iter().next() {
+            Some(insn) => out.push(Insn {
+                addr,
+                word,
+                mnemonic: insn.mnemonic().unwrap_or("").to_string(),
+                ops: insn.op_str().unwrap_or("").to_string(),
+            }),
+            None => out.push(Insn {
+                addr,
+                word,
+                mnemonic: "<undecodable>".to_string(),
+                ops: String::new(),
+            }),
+        }
+    }
+    out
+}
+
+/// Target of a direct `b`/`bl`/`b.cond`/`cbz`/... instruction, taken from its text.
+pub fn branch_target(i: &Insn) -> Option<u64> {
+    let last = i.ops.rsplit(", ").next()?;
+    let hex = last.strip_prefix("#0x")?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// File offset of a virtual address in a rewritten file: inside the original image the
+/// offset equals `va - BASE_VA`; the added segment is found through its program header.
+pub fn file_offset(file: &[u8], va: u64) -> Option<usize> {
+    let phoff = u64::from_le_bytes(file[0x20..0x28].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(file[0x38..0x3a].try_into().unwrap()) as usize;
+    for i in 0..phnum {
+        let ph = &file[phoff + i * 56..phoff + (i + 1) * 56];
+        let ty = u32::from_le_bytes(ph[0..4].try_into().unwrap());
+        if ty != 1 {
+            continue;
+        }
+        let off = u64::from_le_bytes(ph[8..16].try_into().unwrap());
+        let vaddr = u64::from_le_bytes(ph[16..24].try_into().unwrap());
+        let filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap());
+        if va >= vaddr && va < vaddr + filesz {
+            return Some((off + (va - vaddr)) as usize);
+        }
+    }
+    None
+}
+
+/// The bytes of the loaded image at `va..va + len`.
+pub fn read_va(file: &[u8], va: u64, len: usize) -> Vec<u8> {
+    let off = file_offset(file, va).unwrap_or_else(|| panic!("0x{va:x} is not in the image"));
+    file[off..off + len].to_vec()
+}
+
+/// Program header `PT_LOAD` entries as (vaddr, offset, filesz, align).
+pub fn load_segments(file: &[u8]) -> Vec<(u64, u64, u64, u64)> {
+    let phoff = u64::from_le_bytes(file[0x20..0x28].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(file[0x38..0x3a].try_into().unwrap()) as usize;
+    let mut out = Vec::new();
+    for i in 0..phnum {
+        let ph = &file[phoff + i * 56..phoff + (i + 1) * 56];
+        if u32::from_le_bytes(ph[0..4].try_into().unwrap()) != 1 {
+            continue;
+        }
+        out.push((
+            u64::from_le_bytes(ph[16..24].try_into().unwrap()),
+            u64::from_le_bytes(ph[8..16].try_into().unwrap()),
+            u64::from_le_bytes(ph[32..40].try_into().unwrap()),
+            u64::from_le_bytes(ph[48..56].try_into().unwrap()),
+        ));
+    }
+    out
+}

@@ -1053,8 +1053,6 @@ fn patch_code_sites(
     heap_san_code: &Option<(crate::elf::AllocatorSymbols, crate::trampoline::HeapSanCode)>,
     tramp_gen: &dyn TrampolineGenerator,
 ) -> Result<(usize, usize, usize)> {
-    let branch_size = tramp_gen.branch_instruction_size();
-
     // Patch basic blocks with branch to trampoline. A block whose trampoline cannot be
     // reached is left as it was (coverage is best effort) and not counted as patched.
     let mut blocks_patched = 0;
@@ -1064,9 +1062,8 @@ fn patch_code_sites(
             Ok(branch_bytes) => {
                 blocks_patched += 1;
                 data[file_offset..file_offset + branch_bytes.len()].copy_from_slice(&branch_bytes);
-                for i in branch_size..block.displaced_len {
-                    data[file_offset + i] = 0x90;
-                }
+                tramp_gen
+                    .pad_after_branch(&mut data[file_offset..file_offset + block.displaced_len]);
             }
             Err(e) => {
                 tracing::warn!(
@@ -1088,10 +1085,8 @@ fn patch_code_sites(
         match tramp_gen.encode_branch(hook.target_va, tramp.va) {
             Ok(branch_bytes) => {
                 data[file_offset..file_offset + branch_bytes.len()].copy_from_slice(&branch_bytes);
-                let branch_size = tramp_gen.branch_instruction_size();
-                for i in branch_size..hook.displaced_len {
-                    data[file_offset + i] = 0x90;
-                }
+                tramp_gen
+                    .pad_after_branch(&mut data[file_offset..file_offset + hook.displaced_len]);
                 hooks_applied += hooks
                     .iter()
                     .filter(|h| h.target_va == hook.target_va)
