@@ -13,6 +13,22 @@ use anyhow::{Result, bail};
 /// margin leaves room for instruction lengths and data references inside the segment.
 pub const MAX_REACH: u64 = 0x7fff_0000;
 
+/// The highest address the rewrite will place a new segment at. Real programs live far below
+/// this (user space is under 2^57 even with five-level paging); a header that claims more is
+/// damaged, and sizes added to such a base could overflow.
+pub const MAX_SEGMENT_VA: u64 = 1 << 62;
+
+/// Refuse a new-segment base so high that the layout built on it cannot be computed.
+pub fn check_segment_base(segment_va: u64, highest_va_end: u64) -> Result<()> {
+    if segment_va > MAX_SEGMENT_VA {
+        bail!(
+            "the binary uses addresses up to 0x{highest_va_end:x}, which leaves no room to add \
+             a segment after them"
+        );
+    }
+    Ok(())
+}
+
 /// The displacement for an instruction that ends at `next_ip` and transfers to (or
 /// addresses) `target`, as a signed 32-bit value.
 pub fn rel32(next_ip: u64, target: u64) -> Result<i32> {
@@ -50,6 +66,16 @@ fn gib(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_segment_base_near_the_top_of_memory_is_refused() {
+        assert!(check_segment_base(0x40_0000, 0x3f_f000).is_ok());
+        assert!(check_segment_base(MAX_SEGMENT_VA, 0).is_ok());
+        for highest in [MAX_SEGMENT_VA, u64::MAX - 0xfff, u64::MAX] {
+            let err = check_segment_base(highest.saturating_add(0x1000), highest).unwrap_err();
+            assert!(format!("{err:#}").contains("no room"), "{err:#}");
+        }
+    }
 
     #[test]
     fn rel32_is_signed_and_exact_at_the_limits() {

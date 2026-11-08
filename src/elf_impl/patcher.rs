@@ -79,6 +79,7 @@ pub fn patch(
 
     // Compute new segment VA, page-aligned and with a gap.
     let segment_va = align_up(ctx.highest_va_end, 0x1000).saturating_add(0x1000);
+    crate::addr::check_segment_base(segment_va, ctx.highest_va_end)?;
 
     // Layout within the new segment:
     // [data area: 16 bytes] [persistent_data: 160 (if enabled)] [init code]
