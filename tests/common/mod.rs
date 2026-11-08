@@ -15,6 +15,7 @@ mod afl;
 mod behaviour;
 mod elf_builder;
 mod macho_builder;
+mod pe_wine;
 // Not every test crate that includes `common` uses these helpers.
 #[cfg(unix)]
 #[allow(unused_imports)]
@@ -25,6 +26,8 @@ pub use behaviour::*;
 pub use elf_builder::*;
 #[allow(unused_imports)]
 pub use macho_builder::*;
+#[allow(unused_imports)]
+pub use pe_wine::*;
 
 /// Create a temporary directory for a test. The directory is automatically
 /// removed when the returned `TempDir` is dropped. Callers must keep the

@@ -1,316 +1,220 @@
 //! PE-aware basic block detection for x86 and x86_64.
 //!
-//! Adapted from `macho_disasm.rs`. Uses PE section layout for VA-to-file-offset
-//! mapping. Same algorithm as ELF/Mach-O variants. Supports both PE32 (32-bit)
-//! and PE32+ (64-bit) via `PeContext.is_64bit`.
+//! Decoding, leader discovery and the rules for a safe patch window are shared with the
+//! ELF and Mach-O builders ([`crate::x86_blocks`]): a linear sweep that resynchronises after
+//! undecodable bytes, entry points taken from branch targets and from addresses the code
+//! itself takes, and windows that never hold a call that cannot be relocated. This module
+//! adds what is specific to PE:
+//!
+//! * the **seeds**: the entry point, exports, the function table in `.pdata`, and every
+//!   pointer-sized value in the image that points into the code (vtables, CRT init tables,
+//!   function pointers, absolute jump table entries);
+//! * data embedded in `.text` (MinGW's constructor lists, for example), which must never
+//!   be patched.
+//!
+//! Supports both PE32 (32-bit) and PE32+ (64-bit) via `PeContext.is_64bit`.
 
-use anyhow::Result;
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
+use anyhow::{Result, bail};
+use iced_x86::{Decoder, DecoderOptions, Mnemonic};
 use std::collections::BTreeSet;
 
-use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason};
+use crate::disasm::{CodeFacts, DisassemblyResult, SkipReason};
 use crate::pe::{PeContext, va_to_file_offset_pe};
-use crate::x86_reloc::{CallShape, classify_window};
+use crate::x86_blocks::{self, EmitInput, TextRegion};
 
-/// Check if an instruction is a NOP variant (alignment padding between functions).
-fn is_nop(instr: &Instruction) -> bool {
-    use iced_x86::Code;
-    matches!(
-        instr.code(),
-        Code::Nopw   // 66 90
-        | Code::Nopd  // 90
-        | Code::Nop_rm16
-        | Code::Nop_rm32
-        | Code::Nop_rm64
-    )
+/// What the PE headers and tables say about where code can be entered.
+#[derive(Default)]
+struct PeHints {
+    /// Addresses in the text that may be entered indirectly.
+    seeds: BTreeSet<u64>,
+    /// Known function entry points.
+    function_starts: BTreeSet<u64>,
 }
 
-/// Check if an operand kind is a near branch (works for both 32-bit and 64-bit).
-fn is_near_branch(kind: OpKind) -> bool {
-    matches!(
-        kind,
-        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
-    )
-}
-
-/// Check if an address falls within any known data-in-text range.
+/// True if `va` lies in a data-in-text range.
 fn is_in_data_range(va: u64, ranges: &[(u64, u64)]) -> bool {
     ranges
         .iter()
-        .any(|&(start, size)| va >= start && va < start + size)
+        .any(|&(start, size)| va >= start && va < start.saturating_add(size))
+}
+
+/// True if `bytes` decode to nothing but `nop` and `int3`: the padding compilers put between
+/// functions.
+fn is_padding(bytes: &[u8], bitness: u32) -> bool {
+    let mut decoder = Decoder::new(bitness, bytes, DecoderOptions::NONE);
+    while decoder.can_decode() {
+        let instr = decoder.decode();
+        if instr.is_invalid() || !matches!(instr.mnemonic(), Mnemonic::Nop | Mnemonic::Int3) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Gather the entry points that the instruction stream does not show.
+fn collect_hints(ctx: &PeContext, data: &[u8], text: &TextRegion) -> PeHints {
+    let mut hints = PeHints::default();
+
+    if text.contains(ctx.entry_point) {
+        hints.seeds.insert(ctx.entry_point);
+        hints.function_starts.insert(ctx.entry_point);
+    }
+
+    // Exports and the function table in .pdata (RUNTIME_FUNCTION entries) name function
+    // starts. Seeding them stops a patch from displacing code across a function boundary.
+    for &va in ctx.func_symbols.iter().chain(&ctx.pdata_functions) {
+        if text.contains(va) {
+            hints.seeds.insert(va);
+            hints.function_starts.insert(va);
+        }
+    }
+
+    // Scan ALL sections (including .text) for pointers into the code. This catches indirect
+    // call targets (CRT init tables, vtables, function pointer arrays, absolute jump
+    // tables) that are not visible as direct branches. Every byte offset is tried because
+    // function pointers can also be unaligned immediates in x86 instructions.
+    let ptr_size = if ctx.is_64bit { 8 } else { 4 };
+    let text_end = text.end();
+    for section in &ctx.sections {
+        let Some(start) = usize::try_from(section.raw_offset).ok() else {
+            continue;
+        };
+        let Some(end) = usize::try_from(section.raw_size)
+            .ok()
+            .and_then(|n| start.checked_add(n))
+        else {
+            continue;
+        };
+        if start >= data.len() || end > data.len() {
+            continue;
+        }
+        for window in data[start..end].windows(ptr_size) {
+            let ptr_val = if ctx.is_64bit {
+                u64::from_le_bytes(window.try_into().expect("8 bytes"))
+            } else {
+                u64::from(u32::from_le_bytes(window.try_into().expect("4 bytes")))
+            };
+            if ptr_val >= text.va
+                && ptr_val < text_end
+                && !is_in_data_range(ptr_val, &ctx.text_data_ranges)
+            {
+                hints.seeds.insert(ptr_val);
+            }
+        }
+    }
+
+    hints
 }
 
 /// Detect basic blocks in the .text section of a PE binary.
+///
+/// `instrument_modules` is not used for PE: every block is a candidate.
 pub fn find_basic_blocks_pe(
     ctx: &PeContext,
     data: &[u8],
-    instrument_modules: &Option<Vec<String>>,
+    _instrument_modules: &Option<Vec<String>>,
 ) -> Result<DisassemblyResult> {
     let text = &ctx.text;
-    let text_start = text.offset as usize;
-    let text_end = text_start + text.size as usize;
-
-    if text_end > data.len() {
-        anyhow::bail!(
+    let span = usize::try_from(text.offset)
+        .ok()
+        .zip(usize::try_from(text.size).ok())
+        .and_then(|(start, len)| Some((start, len, start.checked_add(len)?)))
+        .filter(|&(_, _, end)| end <= data.len());
+    let Some((text_start, text_len, text_end)) = span else {
+        bail!(
             ".text extends beyond file: offset {} + size {} > file size {}",
             text.offset,
             text.size,
             data.len()
         );
-    }
+    };
 
-    let text_bytes = &data[text_start..text_end];
-    let text_va = text.va;
-
-    // Phase 1: linear sweep to collect all instructions and branch targets.
+    let code = &data[text_start..text_end];
+    let region = TextRegion {
+        va: text.va,
+        file_offset: text_start,
+        size: text_len,
+    };
     let bitness = if ctx.is_64bit { 64 } else { 32 };
-    let mut decoder = Decoder::with_ip(bitness, text_bytes, text_va, DecoderOptions::NONE);
-    let mut instructions: Vec<Instruction> = Vec::new();
-    let mut branch_targets: BTreeSet<u64> = BTreeSet::new();
 
-    branch_targets.insert(text_va);
+    let hints = collect_hints(ctx, data, &region);
+    let swept = x86_blocks::sweep(code, text.va, bitness, &hints.seeds);
 
-    if ctx.entry_point >= text_va && ctx.entry_point < text_va + text.size {
-        branch_targets.insert(ctx.entry_point);
-    }
+    // Code can take absolute addresses as immediates: the image is not position independent
+    // once its relocations are gone, and PE32 code never was.
+    let mut entries = swept.entries.clone();
+    entries.extend(x86_blocks::code_pointer_targets(
+        &swept.instructions,
+        &region,
+        true,
+    ));
 
-    for &addr in &ctx.func_symbols {
-        if addr >= text_va && addr < text_va + text.size {
-            branch_targets.insert(addr);
+    // A block ends at any entry or boundary.
+    let mut leaders = entries.clone();
+    leaders.extend(swept.boundaries.iter().copied());
+
+    // Data embedded in .text must never be patched.
+    let excluded: Vec<(u64, u64)> = ctx
+        .text_data_ranges
+        .iter()
+        .map(|&(start, size)| (start, start.saturating_add(size)))
+        .collect();
+
+    let mut result = x86_blocks::emit_blocks(
+        &EmitInput {
+            text: &region,
+            code,
+            bitness,
+            excluded: &excluded,
+            tainted: &[],
+            keep: None,
+        },
+        &swept,
+        &leaders,
+    );
+
+    for &va in &leaders {
+        if is_in_data_range(va, &ctx.text_data_ranges) && swept.is_instruction_start(va) {
+            result.skipped.push((va, SkipReason::DataInText));
         }
     }
 
-    // Add function starts from .pdata (RUNTIME_FUNCTION table).
-    // This prevents displacing code that spans function boundaries.
-    for &addr in &ctx.pdata_functions {
-        if addr >= text_va && addr < text_va + text.size {
-            branch_targets.insert(addr);
-        }
-    }
-
-    // Scan ALL sections (including .text) for potential function pointers.
-    // This catches indirect call targets (CRT init tables, vtables, function pointer
-    // arrays, jump tables) that aren't visible via direct CALL/JMP analysis.
-    // For .text, we only scan at aligned boundaries to reduce false positives.
-    let ptr_size = if ctx.is_64bit { 8 } else { 4 };
-    let text_end_va = text_va.saturating_add(text.size);
-    for section in &ctx.sections {
-        let sec_off = section.raw_offset as usize;
-        let sec_end = sec_off + section.raw_size as usize;
-        if sec_end > data.len() || sec_off >= data.len() {
-            continue;
-        }
-        // Scan every byte offset — function pointer references can appear as
-        // unaligned immediates in x86 instructions (e.g., mov reg, imm32).
-        let mut i = sec_off;
-        while i + ptr_size <= sec_end {
-            let ptr_val = if ctx.is_64bit {
-                u64::from_le_bytes(data[i..i + 8].try_into().unwrap_or([0; 8]))
-            } else {
-                u32::from_le_bytes(data[i..i + 4].try_into().unwrap_or([0; 4])) as u64
-            };
-            if ptr_val >= text_va
-                && ptr_val < text_end_va
-                && !is_in_data_range(ptr_val, &ctx.text_data_ranges)
-            {
-                branch_targets.insert(ptr_val);
-            }
-            i += 1; // scan every byte offset for unaligned immediates
-        }
-    }
-
-    while decoder.can_decode() {
-        let instr = decoder.decode();
-        if instr.is_invalid() {
-            continue;
-        }
-        instructions.push(instr);
-
-        match instr.flow_control() {
-            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
-                if instr.op_count() >= 1 && is_near_branch(instr.op_kind(0)) {
-                    let target = instr.near_branch_target();
-                    if target >= text_va && target < text_va + text.size {
-                        branch_targets.insert(target);
-                    }
-                }
-                // Instruction after a branch is a block start.
-                let next = instr.next_ip();
-                if next >= text_va && next < text_va + text.size {
-                    branch_targets.insert(next);
-                }
-            }
-            FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
-                let next = instr.next_ip();
-                if next >= text_va && next < text_va + text.size {
-                    branch_targets.insert(next);
-                }
-            }
-            FlowControl::Call => {
-                if instr.op_count() >= 1 && is_near_branch(instr.op_kind(0)) {
-                    let target = instr.near_branch_target();
-                    if target >= text_va && target < text_va + text.size {
-                        branch_targets.insert(target);
-                    }
-                }
-            }
-            FlowControl::IndirectBranch | FlowControl::IndirectCall => {
-                // Can't resolve indirect targets statically.
-            }
-            _ => {}
-        }
-    }
-
-    // Phase 2: build basic blocks from branch targets.
-    let mut blocks = Vec::new();
-    let mut skipped: Vec<(u64, SkipReason)> = Vec::new();
-    let targets: Vec<u64> = branch_targets.iter().copied().collect();
-
-    for &target in &targets {
-        // Skip targets that fall within known data-in-text ranges.
-        if is_in_data_range(target, &ctx.text_data_ranges) {
-            skipped.push((target, SkipReason::DataInText));
-            continue;
-        }
-
-        // Filter by module if requested.
-        if let Some(modules) = instrument_modules {
-            // For PE, we use export symbol names for module filtering.
-            // Skip if we have module filters but this isn't an export.
-            let _ = modules; // PE module filtering is optional — instrument all by default.
-        }
-
-        let file_offset = match va_to_file_offset_pe(target, ctx) {
-            Some(off) => off,
-            None => {
-                skipped.push((target, SkipReason::NoFileMapping));
-                continue;
-            }
+    // A window of zero bytes is data (null-terminated pointer arrays such as __DTOR_LIST__
+    // decode as `add [rax], al`), not code. This catches data in the text of stripped
+    // binaries, where there are no COFF symbols to say so. A window of nothing but NOPs or
+    // `int3` is the alignment padding between functions.
+    let mut dropped = Vec::new();
+    result.blocks.retain(|b| {
+        let reason = if b.displaced_bytes.iter().all(|&byte| byte == 0) {
+            Some(SkipReason::DataInText)
+        } else if is_padding(&b.displaced_bytes, bitness) {
+            Some(SkipReason::AlignmentNop)
+        } else {
+            None
         };
-
-        if file_offset >= data.len() {
-            skipped.push((target, SkipReason::NoFileMapping));
-            continue;
+        if let Some(reason) = reason {
+            dropped.push((b.va, reason));
         }
+        reason.is_none()
+    });
+    result.skipped.extend(dropped);
 
-        // Decode instructions at block start to get displaced bytes (>= 5 for JMP rel32).
-        // Skip leading alignment NOPs — these are inter-function padding, and the real
-        // function entry point after the NOPs may be an indirect call target. If the JMP
-        // patch spans the NOP into the function entry, it corrupts the call target.
-        let mut skip_offset = 0usize;
-        let max_nop_skip = 4; // skip up to 4 bytes of alignment NOPs
-        while skip_offset < max_nop_skip && file_offset + skip_offset < data.len() {
-            let remaining = &data[file_offset + skip_offset
-                ..std::cmp::min(file_offset + skip_offset + 15, data.len())];
-            let mut peek = Decoder::with_ip(
-                bitness,
-                remaining,
-                target + skip_offset as u64,
-                DecoderOptions::NONE,
-            );
-            if !peek.can_decode() {
-                break;
-            }
-            let instr = peek.decode();
-            if instr.is_invalid() {
-                break;
-            }
-            if is_nop(&instr) {
-                skip_offset += instr.len();
-            } else {
-                break;
-            }
-        }
-        if skip_offset > 0 && file_offset + skip_offset + 5 <= data.len() {
-            // Ensure the post-NOP address is registered as a branch target so it
-            // doesn't get overwritten by another block's patch.
-            let adjusted_va = target + skip_offset as u64;
-            if !branch_targets.contains(&adjusted_va) {
-                skipped.push((target, SkipReason::AlignmentNop));
-                continue;
-            }
-        }
+    tracing::info!(
+        "found {} instrumentable basic blocks ({} entry points, {} undecodable gaps)",
+        result.blocks.len(),
+        leaders.len(),
+        swept.gaps.len(),
+    );
 
-        let remaining = &data[file_offset..std::cmp::min(file_offset + 15, data.len())];
-        let mut dec = Decoder::with_ip(bitness, remaining, target, DecoderOptions::NONE);
-        let mut total_len = 0usize;
-        let mut displaced = Vec::new();
-
-        while total_len < 5 && dec.can_decode() {
-            let instr = dec.decode();
-            if instr.is_invalid() {
-                break;
-            }
-            let instr_len = instr.len();
-
-            // Skip RIP-relative instructions in displacement — they need relocation
-            // which is complex. Also skip instructions that would be problematic.
-            if uses_rip_relative(&instr) && total_len == 0 {
-                // If the very first instruction is RIP-relative, we can't easily
-                // displace it. Skip this block.
-                skipped.push((target, SkipReason::RipRelativeStart));
-                break;
-            }
-
-            let start = file_offset + total_len;
-            let end = start + instr_len;
-            if end > data.len() {
-                break;
-            }
-            displaced.extend_from_slice(&data[start..end]);
-            total_len += instr_len;
-        }
-
-        if total_len < 5 {
-            skipped.push((target, SkipReason::TooShort));
-            continue;
-        }
-
-        // Verify no branch target falls inside the displaced region (after
-        // the block start). This prevents overwriting code that other branches
-        // target — e.g., when two branch targets are within 5 bytes of each
-        // other, the JMP rel32 patches would overlap and corrupt each other.
-        let has_interior_target = branch_targets
-            .range((target + 1)..=(target + total_len as u64 - 1))
-            .next()
-            .is_some();
-        if has_interior_target {
-            skipped.push((target, SkipReason::InteriorTarget));
-            continue;
-        }
-
-        // Heuristic: skip blocks whose displaced bytes are all zeros. This is
-        // data (e.g. null-terminated function pointer arrays like __DTOR_LIST__),
-        // not code — no compiler emits sequences of `add [rax], al` as real code.
-        // This catches data-in-text on stripped binaries where COFF symbols are absent.
-        if displaced.iter().all(|&b| b == 0) {
-            skipped.push((target, SkipReason::DataInText));
-            continue;
-        }
-
-        // A call that is not the last displaced instruction cannot be relocated into a
-        // trampoline (see `x86_reloc`); leave such blocks uninstrumented.
-        if classify_window(&displaced, bitness) == CallShape::Unsupported {
-            skipped.push((target, SkipReason::CallInWindow));
-            continue;
-        }
-
-        let block_id = fnv_hash_u16(target);
-
-        blocks.push(BasicBlock {
-            va: target,
-            file_offset: file_offset as u64,
-            displaced_len: total_len,
-            displaced_bytes: displaced,
-            block_id,
-        });
-    }
-
-    Ok(DisassemblyResult {
-        blocks,
-        skipped,
-        facts: None,
-    })
+    result.facts = Some(CodeFacts {
+        text_start: region.va,
+        text_end: region.end(),
+        entries,
+        instruction_starts: swept.instructions.iter().map(|i| i.ip()).collect(),
+        function_starts: hints.function_starts,
+        tainted: Vec::new(),
+    });
+    Ok(result)
 }
 
 /// Extract displaced bytes at a given VA for hook patching.
@@ -323,8 +227,11 @@ pub fn extract_displaced_bytes_pe(
     let file_offset = va_to_file_offset_pe(va, ctx)
         .ok_or_else(|| anyhow::anyhow!("VA 0x{:x} has no file mapping in PE", va))?;
 
-    if file_offset + min_bytes > data.len() {
-        anyhow::bail!(
+    if file_offset
+        .checked_add(min_bytes)
+        .is_none_or(|end| end > data.len())
+    {
+        bail!(
             "VA 0x{:x} too close to end of file for {} displaced bytes",
             va,
             min_bytes,
@@ -340,7 +247,7 @@ pub fn extract_displaced_bytes_pe(
     while total_len < min_bytes && dec.can_decode() {
         let instr = dec.decode();
         if instr.is_invalid() {
-            anyhow::bail!("invalid instruction at VA 0x{:x} offset +{}", va, total_len);
+            bail!("invalid instruction at VA 0x{:x} offset +{}", va, total_len);
         }
         let instr_len = instr.len();
         let start = file_offset + total_len;
@@ -353,7 +260,7 @@ pub fn extract_displaced_bytes_pe(
     }
 
     if total_len < min_bytes {
-        anyhow::bail!(
+        bail!(
             "could not extract {} displaced bytes at VA 0x{:x} (got {})",
             min_bytes,
             va,
@@ -364,15 +271,167 @@ pub fn extract_displaced_bytes_pe(
     Ok((displaced, total_len))
 }
 
-/// Check if an instruction uses RIP-relative addressing.
-fn uses_rip_relative(instr: &Instruction) -> bool {
-    for i in 0..instr.op_count() {
-        if instr.op_kind(i) == OpKind::Memory && instr.memory_base() == Register::RIP {
-            return true;
-        }
-    }
-    false
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pe::{PeSection, TextSection};
 
-/// FNV-1a hash of a VA, reduced to 16 bits.
-use crate::disasm::fnv_hash_u16;
+    const IMAGE_BASE: u64 = 0x40_0000;
+    const TEXT_VA: u64 = IMAGE_BASE + 0x1000;
+    const TEXT_OFFSET: usize = 0x200;
+
+    /// A PE32 context and file image whose `.text` holds exactly `code`.
+    fn synthetic(code: &[u8], data_ranges: Vec<(u64, u64)>) -> (PeContext, Vec<u8>) {
+        let mut data = vec![0u8; TEXT_OFFSET];
+        data.extend_from_slice(code);
+        let size = code.len() as u64;
+        let ctx = PeContext {
+            text: TextSection {
+                va: TEXT_VA,
+                offset: TEXT_OFFSET as u64,
+                size,
+            },
+            entry_point: TEXT_VA,
+            func_symbols: vec![],
+            pdata_functions: vec![],
+            highest_va_end: TEXT_VA + size,
+            is_dll: false,
+            is_64bit: false,
+            image_base: IMAGE_BASE,
+            section_alignment: 0x1000,
+            file_alignment: 0x200,
+            size_of_image: 0x3000,
+            size_of_headers: 0x200,
+            number_of_sections: 1,
+            sections: vec![PeSection {
+                name: ".text".to_string(),
+                virtual_address: TEXT_VA,
+                virtual_size: size,
+                raw_offset: TEXT_OFFSET as u64,
+                raw_size: size,
+                characteristics: 0x6000_0020,
+            }],
+            pe_sig_offset: 0,
+            coff_header_offset: 0,
+            optional_header_offset: 0,
+            section_table_offset: 0,
+            entry_point_field_offset: 0,
+            size_of_image_field_offset: 0,
+            number_of_sections_field_offset: 0,
+            checksum_field_offset: 0,
+            size_of_code_field_offset: 0,
+            size_of_initialized_data_field_offset: 0,
+            has_reloc: false,
+            imports: vec![],
+            text_data_ranges: data_ranges,
+        };
+        (ctx, data)
+    }
+
+    fn blocks(code: &[u8], data_ranges: Vec<(u64, u64)>) -> DisassemblyResult {
+        let (ctx, data) = synthetic(code, data_ranges);
+        find_basic_blocks_pe(&ctx, &data, &None).expect("block detection")
+    }
+
+    fn starts(result: &DisassemblyResult) -> Vec<u64> {
+        result.blocks.iter().map(|b| b.va).collect()
+    }
+
+    #[test]
+    fn a_pointer_into_the_middle_of_an_instruction_does_not_start_a_block() {
+        // mov ebx, 0x401004 ; the immediate looks like a pointer to the last byte of this very
+        // instruction. Then `lea eax, [ebp+0]` (6 bytes), `ret`, and padding. Such a value
+        // appears by chance in data, and decoding from the middle of an instruction gives
+        // plausible-looking code.
+        let mut code = vec![0xBB, 0x04, 0x10, 0x40, 0x00];
+        code.extend_from_slice(&[0x8D, 0x85, 0x00, 0x00, 0x00, 0x00, 0xC3]);
+        code.extend_from_slice(&[0x90; 8]);
+        let result = blocks(&code, vec![]);
+        let facts = result.facts.as_ref().expect("facts");
+        for b in &result.blocks {
+            assert!(
+                facts.is_instruction_start(b.va),
+                "block at {:#x} starts in the middle of an instruction",
+                b.va
+            );
+        }
+        assert!(
+            !starts(&result).contains(&(TEXT_VA + 4)),
+            "patching there would cut `mov ebx, imm32` in half"
+        );
+        // The instruction that holds the "pointer" is not patched either: something could
+        // branch to its last byte.
+        assert!(!starts(&result).contains(&TEXT_VA));
+    }
+
+    #[test]
+    fn data_ranges_in_the_text_are_never_blocks() {
+        // push ebp; mov ebp, esp; sub esp, 0x10; ret -- twice, the second copy declared data.
+        let func = [0x55, 0x89, 0xE5, 0x83, 0xEC, 0x10, 0xC3];
+        let mut code = Vec::new();
+        code.extend_from_slice(&func);
+        code.extend_from_slice(&[0xCC; 9]);
+        let second = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&func);
+        code.extend_from_slice(&[0xCC; 9]);
+
+        let plain = blocks(&code, vec![]);
+        assert!(starts(&plain).contains(&second));
+
+        let with_data = blocks(&code, vec![(second, func.len() as u64)]);
+        assert!(!starts(&with_data).contains(&second));
+        assert!(
+            with_data
+                .skipped
+                .iter()
+                .any(|&(va, why)| va == second && matches!(why, SkipReason::DataInText))
+        );
+        // The code before the data is still instrumented.
+        assert!(starts(&with_data).contains(&TEXT_VA));
+    }
+
+    #[test]
+    fn alignment_padding_and_zero_fill_are_not_blocks() {
+        let mut code = vec![0xC3];
+        code.extend_from_slice(&[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00]); // nopw 0(%eax,%eax)
+        code.extend_from_slice(&[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00]); // nopl 0(%eax)
+        code.extend_from_slice(&[0xCC; 6]);
+        code.extend_from_slice(&[0x00; 8]);
+        let result = blocks(&code, vec![]);
+        assert!(
+            result.blocks.is_empty(),
+            "padding got blocks: {:?}",
+            starts(&result)
+        );
+    }
+
+    #[test]
+    fn undecodable_bytes_do_not_hide_the_code_after_them() {
+        // A function, a run that does not decode, then a function the export table names.
+        // Decoding must pick up again at the second function.
+        let mut code = vec![0x55, 0x89, 0xE5, 0x83, 0xEC, 0x10, 0xC3];
+        code.extend_from_slice(&[0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]); // not instructions
+        let second = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0x55, 0x89, 0xE5, 0x83, 0xEC, 0x20, 0xC3]);
+        let (mut ctx, data) = synthetic(&code, vec![]);
+        ctx.func_symbols.push(second);
+        let result = find_basic_blocks_pe(&ctx, &data, &None).expect("block detection");
+        assert!(
+            starts(&result).contains(&second),
+            "blocks: {:?}",
+            starts(&result)
+        );
+    }
+
+    #[test]
+    fn a_text_that_runs_past_the_end_of_the_file_is_an_error_not_a_panic() {
+        let (mut ctx, data) = synthetic(&[0xC3; 16], vec![]);
+        ctx.text.size = data.len() as u64 + 1;
+        assert!(find_basic_blocks_pe(&ctx, &data, &None).is_err());
+        ctx.text.size = u64::MAX;
+        assert!(find_basic_blocks_pe(&ctx, &data, &None).is_err());
+        ctx.text.offset = u64::MAX;
+        ctx.text.size = 16;
+        assert!(find_basic_blocks_pe(&ctx, &data, &None).is_err());
+    }
+}
