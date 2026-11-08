@@ -1536,3 +1536,109 @@ pub fn llvm_disassemble(triple: &str, code: &[u8]) -> Option<String> {
         String::from_utf8_lossy(&out.stderr)
     ))
 }
+
+// ---------------------------------------------------------------------------------------
+// Fat (universal) containers
+// ---------------------------------------------------------------------------------------
+
+/// One slice to put in a fat file.
+#[derive(Clone, Debug)]
+pub struct FatSliceSpec {
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    /// log2 of the alignment of the slice's offset.
+    pub align: u32,
+    pub data: Vec<u8>,
+}
+
+impl FatSliceSpec {
+    pub fn new(cputype: u32, cpusubtype: u32, align: u32, data: Vec<u8>) -> Self {
+        FatSliceSpec {
+            cputype,
+            cpusubtype,
+            align,
+            data,
+        }
+    }
+}
+
+/// Lay slices out in a fat container (`CAFEBABE`, or `CAFEBABF` when `fat64`).
+pub fn build_fat(slices: &[FatSliceSpec], fat64: bool) -> Vec<u8> {
+    let entry = if fat64 { 32 } else { 20 };
+    let mut out = Vec::new();
+    let magic: u32 = if fat64 { 0xCAFE_BABF } else { 0xCAFE_BABE };
+    out.extend_from_slice(&magic.to_be_bytes());
+    out.extend_from_slice(&(slices.len() as u32).to_be_bytes());
+    let mut offsets = Vec::new();
+    let mut cur = 8 + slices.len() * entry;
+    for s in slices {
+        cur = align(cur, 1usize << s.align);
+        offsets.push(cur);
+        cur += s.data.len();
+    }
+    for (s, off) in slices.iter().zip(&offsets) {
+        out.extend_from_slice(&s.cputype.to_be_bytes());
+        out.extend_from_slice(&s.cpusubtype.to_be_bytes());
+        if fat64 {
+            out.extend_from_slice(&(*off as u64).to_be_bytes());
+            out.extend_from_slice(&(s.data.len() as u64).to_be_bytes());
+            out.extend_from_slice(&s.align.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+        } else {
+            out.extend_from_slice(&(*off as u32).to_be_bytes());
+            out.extend_from_slice(&(s.data.len() as u32).to_be_bytes());
+            out.extend_from_slice(&s.align.to_be_bytes());
+        }
+    }
+    for (s, off) in slices.iter().zip(&offsets) {
+        out.resize(*off, 0);
+        out.extend_from_slice(&s.data);
+    }
+    out
+}
+
+/// A fat header entry as read back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FatEntry {
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    pub offset: usize,
+    pub size: usize,
+    pub align: u32,
+}
+
+/// Read the entries of a fat container (32-bit or 64-bit), or `None` if it is not one.
+pub fn parse_fat(d: &[u8]) -> Option<Vec<FatEntry>> {
+    let be32 =
+        |o: usize| -> Option<u32> { Some(u32::from_be_bytes(d.get(o..o + 4)?.try_into().ok()?)) };
+    let be64 =
+        |o: usize| -> Option<u64> { Some(u64::from_be_bytes(d.get(o..o + 8)?.try_into().ok()?)) };
+    let fat64 = match be32(0)? {
+        0xCAFE_BABE => false,
+        0xCAFE_BABF => true,
+        _ => return None,
+    };
+    let n = be32(4)? as usize;
+    let mut out = Vec::new();
+    for i in 0..n {
+        let o = 8 + i * if fat64 { 32 } else { 20 };
+        out.push(if fat64 {
+            FatEntry {
+                cputype: be32(o)?,
+                cpusubtype: be32(o + 4)?,
+                offset: be64(o + 8)? as usize,
+                size: be64(o + 16)? as usize,
+                align: be32(o + 24)?,
+            }
+        } else {
+            FatEntry {
+                cputype: be32(o)?,
+                cpusubtype: be32(o + 4)?,
+                offset: be32(o + 8)? as usize,
+                size: be32(o + 12)? as usize,
+                align: be32(o + 16)?,
+            }
+        });
+    }
+    Some(out)
+}

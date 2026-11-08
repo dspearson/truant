@@ -30,13 +30,12 @@ fn llvm_objdump_accepts(bytes: &[u8]) -> Option<Result<(), String>> {
     })
 }
 
-/// Every kind of file the other tests start from.
+/// Every kind of file the other tests start from (arm64 ones need the `aarch64` feature to be
+/// rewritten).
 fn variants() -> Vec<(&'static str, MachoBuilder)> {
-    vec![
+    let mut v = vec![
         ("x86_64 exe", MachoBuilder::exe_x86_64()),
-        ("arm64 exe", MachoBuilder::exe_arm64()),
         ("x86_64 dylib", MachoBuilder::dylib_x86_64()),
-        ("arm64 dylib", MachoBuilder::dylib_arm64()),
         (
             "x86_64 exe with __DATA",
             MachoBuilder::exe_x86_64().with_data(),
@@ -46,18 +45,25 @@ fn variants() -> Vec<(&'static str, MachoBuilder)> {
             MachoBuilder::exe_x86_64().with_data().chained(),
         ),
         (
-            "arm64 exe with chained fixups",
-            MachoBuilder::exe_arm64().with_data().chained(),
-        ),
-        (
             "x86_64 exe with LC_UNIXTHREAD",
             MachoBuilder::exe_x86_64().unixthread(),
         ),
-        (
-            "arm64 exe with LC_UNIXTHREAD",
-            MachoBuilder::exe_arm64().unixthread(),
-        ),
-    ]
+    ];
+    if cfg!(feature = "aarch64") {
+        v.extend([
+            ("arm64 exe", MachoBuilder::exe_arm64()),
+            ("arm64 dylib", MachoBuilder::dylib_arm64()),
+            (
+                "arm64 exe with chained fixups",
+                MachoBuilder::exe_arm64().with_data().chained(),
+            ),
+            (
+                "arm64 exe with LC_UNIXTHREAD",
+                MachoBuilder::exe_arm64().unixthread(),
+            ),
+        ]);
+    }
+    v
 }
 
 #[test]

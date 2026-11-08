@@ -1117,7 +1117,7 @@ fn finish_output(path: &Path, format: BinaryFormat, data: &[u8]) -> error::Resul
 /// Write an executable to `path` atomically: the bytes go to a temporary file in the same
 /// directory, which then replaces `path`. A previous file at `path` stays intact until the
 /// new one is complete, and an interrupted write leaves no partial output.
-fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
 
     // Special files (/dev/null, NUL) cannot be replaced by renaming over them.
