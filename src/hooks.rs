@@ -159,6 +159,14 @@ pub fn parse_hook_config(path: &Path) -> Result<HookConfig> {
 
     // Validate each hook definition.
     for (i, hook) in config.hook.iter().enumerate() {
+        if hook.shellcode.as_ref().is_some_and(|code| code.is_empty()) {
+            bail!(
+                "hook[{}] (target={}): 'shellcode' is empty; give at least one instruction \
+                 (for example [0xC3] to return immediately)",
+                i,
+                hook.target
+            );
+        }
         match (&hook.handler, &hook.shellcode) {
             (None, None) => bail!(
                 "hook[{}] (target={}): must specify either 'handler' or 'shellcode'",

@@ -27,6 +27,7 @@ pub mod patcher;
 pub mod pe;
 pub mod pe_disasm;
 pub mod pe_impl;
+pub mod plan;
 #[cfg(feature = "coverage")]
 pub mod preload;
 #[cfg(feature = "coverage")]
@@ -466,7 +467,11 @@ pub fn rewrite(config: &RewriteConfig) -> error::Result<RewriteResult> {
         }
     };
 
-    let blocks = if config.no_coverage {
+    // Hooks and the persistent entry need facts about the code (instruction boundaries,
+    // branch targets) even when coverage is off, so analyse in that case too.
+    let needs_code_facts = config.hooks.is_some() || config.persistent_addr.is_some();
+    let mut code_facts = None;
+    let blocks = if config.no_coverage && !needs_code_facts {
         tracing::info!("--no-coverage: skipping basic block discovery");
         Vec::new()
     } else {
@@ -478,7 +483,12 @@ pub fn rewrite(config: &RewriteConfig) -> error::Result<RewriteResult> {
             "detected {} instrumentable basic blocks",
             result.blocks.len()
         );
-        result.blocks
+        code_facts = result.facts;
+        if config.no_coverage {
+            Vec::new()
+        } else {
+            result.blocks
+        }
     };
 
     if config.dry_run {
@@ -577,25 +587,23 @@ pub fn rewrite(config: &RewriteConfig) -> error::Result<RewriteResult> {
         Vec::new()
     };
 
-    // Build a set of hook target VAs to exclude from coverage instrumentation.
-    let hook_target_vas: std::collections::HashSet<u64> =
-        resolved_hooks.iter().map(|h| h.target_va).collect();
-
-    // Filter out blocks whose VA matches a hook target.
-    let blocks: Vec<_> = if hook_target_vas.is_empty() {
-        blocks
-    } else {
-        let orig_len = blocks.len();
-        let filtered: Vec<_> = blocks
-            .into_iter()
-            .filter(|b| !hook_target_vas.contains(&b.va))
-            .collect();
-        let excluded = orig_len - filtered.len();
-        if excluded > 0 {
-            tracing::info!("excluded {} blocks from coverage (hook targets)", excluded,);
-        }
-        filtered
+    // Check every patch window against the others and against the code; coverage blocks
+    // that collide with a hook or the persistent entry are dropped.
+    let persistent_window = match config.persistent_addr {
+        Some(addr) if !ctx.is_shared_object() => Some(
+            persistent_window(binary_format, &*ctx, &data, addr)
+                .context("cannot use --persistent-addr")?,
+        ),
+        _ => None,
     };
+    let blocks = plan::reconcile(
+        blocks,
+        &resolved_hooks,
+        persistent_window,
+        code_facts.as_ref(),
+    )
+    .map_err(|e| TruantError::InvalidConfig(format!("{e:#}")))?
+    .blocks;
 
     // Create format-specific patcher
     let patcher: Box<dyn traits::Patcher> = match binary_format {
@@ -798,6 +806,47 @@ pub fn rewrite(config: &RewriteConfig) -> error::Result<RewriteResult> {
         hooks_applied: patch_result.hooks_applied,
         hook_preload_lib_path,
     })
+}
+
+/// The code the persistent-mode entry at `addr` overwrites, worked out the same way the
+/// format's patcher will.
+fn persistent_window(
+    format: BinaryFormat,
+    ctx: &dyn traits::BinaryContext,
+    data: &[u8],
+    addr: u64,
+) -> Result<plan::PersistentWindow> {
+    let aarch64 = ctx.architecture() == CpuArchitecture::AArch64;
+    let min = if aarch64 { 4 } else { 5 };
+    let len = match format {
+        BinaryFormat::Elf => {
+            let elf = ctx
+                .as_any()
+                .downcast_ref::<ElfBinaryContext>()
+                .ok_or_else(|| anyhow::anyhow!("expected an ELF context"))?;
+            disasm::extract_displaced_bytes(data, elf.inner(), addr, min)?.1
+        }
+        BinaryFormat::Pe => {
+            let pe_ctx = ctx
+                .as_any()
+                .downcast_ref::<PeBinaryContext>()
+                .ok_or_else(|| anyhow::anyhow!("expected a PE context"))?;
+            pe_disasm::extract_displaced_bytes_pe(data, pe_ctx.inner(), addr, min)?.1
+        }
+        BinaryFormat::MachO => {
+            let macho = ctx
+                .as_any()
+                .downcast_ref::<MachOBinaryContext>()
+                .ok_or_else(|| anyhow::anyhow!("expected a Mach-O context"))?;
+            if aarch64 {
+                min
+            } else {
+                macho_disasm::extract_displaced_bytes_macho(data, macho.inner(), addr, min)?.1
+            }
+        }
+        BinaryFormat::Fat => unreachable!("fat binaries are handled before this point"),
+    };
+    Ok(plan::PersistentWindow { va: addr, len })
 }
 
 #[cfg(unix)]

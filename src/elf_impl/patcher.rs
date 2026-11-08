@@ -886,11 +886,8 @@ pub fn patch(
         },
     );
 
-    let hook_data_va = segment_va + DATA_SIZE;
-    let num_hook_slots = hooks::count_library_hooks(resolved_hooks);
-    let hook_data_size = (num_hook_slots * 8) as u64;
-    let toggle_data_va = hook_data_va + hook_data_size;
-
+    // `hook_data_va` and `toggle_data_va` are the layout values computed at the top; with
+    // persistent mode on they sit after the persistent data area.
     Ok(PatchResult {
         data,
         blocks_instrumented,

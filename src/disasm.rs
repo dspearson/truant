@@ -47,10 +47,49 @@ impl std::fmt::Display for SkipReason {
     }
 }
 
+/// What the block builder learned about the code, for checks that go beyond coverage
+/// blocks: whether a hook target is the start of an instruction, and whether the bytes a
+/// hook would overwrite include an address that other code branches to.
+#[derive(Debug, Default, Clone)]
+pub struct CodeFacts {
+    /// The swept text, `[start, end)`. Facts say nothing about addresses outside it.
+    pub text_start: u64,
+    pub text_end: u64,
+    /// Every address in the text that other code can enter: branch and call targets,
+    /// symbols, landing pads, pointers and jump table entries. Fall-through block
+    /// boundaries are not included.
+    pub entries: BTreeSet<u64>,
+    /// Start addresses of the decoded instructions, in ascending order.
+    pub instruction_starts: Vec<u64>,
+    /// Known function entry points.
+    pub function_starts: BTreeSet<u64>,
+    /// Functions with an indirect jump whose targets are unknown, as `[start, end)`.
+    pub tainted: Vec<(u64, u64)>,
+}
+
+impl CodeFacts {
+    /// True if `va` lies in the swept text.
+    pub fn in_text(&self, va: u64) -> bool {
+        va >= self.text_start && va < self.text_end
+    }
+
+    /// True if an instruction starts exactly at `va`.
+    pub fn is_instruction_start(&self, va: u64) -> bool {
+        self.instruction_starts.binary_search(&va).is_ok()
+    }
+
+    /// True if `va` lies in a function with an unresolved indirect jump.
+    pub fn is_tainted(&self, va: u64) -> bool {
+        self.tainted.iter().any(|&(s, e)| va >= s && va < e)
+    }
+}
+
 /// Result of basic block discovery: blocks to instrument + skipped blocks.
 pub struct DisassemblyResult {
     pub blocks: Vec<BasicBlock>,
     pub skipped: Vec<(u64, SkipReason)>,
+    /// Facts about the code for later consistency checks, when the builder has them.
+    pub facts: Option<CodeFacts>,
 }
 
 impl DisassemblyResult {
@@ -141,15 +180,19 @@ pub fn find_basic_blocks(
 
     // Non-PIE code can take absolute addresses as immediates.
     let absolute_addresses = elf.header.e_type == goblin::elf::header::ET_EXEC;
-    let mut leaders = swept.leaders.clone();
-    leaders.extend(x86_blocks::code_pointer_targets(
+    let mut entries = swept.entries.clone();
+    entries.extend(x86_blocks::code_pointer_targets(
         &swept.instructions,
         &region,
         absolute_addresses,
     ));
     let tables = x86_blocks::resolve_jump_tables(&swept, &region, &image);
-    leaders.extend(tables.targets.iter().copied());
+    entries.extend(tables.targets.iter().copied());
     let tainted = x86_blocks::tainted_ranges(&tables.unresolved, &hints.function_starts, &region);
+
+    // A block ends at any entry or boundary.
+    let mut leaders = entries.clone();
+    leaders.extend(swept.boundaries.iter().copied());
 
     let excluded: Vec<(u64, u64)> = ctx
         .plt_ranges
@@ -172,7 +215,7 @@ pub fn find_basic_blocks(
             .is_none_or(|ranges| ranges.iter().any(|&(s, e)| va >= s && va < e))
     };
 
-    let result = x86_blocks::emit_blocks(
+    let mut result = x86_blocks::emit_blocks(
         &x86_blocks::EmitInput {
             text: &region,
             code,
@@ -196,6 +239,14 @@ pub fn find_basic_blocks(
     );
     tracing::debug!("entry-point sources: {:?}", hints.stats);
 
+    result.facts = Some(CodeFacts {
+        text_start: region.va,
+        text_end: region.end(),
+        entries,
+        instruction_starts: swept.instructions.iter().map(|i| i.ip()).collect(),
+        function_starts: hints.function_starts,
+        tainted,
+    });
     Ok(result)
 }
 

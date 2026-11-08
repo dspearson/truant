@@ -273,6 +273,7 @@ impl Disassembler for AArch64Disassembler {
         Ok(DisassemblyResult {
             blocks,
             skipped: Vec::new(),
+            facts: None,
         })
     }
 }

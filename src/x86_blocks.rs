@@ -70,13 +70,23 @@ pub trait ImageView {
 pub struct Sweep {
     /// Decoded instructions in address order.
     pub instructions: Vec<Instruction>,
-    /// Addresses in the text that may be entered other than by falling through.
-    pub leaders: BTreeSet<u64>,
+    /// Addresses in the text that other code can enter: branch and call targets, and the
+    /// seeds supplied by the caller. A patch must not cut through one of these.
+    pub entries: BTreeSet<u64>,
+    /// Addresses that merely end a block, such as the instruction after a conditional
+    /// branch. They are reached by falling through, so a patch that relocates the whole
+    /// window together is not harmed by one, but a coverage block still ends at one.
+    pub boundaries: BTreeSet<u64>,
     /// Ranges that could not be decoded and were skipped.
     pub gaps: Vec<(u64, u64)>,
 }
 
 impl Sweep {
+    /// Entries and boundaries together: every place a basic block can start or end.
+    pub fn leaders(&self) -> BTreeSet<u64> {
+        self.entries.union(&self.boundaries).copied().collect()
+    }
+
     /// True if an instruction starts exactly at `va`.
     pub fn is_instruction_start(&self, va: u64) -> bool {
         self.instructions
@@ -98,9 +108,10 @@ pub fn sweep(code: &[u8], text_va: u64, bitness: u32, seeds: &BTreeSet<u64>) -> 
     let text_end = text_va.saturating_add(code.len() as u64);
     let in_text = |a: u64| a >= text_va && a < text_end;
 
-    let mut leaders: BTreeSet<u64> = seeds.iter().copied().filter(|&a| in_text(a)).collect();
+    let mut entries: BTreeSet<u64> = seeds.iter().copied().filter(|&a| in_text(a)).collect();
     // The first instruction of the text is always a block start.
-    leaders.insert(text_va);
+    entries.insert(text_va);
+    let mut boundaries: BTreeSet<u64> = BTreeSet::new();
 
     let mut decoder = Decoder::with_ip(bitness, code, text_va, DecoderOptions::NONE);
     let mut instructions = Vec::new();
@@ -112,7 +123,14 @@ pub fn sweep(code: &[u8], text_va: u64, bitness: u32, seeds: &BTreeSet<u64>) -> 
         let instr = decoder.decode();
         if instr.is_invalid() {
             // Skip to the next address known to be code; never guess byte by byte.
-            match leaders.range(here + 1..).next().copied() {
+            let next_known = entries
+                .range(here + 1..)
+                .next()
+                .into_iter()
+                .chain(boundaries.range(here + 1..).next())
+                .min()
+                .copied();
+            match next_known {
                 Some(next) if decoder.set_position((next - text_va) as usize).is_ok() => {
                     decoder.set_ip(next);
                     gaps.push((here, next));
@@ -129,45 +147,51 @@ pub fn sweep(code: &[u8], text_va: u64, bitness: u32, seeds: &BTreeSet<u64>) -> 
         // endbr64/endbr32 mark indirect branch targets (function entries, jump table
         // destinations). Treat each one as a block boundary.
         if matches!(instr.mnemonic(), Mnemonic::Endbr64 | Mnemonic::Endbr32) {
-            leaders.insert(instr.ip());
+            entries.insert(instr.ip());
         }
 
         // Compilers pad with NOPs before jump table targets, function entries and loop
         // headers. The first non-NOP after padding may be an indirect branch target.
         if prev_was_nop && !is_nop(&instr) {
-            leaders.insert(instr.ip());
+            entries.insert(instr.ip());
         }
         prev_was_nop = is_nop(&instr);
 
-        let mut add = |a: u64| {
+        let flow = instr.flow_control();
+        let mut entry = |a: u64| {
             if in_text(a) {
-                leaders.insert(a);
+                entries.insert(a);
             }
         };
-        match instr.flow_control() {
+        match flow {
             FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
-                add(instr.near_branch_target());
-                add(instr.next_ip());
+                entry(instr.near_branch_target());
             }
-            FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
-                add(instr.next_ip());
-            }
-            FlowControl::Call => {
-                // The callee is a function entry. The instruction after the call is *not*
-                // a leader: the window rules deal with return addresses instead.
-                add(instr.near_branch_target());
-            }
-            FlowControl::IndirectBranch | FlowControl::IndirectCall => {
-                add(instr.next_ip());
-            }
-            FlowControl::XbeginXabortXend => {
-                // `xbegin` names a fallback address that is entered when a transaction aborts.
-                if instr.mnemonic() == Mnemonic::Xbegin {
-                    add(instr.near_branch_target());
-                }
-                add(instr.next_ip());
+            // The callee is a function entry. The instruction after the call is *not*
+            // an entry: the window rules deal with return addresses instead.
+            FlowControl::Call => entry(instr.near_branch_target()),
+            // `xbegin` names a fallback address that is entered when a transaction aborts.
+            FlowControl::XbeginXabortXend if instr.mnemonic() == Mnemonic::Xbegin => {
+                entry(instr.near_branch_target());
             }
             _ => {}
+        }
+        // Whatever follows a block-ending instruction starts a new block. Only a branch
+        // target or the like can make it an entry, and that was recorded above or by
+        // whoever supplied the seeds.
+        if matches!(
+            flow,
+            FlowControl::ConditionalBranch
+                | FlowControl::UnconditionalBranch
+                | FlowControl::Return
+                | FlowControl::Exception
+                | FlowControl::Interrupt
+                | FlowControl::IndirectBranch
+                | FlowControl::IndirectCall
+                | FlowControl::XbeginXabortXend
+        ) && in_text(instr.next_ip())
+        {
+            boundaries.insert(instr.next_ip());
         }
 
         instructions.push(instr);
@@ -175,7 +199,8 @@ pub fn sweep(code: &[u8], text_va: u64, bitness: u32, seeds: &BTreeSet<u64>) -> 
 
     Sweep {
         instructions,
-        leaders,
+        entries,
+        boundaries,
         gaps,
     }
 }
@@ -541,7 +566,11 @@ pub fn emit_blocks(
         });
     }
 
-    DisassemblyResult { blocks, skipped }
+    DisassemblyResult {
+        blocks,
+        skipped,
+        facts: None,
+    }
 }
 
 #[cfg(test)]
@@ -722,7 +751,7 @@ mod tests {
             tainted,
             keep: None,
         };
-        emit_blocks(&input, &swept, &swept.leaders)
+        emit_blocks(&input, &swept, &swept.leaders())
     }
 
     #[test]
@@ -797,7 +826,7 @@ mod tests {
             tainted: &[],
             keep: Some(&keep),
         };
-        let out = emit_blocks(&input, &swept, &swept.leaders);
+        let out = emit_blocks(&input, &swept, &swept.leaders());
         assert_eq!(out.blocks.len(), 1);
         assert_eq!(out.blocks[0].va, TEXT_VA);
         // The first block's window still ends exactly at `second`, not past it.

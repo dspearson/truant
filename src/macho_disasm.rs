@@ -264,7 +264,11 @@ pub fn find_basic_blocks_macho(
         branch_targets.len(),
     );
 
-    Ok(DisassemblyResult { blocks, skipped })
+    Ok(DisassemblyResult {
+        blocks,
+        skipped,
+        facts: None,
+    })
 }
 
 /// Extract displaced bytes at a given VA for Mach-O binaries.
