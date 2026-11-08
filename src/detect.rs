@@ -17,10 +17,50 @@ pub enum CpuArchitecture {
     AArch64,
 }
 
+/// File offset of the `PE\0\0` signature of a file that starts with `MZ`, if it has a valid one.
+///
+/// The offset is the `e_lfanew` field of the DOS header; it is attacker controlled, so it is
+/// only returned when the four signature bytes are really in the file.
+fn pe_signature_offset(data: &[u8]) -> Option<usize> {
+    let e_lfanew = u32::from_le_bytes(data.get(60..64)?.try_into().ok()?) as usize;
+    let end = e_lfanew.checked_add(4)?;
+    (data.get(e_lfanew..end)? == b"PE\0\0").then_some(e_lfanew)
+}
+
+/// The architecture of a PE image, from the `Machine` field of its COFF header.
+///
+/// Only x86 and x86-64 images can be rewritten: the init code, the trampolines and the
+/// block decoder are x86. Any other machine type (ARM, ARM64, Itanium, ...) is an error,
+/// not something to treat as the nearest architecture we know.
+pub fn pe_machine_architecture(machine: u16) -> Result<CpuArchitecture> {
+    match machine {
+        0x014C => Ok(CpuArchitecture::X86),
+        0x8664 => Ok(CpuArchitecture::X86_64),
+        other => {
+            let name = match other {
+                0x01C0 => " (ARM)",
+                0x01C2 => " (ARM Thumb)",
+                0x01C4 => " (ARM Thumb-2)",
+                0xAA64 => " (ARM64)",
+                0xA641 => " (ARM64EC)",
+                0xA64E => " (ARM64X)",
+                0x0200 => " (Itanium)",
+                _ => "",
+            };
+            bail!(
+                "unsupported PE machine type 0x{other:04x}{name}: only x86 (0x014c) and x86-64 \
+                 (0x8664) images can be rewritten"
+            )
+        }
+    }
+}
+
 /// Detect the binary format from the first 4 magic bytes.
 ///
 /// Returns `Ok(BinaryFormat::Elf)` for ELF binaries (`\x7fELF`).
 /// Returns `Ok(BinaryFormat::MachO)` for Mach-O binaries (all four magic variants).
+/// Returns `Ok(BinaryFormat::Pe)` for a file that starts with `MZ` and has a `PE\0\0`
+/// signature where its DOS header says it is; a bare DOS executable is not a PE image.
 /// Returns `Err` for unknown formats or files shorter than 4 bytes.
 pub fn detect_format(data: &[u8]) -> Result<BinaryFormat> {
     if data.len() < 4 {
@@ -51,17 +91,12 @@ pub fn detect_format(data: &[u8]) -> Result<BinaryFormat> {
     if magic == b"\xca\xfe\xba\xbe" || magic == b"\xca\xfe\xba\xbf" {
         return Ok(BinaryFormat::Fat);
     }
-    // PE/COFF: MZ magic (0x4D5A)
+    // PE/COFF: MZ magic (0x4D5A), then the PE signature where e_lfanew says it is.
     if magic[0] == 0x4D && magic[1] == 0x5A {
-        // Verify PE signature at e_lfanew offset
-        if data.len() >= 64 {
-            let e_lfanew = u32::from_le_bytes([data[60], data[61], data[62], data[63]]) as usize;
-            if e_lfanew + 4 <= data.len() && &data[e_lfanew..e_lfanew + 4] == b"PE\0\0" {
-                return Ok(BinaryFormat::Pe);
-            }
+        if pe_signature_offset(data).is_some() {
+            return Ok(BinaryFormat::Pe);
         }
-        // MZ header without valid PE signature — still report as PE
-        return Ok(BinaryFormat::Pe);
+        bail!("file starts with MZ but has no PE signature at the offset its DOS header gives");
     }
     bail!("unknown binary format (magic: {:02x?})", magic);
 }
@@ -71,6 +106,8 @@ pub fn detect_format(data: &[u8]) -> Result<BinaryFormat> {
 /// Parses the format-specific header after calling `detect_format`.
 /// For ELF: inspects e_machine (0x3E → X86_64, 0xB7 → AArch64).
 /// For Mach-O: inspects cputype field (parsed via goblin).
+/// For PE: inspects the COFF Machine field (0x14C → X86, 0x8664 → X86_64); ARM, ARM64 and
+/// every other machine type are errors.
 /// Returns `Err` for unsupported architectures or parse failures.
 pub fn detect_architecture(data: &[u8]) -> Result<CpuArchitecture> {
     let format = detect_format(data)?;
@@ -116,21 +153,16 @@ pub fn detect_architecture(data: &[u8]) -> Result<CpuArchitecture> {
             bail!("fat binary architecture detection requires slice extraction first")
         }
         BinaryFormat::Pe => {
-            // PE COFF Machine field is at e_lfanew + 4 (PE signature) + 0 (COFF header Machine)
-            if data.len() < 64 {
-                bail!("PE too short to read e_lfanew");
-            }
-            let e_lfanew = u32::from_le_bytes([data[60], data[61], data[62], data[63]]) as usize;
-            if e_lfanew + 6 > data.len() {
-                bail!("PE too short to read COFF Machine field");
-            }
-            let machine = u16::from_le_bytes([data[e_lfanew + 4], data[e_lfanew + 5]]);
-            match machine {
-                0x014C => Ok(CpuArchitecture::X86),
-                0x8664 => Ok(CpuArchitecture::X86_64),
-                0xAA64 => Ok(CpuArchitecture::AArch64),
-                other => bail!("unsupported PE Machine type: 0x{:04x}", other),
-            }
+            // The COFF Machine field is the first field after the PE signature.
+            let sig = pe_signature_offset(data).ok_or_else(|| {
+                anyhow::anyhow!("PE has no signature at the offset e_lfanew gives")
+            })?;
+            let machine = sig
+                .checked_add(4)
+                .and_then(|start| data.get(start..start.checked_add(2)?))
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .ok_or_else(|| anyhow::anyhow!("PE too short to read the COFF Machine field"))?;
+            pe_machine_architecture(machine)
         }
     }
 }
@@ -267,11 +299,45 @@ mod tests {
 
     #[test]
     fn test_detect_format_mz_without_pe_sig() {
-        // MZ header but no valid PE signature — still detected as PE
-        let mut data = vec![0u8; 8];
+        // An MZ header with no PE signature is a DOS executable (or garbage), not a PE
+        // image: every size of such a file is an error, none is "detected as PE".
+        for len in [2usize, 8, 63, 64, 128] {
+            let mut data = vec![0u8; len];
+            data[0] = 0x4D;
+            data[1] = 0x5A;
+            assert!(
+                detect_format(&data).is_err(),
+                "{len}-byte MZ file without a PE signature must not be a PE"
+            );
+        }
+        // e_lfanew points at something that is not "PE\0\0".
+        let mut data = vec![0u8; 128];
         data[0] = 0x4D;
         data[1] = 0x5A;
-        assert_eq!(detect_format(&data).unwrap(), BinaryFormat::Pe);
+        data[60..64].copy_from_slice(&64u32.to_le_bytes());
+        data[64..68].copy_from_slice(b"NE\0\0");
+        let err = detect_format(&data).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("PE signature"),
+            "unhelpful error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_detect_format_pe_signature_offset_out_of_file() {
+        // e_lfanew beyond the file, at the very end, and at the largest value (which must
+        // not overflow when 4 is added on a 32-bit target).
+        for e_lfanew in [128u32, 126, 125, 0x7FFF_FFFF, 0xFFFF_FFFC, 0xFFFF_FFFF] {
+            let mut data = vec![0u8; 128];
+            data[0] = 0x4D;
+            data[1] = 0x5A;
+            data[60..64].copy_from_slice(&e_lfanew.to_le_bytes());
+            assert!(
+                detect_format(&data).is_err(),
+                "e_lfanew {e_lfanew:#x} leaves no room for a signature"
+            );
+            assert!(detect_architecture(&data).is_err());
+        }
     }
 
     #[test]
@@ -361,17 +427,30 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_arch_pe_arm64() {
-        let mut data = vec![0u8; 128];
-        data[0] = 0x4D;
-        data[1] = 0x5A;
-        data[60..64].copy_from_slice(&64u32.to_le_bytes());
-        data[64..68].copy_from_slice(b"PE\0\0");
-        data[68..70].copy_from_slice(&0xAA64u16.to_le_bytes()); // IMAGE_FILE_MACHINE_ARM64
-        assert_eq!(
-            detect_architecture(&data).unwrap(),
-            CpuArchitecture::AArch64
-        );
+    fn test_detect_arch_pe_arm_is_rejected() {
+        // The PE rewriter only knows x86: an ARM or ARM64 image would get x86 init code and
+        // x86 trampolines written into it, so none of them is an architecture we handle.
+        for (machine, name) in [
+            (0xAA64u16, "ARM64"),
+            (0x01C0, "ARM"),
+            (0x01C4, "Thumb-2"),
+            (0xA641, "ARM64EC"),
+            (0x0200, "Itanium"),
+            (0x0000, "0x0000"),
+        ] {
+            let mut data = vec![0u8; 128];
+            data[0] = 0x4D;
+            data[1] = 0x5A;
+            data[60..64].copy_from_slice(&64u32.to_le_bytes());
+            data[64..68].copy_from_slice(b"PE\0\0");
+            data[68..70].copy_from_slice(&machine.to_le_bytes());
+            let err = detect_architecture(&data).expect_err("machine must be rejected");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(name) && msg.contains("only x86"),
+                "machine {machine:#06x}: unhelpful error: {msg}"
+            );
+        }
     }
 
     #[test]

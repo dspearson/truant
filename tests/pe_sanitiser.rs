@@ -67,6 +67,41 @@ fn heap_san_rewrite_writes_the_output_once_with_its_import() {
 }
 
 #[test]
+fn the_sidecar_sanitiser_is_refused_for_pe_files() {
+    // There is no Windows sidecar runtime: the flag used to write a companion DLL that does
+    // not do what it says. It is an error now, and nothing is written.
+    for bits in [64u32, 32] {
+        if bits == 64 && !common::mingw_available() || bits == 32 && !common::mingw32_available() {
+            eprintln!("SKIP: no MinGW compiler for {bits}-bit PE");
+            continue;
+        }
+        let td = common::test_dir();
+        let input = common::compile_pe_with(td.path(), "sidecar", SRC, bits, &["-s", "-O1"])
+            .expect("MinGW compile failed");
+        let outdir = td.path().join("out");
+        std::fs::create_dir(&outdir).unwrap();
+        let output = outdir.join("sidecar_out.exe");
+        let mut cfg = common::coverage_config(&input, &output);
+        cfg.sidecar_san = true;
+        let err = rewrite(&cfg).expect_err("--sidecar-san must be refused for a PE file");
+        assert!(
+            matches!(err, truant::TruantError::InvalidConfig(_)),
+            "{bits}-bit: expected an invalid-configuration error, got: {err:#}"
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("--sidecar-san") && msg.contains("PE"),
+            "{bits}-bit: unhelpful error: {msg}"
+        );
+        assert_eq!(
+            dir_listing(&outdir),
+            Vec::<String>::new(),
+            "{bits}-bit: a refused rewrite must leave nothing behind"
+        );
+    }
+}
+
+#[test]
 fn a_failed_import_injection_leaves_no_output_and_no_companion() {
     if !common::mingw_available() {
         eprintln!("SKIP: x86_64-w64-mingw32-gcc is not installed");

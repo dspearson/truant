@@ -4,7 +4,7 @@ use crate::disasm::BasicBlock;
 use crate::hook_trampoline::TargetAbi;
 use crate::hooks::{self, HookSource, ResolvedHook};
 use crate::patcher::{InstrumentationOptions, PatchResult};
-use crate::pe::PeContext;
+use crate::pe::{PeContext, align_up};
 use crate::traits::{BinaryContext, Patcher, TrampolineGenerator};
 use crate::trampoline::{DATA_SIZE, PREV_LOC_OFFSET};
 
@@ -93,10 +93,8 @@ const PE_PERSISTENT_DATA_SIZE: u64 = 200;
 ///   +60:  padding (4 bytes)
 const PE32_PERSISTENT_DATA_SIZE: u64 = 64;
 
-/// Align a value up to the given alignment.
-fn align_up(val: u64, align: u64) -> u64 {
-    (val + align - 1) & !(align - 1)
-}
+/// The x86 page size: the smallest SectionAlignment of an image the loader maps section by section.
+const PAGE_SIZE: u64 = 0x1000;
 
 /// Largest `.trcov` section the generated code can address: it refers to its own data with
 /// 32-bit displacements, and a section this size is already far beyond any real target.
@@ -154,6 +152,21 @@ fn check_layout(
     }
     crate::addr::check_reach(lo, hi, new_section_va, section_end)
         .context("cannot place the rewritten code in reach of the original")
+}
+
+/// Where the header area ends: `SizeOfHeaders`, but never past the start of the first
+/// section that has data in the file. A new section header written beyond that point would
+/// overwrite the section's bytes, which is what a `SizeOfHeaders` larger than the real
+/// headers would make us do.
+fn headers_end(ctx: &PeContext) -> usize {
+    let first_section_data = ctx
+        .sections
+        .iter()
+        .filter(|s| s.raw_size > 0 && s.raw_offset > 0)
+        .map(|s| s.raw_offset)
+        .min()
+        .unwrap_or(u64::MAX);
+    u64::from(ctx.size_of_headers).min(first_section_data) as usize
 }
 
 // Auto-stripping of expendable section headers is provided by
@@ -462,6 +475,14 @@ fn patch_pe(
     let no_coverage = opts.no_coverage;
     let persistent_addr = opts.persistent_addr;
     let persistent_count = opts.persistent_count;
+    if let Some(addr) = persistent_addr
+        && ctx.is_dll
+    {
+        bail!(
+            "persistent mode is not supported for a DLL (--persistent-addr 0x{addr:x}): the \
+             loop runs in the process that owns the image, so rewrite the executable instead"
+        );
+    }
     if blocks.is_empty() && !no_coverage && resolved_hooks.is_empty() {
         bail!("no basic blocks to instrument");
     }
@@ -483,17 +504,24 @@ fn patch_pe(
     // [init code] [trampoline_0] ... [trampoline_N]
     // [persistent_wrapper] [hook data slots] [toggle bytes] [return slots] [hook trampolines]
     let data_va = new_section_va;
-    let use_persistent = persistent_addr.is_some() && !ctx.is_dll;
+    let use_persistent = persistent_addr.is_some();
 
     // If even the start of the new section is out of reach, nothing generated for it can be
     // jumped to: say so now, before any code is built.
-    check_layout(
-        ctx,
-        new_section_va,
-        0,
-        resolved_hooks,
-        persistent_addr.filter(|_| use_persistent),
-    )?;
+    check_layout(ctx, new_section_va, 0, resolved_hooks, persistent_addr)?;
+    // An image with a SectionAlignment below the page size is mapped the way it is laid out in
+    // the file: every section's RVA is its file offset. A section appended to it is only valid
+    // where the two coincide.
+    if section_alignment < PAGE_SIZE {
+        let raw_offset = align_up(data.len() as u64, file_alignment);
+        if raw_offset != new_section_rva {
+            bail!(
+                "SectionAlignment 0x{section_alignment:x} is below the page size, so the image \
+                 is mapped as it is in the file, and a new section would sit at file offset \
+                 0x{raw_offset:x} but RVA 0x{new_section_rva:x}"
+            );
+        }
+    }
     let persistent_data_va = if use_persistent {
         Some(data_va + DATA_SIZE)
     } else {
@@ -917,13 +945,13 @@ fn patch_pe(
         new_section_va,
         section_virtual_size,
         resolved_hooks,
-        persistent_addr.filter(|_| use_persistent),
+        persistent_addr,
     )?;
 
     // Check we have room for a new section header.
     // The section header table follows the optional header. We need 40 bytes.
     let mut current_section_count = ctx.number_of_sections as usize;
-    let headers_end = ctx.size_of_headers as usize;
+    let headers_end = headers_end(ctx);
 
     let mut section_table_end =
         ctx.section_table_offset as usize + current_section_count * SECTION_HEADER_SIZE;
@@ -4242,5 +4270,44 @@ mod tests {
         assert_eq!(u32_field(0x1234, "x").unwrap(), 0x1234);
         let err = u32_field(0x1_0000_0000, "section size").unwrap_err();
         assert!(err.to_string().contains("section size"), "{err}");
+    }
+
+    fn section_with_data_at(raw_offset: u64, raw_size: u64) -> crate::pe::PeSection {
+        crate::pe::PeSection {
+            name: ".s".to_string(),
+            virtual_address: 0x1000,
+            virtual_size: 0x1000,
+            raw_offset,
+            raw_size,
+            characteristics: 0,
+        }
+    }
+
+    #[test]
+    fn the_header_area_ends_where_the_first_section_data_starts() {
+        let mut ctx = layout_ctx(true, 0x1_4000_0000);
+        ctx.size_of_headers = 0x400;
+        ctx.sections = vec![section_with_data_at(0x400, 0x200)];
+        assert_eq!(headers_end(&ctx), 0x400);
+
+        // A SizeOfHeaders that reaches into the first section's data does not give room.
+        ctx.size_of_headers = 0x1000;
+        assert_eq!(headers_end(&ctx), 0x400);
+
+        // A gap between the headers and the data is room for the table, as before.
+        ctx.size_of_headers = 0x200;
+        assert_eq!(headers_end(&ctx), 0x200);
+
+        // Sections without data in the file (.bss) do not count, the earliest one that has
+        // data does, whatever the table order.
+        ctx.size_of_headers = 0x1000;
+        ctx.sections = vec![
+            section_with_data_at(0, 0),
+            section_with_data_at(0x800, 0x200),
+            section_with_data_at(0x600, 0x200),
+        ];
+        assert_eq!(headers_end(&ctx), 0x600);
+        ctx.sections = vec![section_with_data_at(0, 0)];
+        assert_eq!(headers_end(&ctx), 0x1000);
     }
 }

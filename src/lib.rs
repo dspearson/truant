@@ -605,6 +605,16 @@ fn rewrite_impl(
     // Auto-detect binary format
     let binary_format = detect_format(&data).map_err(|_| TruantError::UnsupportedFormat)?;
 
+    // The sidecar sanitiser has no Windows runtime. Refuse up front, instead of writing a
+    // companion DLL that does not do what the flag says.
+    if config.sidecar_san && binary_format == BinaryFormat::Pe {
+        return Err(TruantError::InvalidConfig(
+            "--sidecar-san is not supported for PE files (the sidecar sanitiser has no Windows \
+             implementation); --heap-san works on PE files"
+                .into(),
+        ));
+    }
+
     tracing::info!(
         "parsing {:?}: {} ({} bytes)",
         binary_format,
@@ -893,60 +903,35 @@ fn rewrite_impl(
         return Ok(result);
     }
 
-    // PE sanitisers are companion DLLs that the loader pulls in through an import. Build
-    // them and add the imports to the image in memory, so that the output file is written
+    // The PE heap sanitiser is a companion DLL that the loader pulls in through an import.
+    // Build it and add the import to the image in memory, so that the output file is written
     // once, and only if everything worked.
     #[cfg(feature = "coverage")]
-    let (pe_heap_san_dll, pe_sidecar_dll) =
-        if binary_format == BinaryFormat::Pe && (config.heap_san || config.sidecar_san) {
-            let is_32bit = ctx
-                .as_any()
-                .downcast_ref::<PeBinaryContext>()
-                .map(|c| !c.inner().is_64bit)
-                .unwrap_or(false);
-            let heap = if config.heap_san {
-                Some(
-                    preload::generate_preload_dll(&config.output, is_32bit)
-                        .context("failed to generate heap sanitiser companion DLL")?,
-                )
-            } else {
-                None
-            };
-            let sidecar = if config.sidecar_san {
-                Some(
-                    sidecar_preload::generate_sidecar_preload_dll(&config.output, is_32bit)
-                        .context("failed to generate sidecar sanitiser companion DLL")?,
-                )
-            } else {
-                None
-            };
-            let name = |p: &PathBuf| {
-                p.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            let mut imports: Vec<(String, &str)> = Vec::new();
-            if let Some(dll) = &heap {
-                imports.push((name(dll), "truant_heap_san_init"));
+    let pe_heap_san_dll = if binary_format == BinaryFormat::Pe && config.heap_san {
+        let is_32bit = ctx
+            .as_any()
+            .downcast_ref::<PeBinaryContext>()
+            .map(|c| !c.inner().is_64bit)
+            .unwrap_or(false);
+        let dll = preload::generate_preload_dll(&config.output, is_32bit)
+            .context("failed to generate heap sanitiser companion DLL")?;
+        let name = dll.file_name().unwrap_or_default().to_string_lossy();
+        match pe::inject_imports(
+            std::mem::take(&mut patch_result.data),
+            &[(&name, "truant_heap_san_init")],
+        ) {
+            Ok(image) => patch_result.data = image,
+            Err(e) => {
+                let _ = std::fs::remove_file(&dll);
+                return Err(e
+                    .context("failed to inject the heap sanitiser import")
+                    .into());
             }
-            if let Some(dll) = &sidecar {
-                imports.push((name(dll), "truant_sidecar_san_init"));
-            }
-            let refs: Vec<(&str, &str)> = imports.iter().map(|(d, e)| (d.as_str(), *e)).collect();
-            match pe::inject_imports(std::mem::take(&mut patch_result.data), &refs) {
-                Ok(image) => patch_result.data = image,
-                Err(e) => {
-                    for dll in heap.iter().chain(&sidecar) {
-                        let _ = std::fs::remove_file(dll);
-                    }
-                    return Err(e.context("failed to inject the sanitiser import").into());
-                }
-            }
-            (heap, sidecar)
-        } else {
-            (None, None)
-        };
+        }
+        Some(dll)
+    } else {
+        None
+    };
 
     // Validate the patched image, and only then put it in place (atomically), so that a
     // failed rewrite never leaves a corrupt file behind or destroys a previous output.
@@ -986,13 +971,7 @@ fn rewrite_impl(
 
     // Generate sidecar sanitiser companion library.
     #[cfg(feature = "coverage")]
-    let sidecar_san_lib_path = if let Some(dll_path) = pe_sidecar_dll {
-        tracing::info!(
-            "injected sidecar sanitiser import into {}",
-            config.output.display()
-        );
-        Some(dll_path)
-    } else if config.sidecar_san && ctx.is_dynamic() {
+    let sidecar_san_lib_path = if config.sidecar_san && ctx.is_dynamic() {
         let is_macho = binary_format == BinaryFormat::MachO;
         let so_path = sidecar_preload::generate_sidecar_preload_lib(&config.output, is_macho)
             .context("failed to generate sidecar sanitiser preload library")?;

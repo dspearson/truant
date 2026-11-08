@@ -95,7 +95,17 @@ pub struct PeContext {
 
 // PE constants
 const IMAGE_FILE_DLL: u16 = 0x2000;
+const PE32_MAGIC: u16 = 0x10B;
 const PE32PLUS_MAGIC: u16 = 0x20B;
+/// The smallest and the largest FileAlignment the PE format allows (a power of two).
+const MIN_FILE_ALIGNMENT: u32 = 0x200;
+const MAX_FILE_ALIGNMENT: u32 = 0x1_0000;
+/// Every address the rewriter computes is the image base plus a 32-bit RVA plus a section
+/// size, so an ImageBase closer than this to the top of the address space would wrap.
+const IMAGE_BASE_HEADROOM: u64 = 1 << 36;
+/// PE files are addressed with 32-bit offsets. A bigger file is refused, which also keeps
+/// every offset into it, plus the small constants added to it, inside a `u32`.
+const MAX_FILE_SIZE: usize = 0xFFFF_0000;
 const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 
@@ -123,6 +133,16 @@ const STRIPPABLE_PREFIXES: &[&str] = &[
 pub fn strip_expendable_section_headers(ctx: &PeContext, data: &mut [u8]) -> usize {
     let sec_table = ctx.section_table_offset as usize;
     let n = ctx.number_of_sections as usize;
+
+    // The table was read from this file, but `data` is whatever the caller passes.
+    let table_in_file = n
+        .checked_mul(SECTION_HEADER_SIZE)
+        .and_then(|len| sec_table.checked_add(len))
+        .is_some_and(|end| end <= data.len());
+    let nsec_off = ctx.number_of_sections_field_offset as usize;
+    if !table_in_file || nsec_off + 2 > data.len() {
+        return 0;
+    }
 
     let mut keep = Vec::with_capacity(n);
     for i in 0..n {
@@ -159,10 +179,58 @@ pub fn strip_expendable_section_headers(ctx: &PeContext, data: &mut [u8]) -> usi
         data[off..off + SECTION_HEADER_SIZE].fill(0);
     }
 
-    let nsec_off = ctx.number_of_sections_field_offset as usize;
     data[nsec_off..nsec_off + 2].copy_from_slice(&(new_count as u16).to_le_bytes());
 
     stripped
+}
+
+/// Reject header values the rewriter cannot do arithmetic with, and machines it cannot
+/// rewrite.
+///
+/// Section placement rounds to the alignments, the new section is padded to FileAlignment
+/// in the file, and every address is the image base plus an RVA. A zero or absurd value
+/// would otherwise panic or ask for gigabytes of padding instead of failing, so the checks
+/// happen once, here, and later code can rely on them.
+fn check_header_fields(
+    machine: u16,
+    magic: u16,
+    image_base: u64,
+    section_alignment: u32,
+    file_alignment: u32,
+) -> Result<()> {
+    let arch = crate::detect::pe_machine_architecture(machine)?;
+    let is_64bit = match magic {
+        PE32_MAGIC => false,
+        PE32PLUS_MAGIC => true,
+        other => anyhow::bail!("unsupported optional header magic 0x{other:x}"),
+    };
+    if is_64bit != (arch == crate::detect::CpuArchitecture::X86_64) {
+        anyhow::bail!(
+            "machine type 0x{machine:04x} does not match the {} optional header",
+            if is_64bit { "PE32+" } else { "PE32" }
+        );
+    }
+    if !file_alignment.is_power_of_two()
+        || !(MIN_FILE_ALIGNMENT..=MAX_FILE_ALIGNMENT).contains(&file_alignment)
+    {
+        anyhow::bail!(
+            "FileAlignment 0x{file_alignment:x} is not a power of two between \
+             0x{MIN_FILE_ALIGNMENT:x} and 0x{MAX_FILE_ALIGNMENT:x}"
+        );
+    }
+    if !section_alignment.is_power_of_two() {
+        anyhow::bail!("SectionAlignment 0x{section_alignment:x} is not a power of two");
+    }
+    if section_alignment < file_alignment {
+        anyhow::bail!(
+            "SectionAlignment 0x{section_alignment:x} is smaller than FileAlignment \
+             0x{file_alignment:x}"
+        );
+    }
+    if image_base > u64::MAX - IMAGE_BASE_HEADROOM {
+        anyhow::bail!("ImageBase 0x{image_base:x} is too close to the end of the address space");
+    }
+    Ok(())
 }
 
 impl PeContext {
@@ -170,14 +238,13 @@ impl PeContext {
     pub fn parse(data: &[u8]) -> Result<Self> {
         use goblin::pe::PE;
 
+        if data.len() > MAX_FILE_SIZE {
+            anyhow::bail!(
+                "PE file is {} bytes; files of {MAX_FILE_SIZE} bytes or more are not supported",
+                data.len()
+            );
+        }
         let pe = PE::parse(data).context("failed to parse PE binary")?;
-
-        let is_64bit = pe
-            .header
-            .optional_header
-            .as_ref()
-            .map(|oh| oh.standard_fields.magic == PE32PLUS_MAGIC)
-            .unwrap_or(false);
 
         let opt_header = pe
             .header
@@ -191,14 +258,24 @@ impl PeContext {
         let size_of_image = opt_header.windows_fields.size_of_image;
         let size_of_headers = opt_header.windows_fields.size_of_headers;
 
+        check_header_fields(
+            pe.header.coff_header.machine,
+            opt_header.standard_fields.magic,
+            image_base,
+            section_alignment,
+            file_alignment,
+        )?;
+        let is_64bit = opt_header.standard_fields.magic == PE32PLUS_MAGIC;
+
         let is_dll = pe.header.coff_header.characteristics & IMAGE_FILE_DLL != 0;
 
-        let pe_sig_offset = u32::from_le_bytes([
-            data[PE_LFANEW_OFFSET],
-            data[PE_LFANEW_OFFSET + 1],
-            data[PE_LFANEW_OFFSET + 2],
-            data[PE_LFANEW_OFFSET + 3],
-        ]);
+        // The headers are inside the file (the parse above read them), and the file is
+        // smaller than MAX_FILE_SIZE, so the u32 offsets below cannot overflow.
+        let pe_sig_offset = data
+            .get(PE_LFANEW_OFFSET..PE_LFANEW_OFFSET + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| anyhow::anyhow!("PE too short to read e_lfanew"))?;
         let coff_header_offset = pe_sig_offset + 4;
         let optional_header_offset = coff_header_offset + COFF_HEADER_SIZE;
         let number_of_sections = pe.header.coff_header.number_of_sections;
@@ -566,9 +643,12 @@ pub fn exec_section_for_va(va: u64, ctx: &PeContext) -> Option<(u64, u64, u64)> 
     None
 }
 
-/// Align a value up to the given alignment.
+/// Align a value up to the given alignment, which must be a power of two (`PeContext::parse`
+/// refuses images whose alignments are not). Never panics: a value too close to `u64::MAX`
+/// to round up saturates.
 pub fn align_up(val: u64, align: u64) -> u64 {
-    (val + align - 1) & !(align - 1)
+    let mask = align.wrapping_sub(1);
+    val.saturating_add(mask) & !mask
 }
 
 /// Add imports for several companion DLLs, one `(dll name, export name)` pair each, to a PE
@@ -1261,5 +1341,154 @@ mod tests {
         // Verify the import is resolvable in both
         assert!(ctx2.imports.iter().any(|i| i.name == "test_func"));
         assert!(ctx64_2.imports.iter().any(|i| i.name == "test_func"));
+    }
+
+    // -- Hostile header values ------------------------------------------------------------
+
+    /// File offset of the COFF header and of the optional header in `build_minimal_pe`.
+    const MIN_COFF: usize = 0x44;
+    const MIN_OPT: usize = 0x58;
+
+    fn put_u16(data: &mut [u8], off: usize, value: u16) {
+        data[off..off + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(data: &mut [u8], off: usize, value: u32) {
+        data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Parse `build_minimal_pe` after `edit` has damaged it; the error text if it is refused.
+    fn parse_error(is_64bit: bool, edit: impl FnOnce(&mut Vec<u8>)) -> Option<String> {
+        let mut data = build_minimal_pe(is_64bit);
+        edit(&mut data);
+        PeContext::parse(&data).err().map(|e| format!("{e:#}"))
+    }
+
+    #[test]
+    fn well_formed_minimal_images_parse() {
+        for is_64bit in [true, false] {
+            let data = build_minimal_pe(is_64bit);
+            let ctx = PeContext::parse(&data).expect("a well-formed image must parse");
+            assert_eq!(ctx.is_64bit, is_64bit);
+            assert_eq!(ctx.section_alignment, 0x1000);
+            assert_eq!(ctx.file_alignment, 0x200);
+        }
+    }
+
+    #[test]
+    fn alignments_the_rewriter_cannot_round_to_are_refused() {
+        // (SectionAlignment, FileAlignment, what the message must name)
+        let hostile = [
+            (0u32, 0x200u32, "SectionAlignment"), // a zero alignment divides by zero
+            (0x1800, 0x200, "SectionAlignment"),
+            (0x100, 0x200, "smaller than FileAlignment"),
+            (0x1000, 0, "FileAlignment"),
+            (0x1000, 0x1FF, "FileAlignment"),
+            (0x1000, 0x300, "FileAlignment"),
+            (0x1000, 0x20000, "FileAlignment"),
+            (0x1000, 0x8000_0000, "FileAlignment"), // padded the file by 2 GiB
+            (0x1000, 0xFFFF_FFFF, "FileAlignment"),
+        ];
+        for is_64bit in [true, false] {
+            for (section_alignment, file_alignment, names) in hostile {
+                let msg = parse_error(is_64bit, |d| {
+                    put_u32(d, MIN_OPT + 32, section_alignment);
+                    put_u32(d, MIN_OPT + 36, file_alignment);
+                })
+                .unwrap_or_else(|| {
+                    panic!("SectionAlignment {section_alignment:#x} / FileAlignment {file_alignment:#x} must be refused")
+                });
+                assert!(msg.contains(names), "unhelpful error: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn usual_alignments_are_accepted() {
+        for (section_alignment, file_alignment) in [
+            (0x1000u32, 0x200u32),
+            (0x1000, 0x1000),
+            (0x10000, 0x10000),
+            (0x200, 0x200),
+        ] {
+            for is_64bit in [true, false] {
+                assert_eq!(
+                    parse_error(is_64bit, |d| {
+                        put_u32(d, MIN_OPT + 32, section_alignment);
+                        put_u32(d, MIN_OPT + 36, file_alignment);
+                    }),
+                    None,
+                    "SectionAlignment {section_alignment:#x} / FileAlignment {file_alignment:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_x86_and_x86_64_machines_are_accepted() {
+        for machine in [0xAA64u16, 0x01C0, 0x01C4, 0xA641, 0x0200, 0x0000, 0xFFFF] {
+            for is_64bit in [true, false] {
+                let msg = parse_error(is_64bit, |d| put_u16(d, MIN_COFF, machine))
+                    .unwrap_or_else(|| panic!("machine {machine:#06x} must be refused"));
+                assert!(
+                    msg.contains("unsupported PE machine type") && msg.contains("only x86"),
+                    "machine {machine:#06x}: unhelpful error: {msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_machine_must_agree_with_the_optional_header() {
+        let msg = parse_error(true, |d| put_u16(d, MIN_COFF, 0x014C)).expect("x86 with PE32+");
+        assert!(msg.contains("does not match the PE32+"), "unhelpful: {msg}");
+        let msg = parse_error(false, |d| put_u16(d, MIN_COFF, 0x8664)).expect("x86-64 with PE32");
+        assert!(msg.contains("does not match the PE32 "), "unhelpful: {msg}");
+    }
+
+    #[test]
+    fn an_image_base_at_the_top_of_the_address_space_is_refused() {
+        for base in [u64::MAX, 0xFFFF_FFFF_FFFF_0000, u64::MAX - (1 << 36) + 1] {
+            let msg = parse_error(true, |d| {
+                d[MIN_OPT + 24..MIN_OPT + 32].copy_from_slice(&base.to_le_bytes())
+            })
+            .unwrap_or_else(|| panic!("ImageBase {base:#x} must be refused"));
+            assert!(msg.contains("ImageBase"), "unhelpful error: {msg}");
+        }
+        // A base the loader can use is fine, and so is the largest one with headroom.
+        for base in [0u64, 0x1_4000_0000, 0x7FFF_FFFE_0000, u64::MAX - (1 << 36)] {
+            assert_eq!(
+                parse_error(true, |d| {
+                    d[MIN_OPT + 24..MIN_OPT + 32].copy_from_slice(&base.to_le_bytes())
+                }),
+                None,
+                "ImageBase {base:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn align_up_never_panics() {
+        assert_eq!(align_up(u64::MAX, 0x1000), 0xFFFF_FFFF_FFFF_F000);
+        assert_eq!(align_up(u64::MAX - 3, 4), u64::MAX - 3);
+        // Alignments the callers never pass (parsing refuses them) still do not panic.
+        let _ = align_up(5, 0);
+        let _ = align_up(0, 0);
+        let _ = align_up(u64::MAX, u64::MAX);
+    }
+
+    #[test]
+    fn stripping_headers_never_reads_past_the_buffer() {
+        // A context that claims more sections than the buffer holds (e.g. a buffer that was
+        // cut short, or a context from another file) strips nothing instead of panicking.
+        let data = build_minimal_pe(true);
+        let mut ctx = PeContext::parse(&data).unwrap();
+        ctx.number_of_sections = 0xFFFF;
+        let mut copy = data.clone();
+        assert_eq!(strip_expendable_section_headers(&ctx, &mut copy), 0);
+        assert_eq!(copy, data);
+        ctx.number_of_sections = 1;
+        ctx.number_of_sections_field_offset = data.len() as u32;
+        assert_eq!(strip_expendable_section_headers(&ctx, &mut copy), 0);
     }
 }
