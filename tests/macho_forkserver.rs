@@ -1,4 +1,5 @@
-//! The forkserver code in Mach-O output: how many forkservers there are.
+//! The forkserver and persistent-mode code in Mach-O output: how many forkservers there are,
+//! and which signal numbers the persistent loop uses.
 //!
 //! Static-only: there is no Darwin loader here, so the generated code is found and decoded in
 //! the output of a rewrite of a synthetic file. Darwin's BSD syscalls are `mov eax,
@@ -11,6 +12,11 @@ use truant::{RewriteConfig, rewrite};
 
 /// Darwin's BSD syscall numbers (XNU `syscalls.master`).
 const SYS_FORK: u32 = 2;
+const SYS_KILL: u32 = 37;
+
+/// Darwin's signal numbers (`<sys/signal.h>`); Linux has SIGSTOP 19 and SIGCONT 18.
+const DARWIN_SIGSTOP: u32 = 17;
+const DARWIN_SIGCONT: u32 = 19;
 
 /// Everything the rewrite added: the bytes of the `__TR_*` segments, in file order.
 fn added_code(output: &[u8]) -> Vec<u8> {
@@ -171,4 +177,86 @@ fn x86_64_runs_one_forkserver_not_two() {
 #[test]
 fn arm64_runs_one_forkserver_not_two() {
     forkservers_are_counted(arm64_exe, &arm64_syscall(SYS_FORK));
+}
+
+#[test]
+fn x86_64_persistent_loop_resumes_its_child_with_darwin_sigcont() {
+    let code = rewritten(
+        x86_64_exe(),
+        &Case {
+            forkserver: true,
+            persistent: true,
+            defer: true,
+        },
+    );
+    // The signals sent by kill(): `mov eax, kill` sits within a few instructions of the
+    // `mov esi, signal` that sets its second argument.
+    let kill_number = x86_syscall(SYS_KILL);
+    let kill_number = &kill_number[..5];
+    let mut signals = Vec::new();
+    for at in 0..code.len().saturating_sub(kill_number.len()) {
+        if &code[at..at + kill_number.len()] != kill_number {
+            continue;
+        }
+        let window = &code[at.saturating_sub(12)..(at + 24).min(code.len())];
+        for (i, b) in window.iter().enumerate() {
+            if *b == 0xBE && i + 5 <= window.len() {
+                let value = u32::from_le_bytes(window[i + 1..i + 5].try_into().unwrap());
+                if (16..=20).contains(&value) {
+                    signals.push(value);
+                }
+            }
+        }
+    }
+    assert!(!signals.is_empty(), "no kill() in the persistent loop");
+    // kill(pid, SIGCONT) resumes the child that stopped itself at the end of an iteration;
+    // with Linux's number (18) it sent SIGTSTP, and the child never ran again.
+    assert!(
+        signals.contains(&DARWIN_SIGCONT),
+        "kill() signals in the loop: {signals:?}"
+    );
+    assert!(
+        !signals.contains(&18),
+        "Linux's SIGCONT (18) is SIGTSTP on Darwin: {signals:?}"
+    );
+    assert!(
+        signals.contains(&DARWIN_SIGSTOP),
+        "the wrapper stops itself with Darwin's SIGSTOP: {signals:?}"
+    );
+}
+
+#[cfg(feature = "aarch64")]
+#[test]
+fn arm64_persistent_loop_resumes_its_child_with_darwin_sigcont() {
+    let code = rewritten(
+        arm64_exe(),
+        &Case {
+            forkserver: true,
+            persistent: true,
+            defer: true,
+        },
+    );
+    // `movz w1, #sig` before each kill's `movz x16, #37; svc #0x80`.
+    let kill = arm64_syscall(SYS_KILL);
+    let mut signals = Vec::new();
+    for at in (0..code.len().saturating_sub(kill.len())).step_by(4) {
+        if code[at..at + kill.len()] == kill[..] && at >= 4 {
+            let word = u32::from_le_bytes(code[at - 4..at].try_into().unwrap());
+            // movz w1/x1, #imm16: 0x52800001 (w) or 0xD2800001 (x)
+            if word & 0x7FE0_001F == 0x5280_0001 {
+                signals.push((word >> 5) & 0xFFFF);
+            }
+        }
+    }
+    assert!(!signals.is_empty(), "no kill() in the persistent loop");
+    assert!(
+        signals.contains(&DARWIN_SIGCONT),
+        "kill() signals in the loop: {signals:?}"
+    );
+    assert!(!signals.contains(&18), "SIGCONT 18 is SIGTSTP: {signals:?}");
+    // And the wrapper stops itself with Darwin's SIGSTOP.
+    assert!(
+        signals.contains(&DARWIN_SIGSTOP),
+        "kill() signals in the loop: {signals:?}"
+    );
 }

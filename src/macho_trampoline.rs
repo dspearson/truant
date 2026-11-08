@@ -30,6 +30,11 @@ const BSD_CLASS: u32 = 0x0200_0000;
 
 const FORKSRV_FD: u32 = 198;
 
+// Darwin's signal numbers (<sys/signal.h>). Linux numbers them differently (SIGSTOP 19,
+// SIGCONT 18), and on Darwin 18 is SIGTSTP: resuming a stopped child with it does nothing.
+const DARWIN_SIGSTOP: u32 = 17;
+const DARWIN_SIGCONT: u32 = 19;
+
 // sysctl MIB values
 const CTL_KERN: u32 = 1;
 const KERN_PROCARGS2: u32 = 49;
@@ -2512,12 +2517,12 @@ pub fn generate_macho_persistent_wrapper_x86_64(
         let je_do_fork_pos = code.len();
         code.extend_from_slice(&[0x74, 0x00]);
 
-        // Resume stopped child: kill(r13d, SIGCONT=18)
+        // Resume stopped child: kill(r13d, SIGCONT)
         code.extend_from_slice(&[0xB8]);
         code.extend_from_slice(&(BSD_CLASS | MACOS_SYS_KILL).to_le_bytes());
         code.extend_from_slice(&[0x44, 0x89, 0xEF]); // mov edi, r13d
         code.extend_from_slice(&[0xBE]);
-        code.extend_from_slice(&18u32.to_le_bytes()); // SIGCONT
+        code.extend_from_slice(&DARWIN_SIGCONT.to_le_bytes());
         code.extend_from_slice(&[0x0F, 0x05]);
 
         // Write child PID to parent
@@ -2789,10 +2794,10 @@ pub fn generate_macho_persistent_wrapper_x86_64(
     code.extend_from_slice(&(BSD_CLASS | MACOS_SYS_GETPID).to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x05]);
 
-    // kill(eax, SIGSTOP=17) — macOS SIGSTOP is 17
+    // kill(eax, SIGSTOP)
     code.extend_from_slice(&[0x89, 0xC7]); // mov edi, eax
     code.extend_from_slice(&[0xBE]);
-    code.extend_from_slice(&17u32.to_le_bytes()); // SIGSTOP=17 on macOS (not 19 like Linux)
+    code.extend_from_slice(&DARWIN_SIGSTOP.to_le_bytes());
     code.extend_from_slice(&[0xB8]);
     code.extend_from_slice(&(BSD_CLASS | MACOS_SYS_KILL).to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x05]);
@@ -2996,9 +3001,9 @@ pub fn generate_macho_persistent_wrapper_aarch64(
         let cbz_do_fork_pos = code.len();
         code.extend_from_slice(&encode_cbz(10, 0)); // placeholder
 
-        // Resume stopped child: kill(x27, SIGCONT=18)
+        // Resume stopped child: kill(x27, SIGCONT)
         code.extend_from_slice(&encode_mov_reg(0, 27)); // pid
-        code.extend_from_slice(&encode_movz(1, 18)); // SIGCONT
+        code.extend_from_slice(&encode_movz(1, DARWIN_SIGCONT as u16));
         emit_macos_syscall(&mut code, MACOS_SYS_KILL);
 
         // Write child PID
@@ -3247,8 +3252,8 @@ pub fn generate_macho_persistent_wrapper_aarch64(
 
     // getpid()
     emit_macos_syscall(&mut code, MACOS_SYS_GETPID);
-    // kill(self, SIGSTOP=17)
-    code.extend_from_slice(&encode_movz(1, 17)); // SIGSTOP=17 on macOS
+    // kill(self, SIGSTOP)
+    code.extend_from_slice(&encode_movz(1, DARWIN_SIGSTOP as u16));
     emit_macos_syscall(&mut code, MACOS_SYS_KILL);
 
     // After SIGCONT: clear prev_loc
