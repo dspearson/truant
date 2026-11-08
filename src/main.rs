@@ -140,6 +140,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
         )
         .with_writer(std::io::stderr)
+        .with_ansi(stderr_colour())
         .init();
 
     let input: &PathBuf = matches
@@ -153,6 +154,21 @@ fn main() -> Result<()> {
 
     // Default: rewrite.
     cmd_rewrite(input, &matches)
+}
+
+/// Whether log lines may carry ANSI colour codes: only when stderr is a terminal, and never
+/// when `NO_COLOR` is set to a non-empty value (<https://no-color.org>). The subscriber's own
+/// default is "always", which put escape sequences into logs and CI output.
+fn stderr_colour() -> bool {
+    use std::io::IsTerminal;
+    colour_allowed(
+        std::io::stderr().is_terminal(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    )
+}
+
+fn colour_allowed(is_terminal: bool, no_color: Option<&std::ffi::OsStr>) -> bool {
+    is_terminal && no_color.is_none_or(|value| value.is_empty())
 }
 
 fn parse_hex_u64(s: &str) -> Result<u64, String> {
@@ -374,4 +390,26 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::colour_allowed;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn colour_only_on_a_terminal_and_never_with_no_color() {
+        assert!(colour_allowed(true, None));
+        assert!(
+            colour_allowed(true, Some(OsStr::new(""))),
+            "NO_COLOR= (empty) does not count as set"
+        );
+        assert!(!colour_allowed(true, Some(OsStr::new("1"))));
+        assert!(!colour_allowed(true, Some(OsStr::new("anything"))));
+        assert!(
+            !colour_allowed(false, None),
+            "a pipe or file gets plain text"
+        );
+        assert!(!colour_allowed(false, Some(OsStr::new("1"))));
+    }
 }

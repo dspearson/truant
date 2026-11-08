@@ -60,3 +60,31 @@ fn info_on_something_that_is_not_a_binary_fails_with_a_message() {
         );
     }
 }
+
+/// Log lines go to stderr. They used to carry ANSI escape sequences even when stderr was a
+/// pipe or a file, which is what scripts and CI logs see.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn log_lines_are_plain_text_when_stderr_is_not_a_terminal() {
+    for no_color in [None, Some("1")] {
+        let mut command = truant();
+        command.args(["/usr/bin/true", "--dry-run"]);
+        if let Some(value) = no_color {
+            command.env("NO_COLOR", value);
+        } else {
+            command.env_remove("NO_COLOR");
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("INFO"), "expected log lines: {stderr}");
+        assert!(
+            !stderr.contains('\x1b'),
+            "NO_COLOR={no_color:?}: escape sequences in redirected stderr: {stderr:?}"
+        );
+    }
+}
