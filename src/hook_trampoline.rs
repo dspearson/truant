@@ -134,6 +134,49 @@ fn emit_post_call_shadow(code: &mut Vec<u8>, windows_abi: bool) {
     }
 }
 
+/// Emit the call into a hook handler on a stack that is aligned for the ABI, whatever
+/// `rsp` was at the hook site.
+///
+/// The handler must be entered with `rsp % 16 == 8` (so `rsp % 16 == 0` at the `call`).
+/// A fixed `sub rsp, 8` is only right at a function entry; behind a `push` (a post hook
+/// after the displaced `push rbp`) or in the middle of a function the stack is off by 8.
+/// So align dynamically, and keep the unaligned `rsp` in the aligned frame itself rather
+/// than in a register: a handler is free to clobber callee-saved registers (the
+/// trampoline restores them from the RegContext), but it never writes to the caller's
+/// frame above its own return address.
+///
+/// ```text
+/// mov  rax, rsp        ; rax is saved in the RegContext and is reloaded below
+/// and  rsp, -16
+/// push rax             ; two pushes keep rsp 16-aligned; [rsp] = the old rsp
+/// push rax
+/// sub  rsp, 32         ; Windows x64 shadow space, allocated after aligning
+/// <load handler into rax>
+/// call rax
+/// add  rsp, 32
+/// pop  rsp             ; rsp = [rsp] = the old rsp
+/// ```
+///
+/// `and` clobbers the flags, which is fine: they are in the RegContext and restored from
+/// there. The caller has already set up the handler's arguments (`rdi`/`rcx`, `rsi`/`rdx`)
+/// relative to the unaligned `rsp`.
+fn emit_aligned_hook_call(
+    code: &mut Vec<u8>,
+    current_va: u64,
+    source: &HookSource,
+    hook_data_va: u64,
+    shellcode_va: Option<u64>,
+    windows_abi: bool,
+) {
+    code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+    code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    code.extend_from_slice(&[0x50, 0x50]); // push rax; push rax
+    emit_pre_call_shadow(code, windows_abi);
+    emit_hook_call(code, current_va, source, hook_data_va, shellcode_va);
+    emit_post_call_shadow(code, windows_abi);
+    code.push(0x5C); // pop rsp
+}
+
 /// Return the red zone size for the given ABI.
 fn red_zone_size(windows_abi: bool) -> i32 {
     if windows_abi { RED_ZONE_NONE } else { RED_ZONE }
@@ -477,26 +520,15 @@ fn generate_x86_64_chained_hook_trampoline(
         // Refresh arg1 = rsp (&RegContext) before each call.
         emit_arg1_from_rsp(&mut code, windows_abi);
 
-        // Align stack
-        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // SUB RSP, 8
-
-        // Shadow space (Windows only)
-        emit_pre_call_shadow(&mut code, windows_abi);
-
-        // Call this hook's handler
-        emit_hook_call(
+        // Align the stack and call this hook's handler.
+        emit_aligned_hook_call(
             &mut code,
             trampoline_va,
             &hook.source,
             hook_data_va,
             shellcode_vas[i],
+            windows_abi,
         );
-
-        // Shadow space cleanup (Windows only)
-        emit_post_call_shadow(&mut code, windows_abi);
-
-        // Remove alignment
-        code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // ADD RSP, 8
 
         // Fixup per-hook condition skip.
         if let Some(fixup_pos) = per_hook_fixup {
@@ -638,17 +670,14 @@ fn generate_x86_64_mixed_chain_trampoline(
         };
 
         emit_arg1_from_rsp(&mut code, windows_abi);
-        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // SUB RSP, 8 (align stack)
-        emit_pre_call_shadow(&mut code, windows_abi);
-        emit_hook_call(
+        emit_aligned_hook_call(
             &mut code,
             trampoline_va,
             &hook.source,
             hook_data_va,
             shellcode_vas[i],
+            windows_abi,
         );
-        emit_post_call_shadow(&mut code, windows_abi);
-        code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // ADD RSP, 8 (remove alignment)
 
         if let Some(fixup_pos) = cond_fixup {
             let target = code.len();
@@ -702,17 +731,14 @@ fn generate_x86_64_mixed_chain_trampoline(
         };
 
         emit_arg1_from_rsp(&mut code, windows_abi);
-        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // align stack
-        emit_pre_call_shadow(&mut code, windows_abi);
-        emit_hook_call(
+        emit_aligned_hook_call(
             &mut code,
             trampoline_va,
             &hook.source,
             hook_data_va,
             shellcode_vas[i],
+            windows_abi,
         );
-        emit_post_call_shadow(&mut code, windows_abi);
-        code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // remove alignment
 
         if let Some(fixup_pos) = cond_fixup {
             let target = code.len();
@@ -1195,26 +1221,15 @@ fn generate_pre_hook_trampoline(
     // 4. arg1 = &RegContext (rdi on SysV, rcx on Windows)
     emit_arg1_from_rsp(&mut code, windows_abi);
 
-    // 5. Align stack: sub rsp, 8
-    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]);
-
-    // 5b. Shadow space (Windows only)
-    emit_pre_call_shadow(&mut code, windows_abi);
-
-    // 6. Call hook
-    emit_hook_call(
+    // 5. Align the stack (the site's rsp can be anything), call the handler, undo.
+    emit_aligned_hook_call(
         &mut code,
         trampoline_va,
         &hook.source,
         hook_data_va,
         shellcode_va,
+        windows_abi,
     );
-
-    // 7. Shadow space cleanup (Windows only)
-    emit_post_call_shadow(&mut code, windows_abi);
-
-    // 7. Remove alignment: add rsp, 8
-    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]);
 
     // 7b. Fixup condition skip target (jumps here to skip the hook call).
     if let Some(fixup_pos) = cond_fixup {
@@ -1310,26 +1325,15 @@ fn generate_post_hook_trampoline(
     // 5. arg1 = &RegContext
     emit_arg1_from_rsp(&mut code, windows_abi);
 
-    // 6. Align stack
-    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]);
-
-    // 6b. Shadow space (Windows only)
-    emit_pre_call_shadow(&mut code, windows_abi);
-
-    // 7. Call hook
-    emit_hook_call(
+    // 6. Align the stack (the displaced instructions may have moved rsp), call, undo.
+    emit_aligned_hook_call(
         &mut code,
         trampoline_va,
         &hook.source,
         hook_data_va,
         shellcode_va,
+        windows_abi,
     );
-
-    // 7b. Shadow space cleanup (Windows only)
-    emit_post_call_shadow(&mut code, windows_abi);
-
-    // 8. Remove alignment
-    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]);
 
     // 8b. Fixup condition skip target.
     if let Some(fixup_pos) = cond_fixup {
@@ -1417,26 +1421,15 @@ fn generate_replace_hook_trampoline(
     // We don't know the stub offset yet — emit placeholder, fix up after.
     let lea_arg2_fixup_pos = emit_replace_arg2_lea(&mut code, windows_abi);
 
-    // 6. Align stack
-    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]);
-
-    // 6b. Shadow space (Windows only)
-    emit_pre_call_shadow(&mut code, windows_abi);
-
-    // 7. Call hook
-    emit_hook_call(
+    // 6. Align the stack, call the handler, undo.
+    emit_aligned_hook_call(
         &mut code,
         trampoline_va,
         &hook.source,
         hook_data_va,
         shellcode_va,
+        windows_abi,
     );
-
-    // 7b. Shadow space cleanup (Windows only)
-    emit_post_call_shadow(&mut code, windows_abi);
-
-    // 8. Remove alignment
-    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]);
 
     // 9. Restore all registers (hook may have modified RegContext)
     emit_restore_xmm(&mut code);
@@ -1638,22 +1631,17 @@ fn generate_return_hook_trampolines_x86_64(
     // 4. arg1 = &RegContext
     emit_arg1_from_rsp(&mut ret_code, windows_abi);
 
-    // 5. Call hook handler.
-    //
-    // NOTE: No `sub rsp, 8` alignment here — unlike pre/post trampolines which
-    // are entered via JMP from a CALL site (RSP ≡ 8 mod 16), the return
-    // trampoline is entered via RET (RSP ≡ 0 mod 16).  After the red zone
-    // skip (128 or 0) and RegContext allocation (144), RSP is still ≡ 0 mod 16,
-    // which is the correct alignment for CALL.
-    emit_pre_call_shadow(&mut ret_code, windows_abi);
-    emit_hook_call(
+    // 5. Call hook handler. The return trampoline is entered by a `ret`, so `rsp` is
+    // right when the caller followed the ABI, but do not depend on that: align
+    // dynamically like every other site.
+    emit_aligned_hook_call(
         &mut ret_code,
         ret_tramp_va,
         &hook.source,
         hook_data_va,
         shellcode_va,
+        windows_abi,
     );
-    emit_post_call_shadow(&mut ret_code, windows_abi);
 
     // 7b. Fixup condition skip target.
     if let Some(fixup_pos) = cond_fixup {
@@ -1790,37 +1778,54 @@ fn emit_restore_regs_pe32(code: &mut Vec<u8>) {
     code.push(0x9D);
 }
 
-/// Emit PE32 hook call: load handler address into eax, push arg, call eax, clean up.
+/// Emit the PE32 handler call: build the cdecl argument frame on a 16-byte aligned
+/// stack, load the handler address into eax, call it and restore `esp`.
 ///
-/// cdecl convention: push arguments right-to-left, caller cleans stack.
+/// The handler gets `RegContext*` and then `extra_args`. GCC for 32-bit Windows assumes
+/// `esp % 16 == 0` at every `call` (the i386 convention), but `esp` at a hook site can be
+/// anything that is 4-aligned, so align dynamically; the old `esp` is kept in the aligned
+/// frame itself, above the arguments, because a handler may clobber callee-saved
+/// registers and cdecl lets it overwrite its own argument slots.
+///
+/// ```text
+/// mov  eax, esp            ; eax = &RegContext, the top of the trampoline's frame
+/// and  esp, -16
+/// sub  esp, 16             ; [esp+0..12) the arguments, [esp+12] the old esp
+/// mov  [esp+12], eax
+/// mov  [esp], eax          ; arg1 = &RegContext
+/// mov  dword [esp+4*n], x  ; the extra arguments
+/// <load handler into eax>
+/// call eax
+/// mov  esp, [esp+12]
+/// ```
+///
+/// `and` clobbers the flags; they are in the RegContext and restored from it.
+///
+/// Returns the code offset of each extra argument's immediate, for later fix-ups.
 fn emit_hook_call_pe32(
     code: &mut Vec<u8>,
     source: &HookSource,
     hook_data_va: u64,
     shellcode_va: Option<u64>,
     extra_args: &[u32],
-) {
-    // Push extra args in reverse order (right-to-left for cdecl).
-    for &arg in extra_args.iter().rev() {
-        // push imm32
-        code.push(0x68);
-        code.extend_from_slice(&arg.to_le_bytes());
-    }
+) -> Vec<usize> {
+    // The frame has room for RegContext* and two more arguments.
+    assert!(
+        extra_args.len() <= 2,
+        "PE32 hook call frame holds 3 arguments"
+    );
 
-    // Push arg1 = address of RegContext. The RegContext is at a fixed offset
-    // from current esp (extra_args.len() dwords were pushed above it).
-    //
-    // lea eax, [esp + offset_to_regctx]
-    // push eax
-    let offset_to_regctx = (extra_args.len() as u8) * 4;
-    if offset_to_regctx == 0 {
-        // push esp — RegContext is right at esp
-        code.push(0x54);
-    } else {
-        // lea eax, [esp + offset]
-        code.extend_from_slice(&[0x8D, 0x44, 0x24, offset_to_regctx]);
-        // push eax
-        code.push(0x50);
+    code.extend_from_slice(&[0x89, 0xE0]); // mov eax, esp
+    code.extend_from_slice(&[0x83, 0xE4, 0xF0]); // and esp, -16
+    code.extend_from_slice(&[0x83, 0xEC, 0x10]); // sub esp, 16
+    code.extend_from_slice(&[0x89, 0x44, 0x24, 0x0C]); // mov [esp+12], eax
+    code.extend_from_slice(&[0x89, 0x04, 0x24]); // mov [esp], eax   (arg1)
+    let mut fixups = Vec::with_capacity(extra_args.len());
+    for (i, &arg) in extra_args.iter().enumerate() {
+        // mov dword [esp + 4*(i+1)], imm32
+        code.extend_from_slice(&[0xC7, 0x44, 0x24, 4 * (i as u8 + 1)]);
+        fixups.push(code.len());
+        code.extend_from_slice(&arg.to_le_bytes());
     }
 
     // Load handler address into eax.
@@ -1841,19 +1846,9 @@ fn emit_hook_call_pe32(
         }
     }
 
-    // call eax
-    code.extend_from_slice(&[0xFF, 0xD0]);
-
-    // cdecl cleanup: caller pops args (1 + extra_args.len() dwords)
-    let cleanup = (1 + extra_args.len() as u8) * 4;
-    if cleanup <= 127 {
-        // add esp, imm8
-        code.extend_from_slice(&[0x83, 0xC4, cleanup]);
-    } else {
-        // add esp, imm32
-        code.extend_from_slice(&[0x81, 0xC4]);
-        code.extend_from_slice(&(cleanup as u32).to_le_bytes());
-    }
+    code.extend_from_slice(&[0xFF, 0xD0]); // call eax
+    code.extend_from_slice(&[0x8B, 0x64, 0x24, 0x0C]); // mov esp, [esp+12]
+    fixups
 }
 
 /// Emit PE32 toggle check: load byte from absolute address, test, jz to skip.
@@ -2124,36 +2119,10 @@ fn generate_pe32_replace_hook_trampoline(
         None
     };
 
-    // 4. Call handler with extra arg: stub_va (placeholder, fixed up later)
-    // We need to know the stub address. Emit a placeholder push imm32 that we fix up.
-    let stub_fixup_pos = code.len() + 1; // offset of the imm32 in "push imm32"
-    code.push(0x68); // push imm32 (stub_va placeholder — arg2)
-    code.extend_from_slice(&0u32.to_le_bytes());
-
-    // push esp+4 — arg1 = &RegContext (shifted by 4 because we just pushed stub_va)
-    // lea eax, [esp+4] ; push eax
-    code.extend_from_slice(&[0x8D, 0x44, 0x24, 0x04]);
-    code.push(0x50);
-
-    // Load handler into eax and call
-    match &hook.source {
-        HookSource::LibrarySymbol {
-            data_slot_index, ..
-        } => {
-            let slot_va = hook_data_va + (*data_slot_index as u64) * 4;
-            code.push(0xA1); // mov eax, [moffs32]
-            code.extend_from_slice(&(slot_va as u32).to_le_bytes());
-        }
-        HookSource::Shellcode(_) => {
-            let sc_va = shellcode_va.expect("shellcode_va must be set for shellcode hooks");
-            code.push(0xB8); // mov eax, imm32
-            code.extend_from_slice(&(sc_va as u32).to_le_bytes());
-        }
-    }
-    // call eax
-    code.extend_from_slice(&[0xFF, 0xD0]);
-    // cdecl cleanup: 2 args = 8 bytes
-    code.extend_from_slice(&[0x83, 0xC4, 0x08]);
+    // 4. Call the handler with (RegContext*, stub_va). The stub address is not known
+    // yet: emit a placeholder for arg2 and fix it up once the stub is placed.
+    let stub_fixup_pos =
+        emit_hook_call_pe32(&mut code, &hook.source, hook_data_va, shellcode_va, &[0])[0];
 
     // 5. Restore registers
     emit_restore_regs_pe32(&mut code);
@@ -2565,6 +2534,129 @@ mod tests {
         let tramp = result.expect("library symbol hook generation should succeed");
         // Should contain mov rax, [rip+disp] (48 8B 05) for indirect call
         assert!(tramp.code.windows(3).any(|w| w == [0x48, 0x8B, 0x05]));
+    }
+
+    /// Every `call` into a handler must sit between `and rsp, -16` and `pop rsp`, in every
+    /// kind of x86-64 trampoline, and no fixed `sub rsp, 8` alignment may remain.
+    #[test]
+    fn test_x86_64_handler_calls_align_the_stack_dynamically() {
+        use iced_x86::{Code, Decoder, DecoderOptions, Register};
+
+        fn check(name: &str, code: &[u8], va: u64) {
+            let mut decoder = Decoder::with_ip(64, code, va, DecoderOptions::NONE);
+            let mut aligned = false;
+            let mut calls = 0;
+            while decoder.can_decode() {
+                let insn = decoder.decode();
+                if insn.is_invalid() {
+                    break; // data after the code (none expected), or the shellcode stub
+                }
+                match insn.code() {
+                    Code::And_rm64_imm8
+                        if insn.op0_register() == Register::RSP && insn.immediate8to64() == -16 =>
+                    {
+                        aligned = true;
+                    }
+                    Code::Sub_rm64_imm8
+                        if insn.op0_register() == Register::RSP && insn.immediate8() == 8 =>
+                    {
+                        panic!("{name}: fixed `sub rsp, 8` alignment at {:#x}", insn.ip());
+                    }
+                    Code::Call_rm64 => {
+                        assert!(aligned, "{name}: call at {:#x} before aligning", insn.ip());
+                        calls += 1;
+                        aligned = false;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(calls > 0, "{name}: no handler call found");
+        }
+
+        for windows_abi in [false, true] {
+            let abi = if windows_abi {
+                TargetAbi::Win64
+            } else {
+                TargetAbi::SysV64
+            };
+            for mode in [HookMode::Pre, HookMode::Post, HookMode::Replace] {
+                let hook = make_test_hook(mode);
+                let tramp =
+                    generate_hook_trampoline(0x600000, &hook, 0x500000, Some(0x500000), abi, None)
+                        .expect("trampoline");
+                check(
+                    &format!("{mode:?}/win={windows_abi}"),
+                    &tramp.code,
+                    tramp.va,
+                );
+            }
+            let (pre, post) = (
+                make_test_hook(HookMode::Pre),
+                make_test_hook(HookMode::Post),
+            );
+            for (name, hooks) in [
+                ("chain", vec![&pre, &pre]),
+                ("mixed chain", vec![&pre, &post]),
+            ] {
+                let n = hooks.len();
+                let tramp = generate_chained_hook_trampoline(
+                    0x600000,
+                    &hooks,
+                    0x500000,
+                    &vec![Some(0x500000); n],
+                    abi,
+                    &vec![None; n],
+                )
+                .expect("chain");
+                check(&format!("{name}/win={windows_abi}"), &tramp.code, tramp.va);
+            }
+            let ret = make_test_hook(HookMode::Return);
+            let (_, ret_tramp) = generate_return_hook_trampolines(
+                &ReturnHookContext {
+                    entry_va: 0x600000,
+                    ret_tramp_va: 0x600100,
+                    hook_data_va: 0x500000,
+                    shellcode_va: Some(0x500000),
+                    toggle_va: None,
+                    return_slot_va: 0x580000,
+                },
+                &ret,
+                abi,
+            )
+            .expect("return hook");
+            check(
+                &format!("return/win={windows_abi}"),
+                &ret_tramp.code,
+                ret_tramp.va,
+            );
+        }
+    }
+
+    /// PE32: the handler's argument frame is built on an `esp` that was aligned to 16.
+    #[test]
+    fn test_pe32_handler_calls_align_the_stack_dynamically() {
+        let aligned_frame = [0x89, 0xE0, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x10];
+        for mode in [HookMode::Pre, HookMode::Post, HookMode::Replace] {
+            let hook = make_test_hook_pe32(mode);
+            let tramp = generate_hook_trampoline(
+                0x600000,
+                &hook,
+                0x500000,
+                Some(0x500000),
+                TargetAbi::Win32,
+                None,
+            )
+            .expect("PE32 trampoline");
+            assert!(
+                tramp.code.windows(8).any(|w| w == aligned_frame),
+                "PE32 {mode:?} hook must align esp before the call"
+            );
+            // `mov esp, [esp+12]` after the call restores the unaligned esp.
+            assert!(
+                tramp.code.windows(4).any(|w| w == [0x8B, 0x64, 0x24, 0x0C]),
+                "PE32 {mode:?} hook must restore esp after the call"
+            );
+        }
     }
 
     #[test]
