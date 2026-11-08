@@ -12,8 +12,20 @@ use serde::Deserialize;
 use crate::elf::ElfContext;
 use crate::macho::MachOContext;
 
+/// The most hooks one configuration may define.
+///
+/// Hooks that share a target are chained into one trampoline, so a huge count is not
+/// merely slow to apply: it produces a handler call per hook on every execution of the
+/// target. A thousand is far more than anyone writes by hand.
+pub const MAX_HOOKS: usize = 1024;
+
 /// Top-level hook configuration from TOML.
+///
+/// Every table of the format rejects keys it does not know: a misspelt key (`shellcod`,
+/// `condition = { reg = ... }`) used to be ignored, so the hook failed with an unrelated
+/// message or ran without the setting.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HookConfig {
     /// Optional hook library .so path (for handler functions resolved at runtime).
     #[serde(default)]
@@ -25,6 +37,7 @@ pub struct HookConfig {
 
 /// The `[hooks]` table in the TOML.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HookMeta {
     /// Path to the .so containing handler functions.
     pub library: Option<PathBuf>,
@@ -32,6 +45,7 @@ pub struct HookMeta {
 
 /// A single `[[hook]]` entry.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HookDef {
     /// Target: symbol name or "0x..." hex VA.
     pub target: String,
@@ -66,6 +80,7 @@ fn default_enabled() -> bool {
 /// condition = { register = "rdi", op = "gte", value = 65536 }
 /// ```
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HookCondition {
     /// Register name. x86_64: rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp,
     /// r8-r15. AArch64: x0-x30.
@@ -166,9 +181,46 @@ pub fn parse_hook_config(path: &Path) -> Result<HookConfig> {
         .with_context(|| format!("failed to read hook config {}", path.display()))?;
     let config: HookConfig = toml::from_str(&contents)
         .with_context(|| format!("failed to parse hook config {}", path.display()))?;
+    validate_hook_config(&config)?;
+    Ok(config)
+}
+
+/// Check what the types cannot: that there are hooks, not too many, and that no required
+/// string is empty.
+fn validate_hook_config(config: &HookConfig) -> Result<()> {
+    if config.hook.is_empty() {
+        bail!(
+            "the hook config defines no hooks; add at least one [[hook]] table (a misspelt \
+             table name is rejected as an unknown key)"
+        );
+    }
+    if config.hook.len() > MAX_HOOKS {
+        bail!(
+            "too many hooks: the hook config defines {}, the limit is {}",
+            config.hook.len(),
+            MAX_HOOKS,
+        );
+    }
+    if library_path(config).is_some_and(|p| p.as_os_str().is_empty()) {
+        bail!("[hooks] 'library' is empty; give the path of the handler library");
+    }
 
     // Validate each hook definition.
     for (i, hook) in config.hook.iter().enumerate() {
+        if hook.target.is_empty() {
+            bail!(
+                "hook[{}]: 'target' is empty; give a symbol name or a \"0x...\" address",
+                i
+            );
+        }
+        if hook.handler.as_ref().is_some_and(|name| name.is_empty()) {
+            bail!(
+                "hook[{}] (target={}): 'handler' is empty; give the name of a function in the \
+                 [hooks] library",
+                i,
+                hook.target
+            );
+        }
         if hook.shellcode.as_ref().is_some_and(|code| code.is_empty()) {
             bail!(
                 "hook[{}] (target={}): 'shellcode' is empty; give at least one instruction \
@@ -207,7 +259,7 @@ pub fn parse_hook_config(path: &Path) -> Result<HookConfig> {
         }
     }
 
-    Ok(config)
+    Ok(())
 }
 
 /// Valid x86_64 register names for condition checks.
@@ -1023,6 +1075,108 @@ pub fn library_path(config: &HookConfig) -> Option<&Path> {
     config.hooks.as_ref().and_then(|m| m.library.as_deref())
 }
 
+/// The name of a hook mode as written in the TOML.
+fn mode_name(mode: HookMode) -> &'static str {
+    match mode {
+        HookMode::Pre => "pre",
+        HookMode::Post => "post",
+        HookMode::Replace => "replace",
+        HookMode::Return => "return",
+    }
+}
+
+/// The name of a condition operator as written in the TOML.
+fn cond_op_name(op: CondOp) -> &'static str {
+    match op {
+        CondOp::Eq => "eq",
+        CondOp::Ne => "ne",
+        CondOp::Gt => "gt",
+        CondOp::Gte => "gte",
+        CondOp::Lt => "lt",
+        CondOp::Lte => "lte",
+        CondOp::BitSet => "bit_set",
+        CondOp::BitClear => "bit_clear",
+    }
+}
+
+/// The plan for `--dry-run --hooks`: what the rewriter will do for these hooks, as text.
+///
+/// `resolved` is what [`resolve_hooks`] (or the Mach-O / PE variant) returned for `config`:
+/// one entry per `[[hook]]`, in order. The text lists, per hook, the address its target
+/// resolved to (a name that is an import shows the PLT stub's address), the mode, where
+/// the handler comes from, the condition, whether it starts enabled and the instruction
+/// bytes the patch displaces; then every address that several hooks share, which run as
+/// one chain, in this order. Nothing is written anywhere: the caller prints it.
+pub fn describe_hook_plan(config: &HookConfig, resolved: &[ResolvedHook]) -> String {
+    use std::fmt::Write as _;
+
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "hook plan: {} hook{}",
+        resolved.len(),
+        plural(resolved.len())
+    );
+    if let Some(library) = library_path(config) {
+        let _ = writeln!(out, "  handler library: {}", library.display());
+    }
+    for (i, hook) in resolved.iter().enumerate() {
+        let target = config.hook.get(i).map_or("?", |def| def.target.as_str());
+        let _ = writeln!(out, "  hook[{i}] {target} -> 0x{:x}", hook.target_va);
+        let _ = writeln!(out, "    mode: {}", mode_name(hook.mode));
+        let handler = match &hook.source {
+            HookSource::Shellcode(code) => {
+                format!("shellcode, {} byte{}", code.len(), plural(code.len()))
+            }
+            HookSource::LibrarySymbol { name, .. } => {
+                format!("`{name}` from the handler library")
+            }
+        };
+        let _ = writeln!(out, "    handler: {handler}");
+        if let Some(cond) = &hook.condition {
+            let _ = writeln!(
+                out,
+                "    condition: {} {} {:#x}",
+                cond.register,
+                cond_op_name(cond.op),
+                cond.value
+            );
+        }
+        if !hook.initial_enabled {
+            let _ = writeln!(out, "    starts disabled (its toggle byte is 0)");
+        }
+        let bytes: Vec<String> = hook
+            .displaced_bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "    patch: displaces {} byte{} at file offset 0x{:x}: {}",
+            hook.displaced_len,
+            plural(hook.displaced_len),
+            hook.file_offset,
+            bytes.join(" ")
+        );
+    }
+
+    let mut by_address: std::collections::BTreeMap<u64, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (i, hook) in resolved.iter().enumerate() {
+        by_address.entry(hook.target_va).or_default().push(i);
+    }
+    for (va, indices) in by_address.iter().filter(|(_, v)| v.len() > 1) {
+        let list: Vec<String> = indices.iter().map(|i| format!("hook[{i}]")).collect();
+        let _ = writeln!(
+            out,
+            "  {} share 0x{va:x}: one trampoline runs them in this order",
+            list.join(", ")
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1245,6 +1399,186 @@ condition = {{ register = "rax", op = "{}", value = 1 }}"#,
                 .unwrap_or_else(|e| panic!("failed to parse op '{}': {}", op, e));
             assert!(def.condition.is_some(), "condition missing for op '{}'", op);
         }
+    }
+
+    /// Which condition values the TOML parser delivers as a `u64`.
+    #[test]
+    fn test_condition_value_range() {
+        let parse = |value: &str| -> Option<u64> {
+            let toml = format!(
+                "target = \"x\"\nmode = \"pre\"\nshellcode = [0xC3]\n\
+                 condition = {{ register = \"rax\", op = \"eq\", value = {value} }}"
+            );
+            toml::from_str::<HookDef>(&toml)
+                .ok()
+                .and_then(|d| d.condition)
+                .map(|c| c.value)
+        };
+        for (text, expected) in [
+            ("0", Some(0)),
+            ("9223372036854775807", Some(i64::MAX as u64)),
+            ("0x8000_0000", Some(0x8000_0000)),
+            // The whole unsigned range can be written, in decimal and in hex.
+            ("9223372036854775808", Some(1 << 63)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("0xFFFF_FFFF_FFFF_FFFF", Some(u64::MAX)),
+            // Out of range or not an integer.
+            ("18446744073709551616", None),
+            ("-1", None),
+            ("1.5", None),
+            ("\"1\"", None),
+        ] {
+            assert_eq!(parse(text), expected, "value = {text}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Config validation (B7)
+    // -----------------------------------------------------------------------
+
+    /// Parse and validate the text of a hook config the way `parse_hook_config` does.
+    fn parse_text(text: &str) -> Result<HookConfig> {
+        let config: HookConfig = toml::from_str(text)?;
+        validate_hook_config(&config)?;
+        Ok(config)
+    }
+
+    fn one_hook(extra: &str) -> String {
+        format!("[[hook]]\ntarget = \"f\"\nmode = \"pre\"\nshellcode = [0xC3]\n{extra}\n")
+    }
+
+    #[test]
+    fn test_unknown_keys_are_rejected_at_every_level() {
+        let cases = [
+            (one_hook("shellcod = [0xC3]"), "shellcod"),
+            (one_hook("enable = false"), "enable"),
+            (
+                one_hook("condition = { register = \"rdi\", op = \"eq\", value = 1, junk = 2 }"),
+                "junk",
+            ),
+            (
+                one_hook("condition = { reg = \"rdi\", op = \"eq\", value = 1 }"),
+                "reg",
+            ),
+            (
+                format!("[hooks]\nlibary = \"x.so\"\n{}", one_hook("")),
+                "libary",
+            ),
+            (format!("[defaults]\nx = 1\n{}", one_hook("")), "defaults"),
+        ];
+        for (text, key) in cases {
+            let err = parse_text(&text).expect_err(&text).to_string();
+            assert!(
+                err.contains("unknown field") && err.contains(key),
+                "{key}: {err}"
+            );
+        }
+        parse_text(&one_hook("")).expect("a valid config still parses");
+    }
+
+    #[test]
+    fn test_config_without_hooks_is_an_error() {
+        for text in ["", "# nothing\n", "[hooks]\nlibrary = \"x.so\"\n"] {
+            let err = parse_text(text).expect_err(text).to_string();
+            assert!(err.contains("no hooks"), "{text:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_hook_count_cap() {
+        let at_cap: String = (0..MAX_HOOKS).map(|_| one_hook("")).collect();
+        assert_eq!(
+            parse_text(&at_cap).expect("at the cap").hook.len(),
+            MAX_HOOKS
+        );
+        let over: String = (0..=MAX_HOOKS).map(|_| one_hook("")).collect();
+        let err = parse_text(&over).expect_err("over the cap").to_string();
+        assert!(err.contains("too many hooks"), "{err}");
+        assert!(err.contains(&MAX_HOOKS.to_string()), "{err}");
+    }
+
+    #[test]
+    fn test_empty_strings_are_errors() {
+        let empty_target = "[[hook]]\ntarget = \"\"\nmode = \"pre\"\nshellcode = [0xC3]\n";
+        let empty_handler = "[hooks]\nlibrary = \"x.so\"\n[[hook]]\ntarget = \"f\"\nmode = \"pre\"\nhandler = \"\"\n";
+        let empty_library =
+            "[hooks]\nlibrary = \"\"\n[[hook]]\ntarget = \"f\"\nmode = \"pre\"\nhandler = \"h\"\n";
+        for (text, what) in [
+            (empty_target, "'target' is empty"),
+            (empty_handler, "'handler' is empty"),
+            (empty_library, "'library' is empty"),
+        ] {
+            let err = parse_text(text).expect_err(text).to_string();
+            assert!(err.contains(what), "{what}: {err}");
+        }
+    }
+
+    fn resolved(va: u64, mode: HookMode, source: HookSource) -> ResolvedHook {
+        ResolvedHook {
+            target_va: va,
+            file_offset: va - 0x400000,
+            displaced_bytes: vec![0xFF, 0x25, 0xD2, 0x2F, 0x00, 0x00],
+            displaced_len: 6,
+            mode,
+            source,
+            condition: None,
+            toggle_index: 0,
+            initial_enabled: true,
+            return_slot_index: None,
+        }
+    }
+
+    #[test]
+    fn test_describe_hook_plan() {
+        let config = parse_text(
+            "[hooks]\nlibrary = \"/opt/h.so\"\n\
+             [[hook]]\ntarget = \"malloc\"\nmode = \"pre\"\nshellcode = [0xC3]\n\
+             [[hook]]\ntarget = \"0x401126\"\nmode = \"return\"\nhandler = \"on_return\"\n\
+             condition = { register = \"rdi\", op = \"bit_set\", value = 0x80 }\nenabled = false\n\
+             [[hook]]\ntarget = \"f\"\nmode = \"post\"\nshellcode = [0x90, 0xC3]\n",
+        )
+        .expect("config");
+        let mut hooks = vec![
+            resolved(0x401050, HookMode::Pre, HookSource::Shellcode(vec![0xC3])),
+            resolved(
+                0x401126,
+                HookMode::Return,
+                HookSource::LibrarySymbol {
+                    name: "on_return".into(),
+                    data_slot_index: 0,
+                },
+            ),
+            resolved(
+                0x401126,
+                HookMode::Post,
+                HookSource::Shellcode(vec![0x90, 0xC3]),
+            ),
+        ];
+        hooks[1].condition = config.hook[1].condition.clone();
+        hooks[1].initial_enabled = false;
+
+        let plan = describe_hook_plan(&config, &hooks);
+        for expected in [
+            "hook plan: 3 hooks",
+            "handler library: /opt/h.so",
+            "hook[0] malloc -> 0x401050",
+            "mode: pre",
+            "handler: shellcode, 1 byte\n",
+            "hook[1] 0x401126 -> 0x401126",
+            "mode: return",
+            "handler: `on_return` from the handler library",
+            "condition: rdi bit_set 0x80",
+            "starts disabled",
+            "hook[2] f -> 0x401126",
+            "handler: shellcode, 2 bytes",
+            "displaces 6 bytes at file offset 0x1050: ff 25 d2 2f 00 00",
+            "hook[1], hook[2] share 0x401126: one trampoline runs them in this order",
+        ] {
+            assert!(plan.contains(expected), "missing {expected:?} in:\n{plan}");
+        }
+        // Only the one hook that has a condition, or starts disabled, says so.
+        assert_eq!(plan.matches("condition:").count(), 1, "{plan}");
+        assert_eq!(plan.matches("starts disabled").count(), 1, "{plan}");
     }
 
     #[test]
