@@ -22,6 +22,7 @@ const SIDECAR_SOURCE: &str = r#"/* truant sidecar memory sanitiser -- LD_PRELOAD
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -71,6 +72,9 @@ static volatile struct ring_entry  *g_entries = NULL;
 /* Recursion guard (per-thread) */
 static __thread int in_hook = 0;
 
+/* Set while this thread is inside dlsym looking up the original functions. */
+static __thread int resolving = 0;
+
 /* Original function pointers */
 static void *(*orig_malloc)(size_t) = NULL;
 static void  (*orig_free)(void *) = NULL;
@@ -85,9 +89,40 @@ static void *(*orig_memset)(void *, int, size_t) = NULL;
 static char *(*orig_strcpy)(char *, const char *) = NULL;
 static char *(*orig_strncpy)(char *, const char *, size_t) = NULL;
 
-/* Early-boot calloc fallback (dlsym itself may call calloc) */
-static char early_buf[4096];
-static size_t early_used = 0;
+/* Bootstrap pool. The dynamic loader, and dlsym itself, call calloc before the original
+ * functions have been looked up, and looking them up needs dlsym. Those requests are served
+ * from this zeroed static pool: free ignores its blocks and realloc moves them to the real
+ * allocator. Every block is 16-byte aligned and has a 16-byte header with its size. */
+#define BOOT_POOL_SIZE 16384
+static unsigned char boot_pool[BOOT_POOL_SIZE] __attribute__((aligned(16)));
+static size_t boot_used = 0;
+
+static int is_boot(const void *p) {
+    uintptr_t a = (uintptr_t)p;
+    return a >= (uintptr_t)boot_pool && a < (uintptr_t)boot_pool + sizeof boot_pool;
+}
+
+/* Zeroed memory for count * size bytes, or NULL (ENOMEM) when the product overflows or the
+ * pool is used up. */
+static void *boot_alloc(size_t count, size_t size) {
+    size_t total, rounded, need;
+    if (__builtin_mul_overflow(count, size, &total) ||
+        __builtin_add_overflow(total, (size_t)15, &rounded) ||
+        __builtin_add_overflow(rounded & ~(size_t)15, (size_t)16, &need)) {
+        errno = ENOMEM;     /* need = 16-byte header + user bytes rounded up to 16 */
+        return NULL;
+    }
+    size_t off = __atomic_load_n(&boot_used, __ATOMIC_RELAXED);
+    do {
+        if (off > sizeof boot_pool || need > sizeof boot_pool - off) {
+            errno = ENOMEM;
+            return NULL;
+        }
+    } while (!__atomic_compare_exchange_n(&boot_used, &off, off + need, 0,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    *(size_t *)(boot_pool + off) = total;
+    return boot_pool + off + 16;
+}
 
 static void ring_write(uint8_t func_id, uint64_t a, uint64_t b, uint64_t c) {
     if (!g_header) return;
@@ -110,8 +145,32 @@ static void ring_write(uint8_t func_id, uint64_t a, uint64_t b, uint64_t c) {
     __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
+/* Look up the real functions. dlsym may call calloc, and perhaps malloc, while it does; those
+ * calls see `resolving` and are served from the bootstrap pool. */
+static void resolve_originals(void) {
+    if (resolving) return;
+    resolving = 1;
+    if (!orig_malloc) orig_malloc = dlsym(RTLD_NEXT, "malloc");
+    if (!orig_free) orig_free = dlsym(RTLD_NEXT, "free");
+    if (!orig_calloc) orig_calloc = dlsym(RTLD_NEXT, "calloc");
+    if (!orig_realloc) orig_realloc = dlsym(RTLD_NEXT, "realloc");
+    if (!orig_memalign) orig_memalign = dlsym(RTLD_NEXT, "memalign");
+    if (!orig_aligned_alloc) orig_aligned_alloc = dlsym(RTLD_NEXT, "aligned_alloc");
+    if (!orig_posix_memalign) orig_posix_memalign = dlsym(RTLD_NEXT, "posix_memalign");
+    if (!orig_memcpy) orig_memcpy = dlsym(RTLD_NEXT, "memcpy");
+    if (!orig_memmove) orig_memmove = dlsym(RTLD_NEXT, "memmove");
+    if (!orig_memset) orig_memset = dlsym(RTLD_NEXT, "memset");
+    if (!orig_strcpy) orig_strcpy = dlsym(RTLD_NEXT, "strcpy");
+    if (!orig_strncpy) orig_strncpy = dlsym(RTLD_NEXT, "strncpy");
+    resolving = 0;
+}
+
 __attribute__((constructor))
 static void sidecar_init(void) {
+    /* Look the real functions up whether or not a ring buffer is attached: until this has
+     * happened every calloc is served from the bootstrap pool. */
+    resolve_originals();
+
     const char *shm_str = getenv(SIDECAR_SHM_ENV);
     if (!shm_str) return;
 
@@ -124,27 +183,13 @@ static void sidecar_init(void) {
 
     /* Record our PID so sidecar thread can detect re-fork */
     __atomic_store_n(&g_header->target_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
-
-    /* Resolve originals */
-    orig_malloc = dlsym(RTLD_NEXT, "malloc");
-    orig_free = dlsym(RTLD_NEXT, "free");
-    orig_calloc = dlsym(RTLD_NEXT, "calloc");
-    orig_realloc = dlsym(RTLD_NEXT, "realloc");
-    orig_memalign = dlsym(RTLD_NEXT, "memalign");
-    orig_aligned_alloc = dlsym(RTLD_NEXT, "aligned_alloc");
-    orig_posix_memalign = dlsym(RTLD_NEXT, "posix_memalign");
-    orig_memcpy = dlsym(RTLD_NEXT, "memcpy");
-    orig_memmove = dlsym(RTLD_NEXT, "memmove");
-    orig_memset = dlsym(RTLD_NEXT, "memset");
-    orig_strcpy = dlsym(RTLD_NEXT, "strcpy");
-    orig_strncpy = dlsym(RTLD_NEXT, "strncpy");
 }
 
 void *malloc(size_t size) {
     if (!orig_malloc) {
         /* Pre-init fallback: dlsym may call malloc */
-        orig_malloc = dlsym(RTLD_NEXT, "malloc");
-        if (!orig_malloc) return NULL;
+        resolve_originals();
+        if (!orig_malloc) return boot_alloc(1, size);
     }
     void *ptr = orig_malloc(size);
     if (g_header && !in_hook) {
@@ -156,12 +201,12 @@ void *malloc(size_t size) {
 }
 
 void free(void *ptr) {
-    /* Always check early buffer -- even after orig_free is resolved,
-     * runtime may free a pointer from the early calloc fallback. */
-    if ((char *)ptr >= early_buf && (char *)ptr < early_buf + sizeof(early_buf))
+    /* Always check the pool -- even after orig_free is resolved, the runtime may free a
+     * pointer that came from the bootstrap pool. */
+    if (is_boot(ptr))
         return;
     if (!orig_free) {
-        orig_free = dlsym(RTLD_NEXT, "free");
+        resolve_originals();
         if (!orig_free) return;
     }
     if (g_header && !in_hook && ptr) {
@@ -174,15 +219,12 @@ void free(void *ptr) {
 
 void *calloc(size_t count, size_t size) {
     if (!orig_calloc) {
-        /* dlsym itself calls calloc; use static buffer for early boot */
-        size_t total = count * size;
-        if (early_used + total <= sizeof(early_buf)) {
-            void *p = early_buf + early_used;
-            early_used += total;
-            /* already zero (BSS) */
-            return p;
-        }
-        orig_calloc = dlsym(RTLD_NEXT, "calloc");
+        /* dlsym itself calls calloc, and so does the loader before our constructor has run;
+         * serve those from the pool. Only a request the pool cannot serve looks calloc up
+         * (and a nested one, from inside that lookup, just fails). */
+        void *p = boot_alloc(count, size);
+        if (p || resolving) return p;
+        resolve_originals();
         if (!orig_calloc) return NULL;
     }
     void *ptr = orig_calloc(count, size);
@@ -195,9 +237,26 @@ void *calloc(size_t count, size_t size) {
     return ptr;
 }
 
+/* realloc of a block from the bootstrap pool: the real allocator never saw it, so it gets a
+ * fresh block and the data is copied. The pool block itself is never reused. */
+static void *boot_realloc(void *old, size_t new_size) {
+    if (new_size == 0) return NULL;          /* realloc(p, 0) is free(p) */
+    size_t old_size = *(size_t *)((unsigned char *)old - 16);
+    void *p = malloc(new_size);
+    if (!p) return NULL;
+    size_t n = old_size < new_size ? old_size : new_size;
+    /* A plain loop through volatile pointers: the compiler cannot turn it into a call to
+     * memcpy, which this library has replaced. */
+    volatile unsigned char *d = (volatile unsigned char *)p;
+    const volatile unsigned char *s = (const volatile unsigned char *)old;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    return p;
+}
+
 void *realloc(void *old, size_t new_size) {
+    if (is_boot(old)) return boot_realloc(old, new_size);
     if (!orig_realloc) {
-        orig_realloc = dlsym(RTLD_NEXT, "realloc");
+        resolve_originals();
         if (!orig_realloc) return NULL;
     }
     void *ptr = orig_realloc(old, new_size);
@@ -337,6 +396,7 @@ const SIDECAR_SOURCE_MACOS: &str = r#"/* truant sidecar memory sanitiser -- DYLD
  * Validation happens in the campaign process (sidecar thread).
  */
 #include <dlfcn.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -386,6 +446,9 @@ static volatile struct ring_entry  *g_entries = NULL;
 /* Recursion guard (per-thread) */
 static __thread int in_hook = 0;
 
+/* Set while this thread is inside dlsym looking up the original functions. */
+static __thread int resolving = 0;
+
 /* Original function pointers (resolved via dlsym) */
 static void *(*orig_malloc)(size_t) = NULL;
 static void  (*orig_free)(void *) = NULL;
@@ -399,9 +462,40 @@ static void *(*orig_memset)(void *, int, size_t) = NULL;
 static char *(*orig_strcpy)(char *, const char *) = NULL;
 static char *(*orig_strncpy)(char *, const char *, size_t) = NULL;
 
-/* Early-boot calloc fallback (dlsym itself may call calloc) */
-static char early_buf[4096];
-static size_t early_used = 0;
+/* Bootstrap pool. The dynamic loader, and dlsym itself, call calloc before the original
+ * functions have been looked up, and looking them up needs dlsym. Those requests are served
+ * from this zeroed static pool: free ignores its blocks and realloc moves them to the real
+ * allocator. Every block is 16-byte aligned and has a 16-byte header with its size. */
+#define BOOT_POOL_SIZE 16384
+static unsigned char boot_pool[BOOT_POOL_SIZE] __attribute__((aligned(16)));
+static size_t boot_used = 0;
+
+static int is_boot(const void *p) {
+    uintptr_t a = (uintptr_t)p;
+    return a >= (uintptr_t)boot_pool && a < (uintptr_t)boot_pool + sizeof boot_pool;
+}
+
+/* Zeroed memory for count * size bytes, or NULL (ENOMEM) when the product overflows or the
+ * pool is used up. */
+static void *boot_alloc(size_t count, size_t size) {
+    size_t total, rounded, need;
+    if (__builtin_mul_overflow(count, size, &total) ||
+        __builtin_add_overflow(total, (size_t)15, &rounded) ||
+        __builtin_add_overflow(rounded & ~(size_t)15, (size_t)16, &need)) {
+        errno = ENOMEM;     /* need = 16-byte header + user bytes rounded up to 16 */
+        return NULL;
+    }
+    size_t off = __atomic_load_n(&boot_used, __ATOMIC_RELAXED);
+    do {
+        if (off > sizeof boot_pool || need > sizeof boot_pool - off) {
+            errno = ENOMEM;
+            return NULL;
+        }
+    } while (!__atomic_compare_exchange_n(&boot_used, &off, off + need, 0,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    *(size_t *)(boot_pool + off) = total;
+    return boot_pool + off + 16;
+}
 
 static void ring_write(uint8_t func_id, uint64_t a, uint64_t b, uint64_t c) {
     if (!g_header) return;
@@ -416,22 +510,30 @@ static void ring_write(uint8_t func_id, uint64_t a, uint64_t b, uint64_t c) {
     __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
+/* Look up the real functions. dlsym may call calloc, and perhaps malloc, while it does; those
+ * calls see `resolving` and are served from the bootstrap pool. */
 static void resolve_originals(void) {
-    orig_malloc = dlsym(RTLD_NEXT, "malloc");
-    orig_free = dlsym(RTLD_NEXT, "free");
-    orig_calloc = dlsym(RTLD_NEXT, "calloc");
-    orig_realloc = dlsym(RTLD_NEXT, "realloc");
-    orig_memalign = dlsym(RTLD_NEXT, "memalign");
-    orig_posix_memalign = dlsym(RTLD_NEXT, "posix_memalign");
-    orig_memcpy = dlsym(RTLD_NEXT, "memcpy");
-    orig_memmove = dlsym(RTLD_NEXT, "memmove");
-    orig_memset = dlsym(RTLD_NEXT, "memset");
-    orig_strcpy = dlsym(RTLD_NEXT, "strcpy");
-    orig_strncpy = dlsym(RTLD_NEXT, "strncpy");
+    if (resolving) return;
+    resolving = 1;
+    if (!orig_malloc) orig_malloc = dlsym(RTLD_NEXT, "malloc");
+    if (!orig_free) orig_free = dlsym(RTLD_NEXT, "free");
+    if (!orig_calloc) orig_calloc = dlsym(RTLD_NEXT, "calloc");
+    if (!orig_realloc) orig_realloc = dlsym(RTLD_NEXT, "realloc");
+    if (!orig_memalign) orig_memalign = dlsym(RTLD_NEXT, "memalign");
+    if (!orig_posix_memalign) orig_posix_memalign = dlsym(RTLD_NEXT, "posix_memalign");
+    if (!orig_memcpy) orig_memcpy = dlsym(RTLD_NEXT, "memcpy");
+    if (!orig_memmove) orig_memmove = dlsym(RTLD_NEXT, "memmove");
+    if (!orig_memset) orig_memset = dlsym(RTLD_NEXT, "memset");
+    if (!orig_strcpy) orig_strcpy = dlsym(RTLD_NEXT, "strcpy");
+    if (!orig_strncpy) orig_strncpy = dlsym(RTLD_NEXT, "strncpy");
+    resolving = 0;
 }
 
 __attribute__((constructor))
 static void sidecar_init(void) {
+    /* Look the real functions up whether or not a ring buffer is attached: until this has
+     * happened every calloc is served from the bootstrap pool. */
+    resolve_originals();
     const char *shm_str = getenv(SIDECAR_SHM_ENV);
     if (!shm_str) return;
     int shmid = atoi(shm_str);
@@ -440,37 +542,60 @@ static void sidecar_init(void) {
     g_header = (volatile struct ring_header *)ptr;
     g_entries = (volatile struct ring_entry *)((char *)ptr + RING_HEADER_SIZE);
     __atomic_store_n(&g_header->target_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
-    resolve_originals();
 }
 
 /* Wrapper functions with truant_ prefix for interposition */
 void *truant_malloc(size_t size) {
-    if (!orig_malloc) { orig_malloc = dlsym(RTLD_NEXT, "malloc"); if (!orig_malloc) return NULL; }
+    if (!orig_malloc) {
+        resolve_originals();    /* dlsym may call malloc: served from the pool meanwhile */
+        if (!orig_malloc) return boot_alloc(1, size);
+    }
     void *ptr = orig_malloc(size);
     if (g_header && !in_hook) { in_hook = 1; ring_write(FUNC_MALLOC, (uint64_t)(uintptr_t)ptr, (uint64_t)size, 0); in_hook = 0; }
     return ptr;
 }
 
 void truant_free(void *ptr) {
-    if ((char *)ptr >= early_buf && (char *)ptr < early_buf + sizeof(early_buf)) return;
-    if (!orig_free) { orig_free = dlsym(RTLD_NEXT, "free"); if (!orig_free) return; }
+    if (is_boot(ptr)) return;
+    if (!orig_free) { resolve_originals(); if (!orig_free) return; }
     if (g_header && !in_hook && ptr) { in_hook = 1; ring_write(FUNC_FREE, (uint64_t)(uintptr_t)ptr, 0, 0); in_hook = 0; }
     orig_free(ptr);
 }
 
 void *truant_calloc(size_t count, size_t size) {
     if (!orig_calloc) {
-        size_t total = count * size;
-        if (early_used + total <= sizeof(early_buf)) { void *p = early_buf + early_used; early_used += total; return p; }
-        orig_calloc = dlsym(RTLD_NEXT, "calloc"); if (!orig_calloc) return NULL;
+        /* dlsym itself calls calloc, and so does the loader before our constructor has run;
+         * serve those from the pool. Only a request the pool cannot serve looks calloc up
+         * (and a nested one, from inside that lookup, just fails). */
+        void *p = boot_alloc(count, size);
+        if (p || resolving) return p;
+        resolve_originals();
+        if (!orig_calloc) return NULL;
     }
     void *ptr = orig_calloc(count, size);
     if (g_header && !in_hook) { in_hook = 1; ring_write(FUNC_CALLOC, (uint64_t)(uintptr_t)ptr, (uint64_t)count * (uint64_t)size, 0); in_hook = 0; }
     return ptr;
 }
 
+/* realloc of a block from the bootstrap pool: the real allocator never saw it, so it gets a
+ * fresh block and the data is copied. The pool block itself is never reused. */
+static void *boot_realloc(void *old, size_t new_size) {
+    if (new_size == 0) return NULL;          /* realloc(p, 0) is free(p) */
+    size_t old_size = *(size_t *)((unsigned char *)old - 16);
+    void *p = truant_malloc(new_size);
+    if (!p) return NULL;
+    size_t n = old_size < new_size ? old_size : new_size;
+    /* A plain loop through volatile pointers: the compiler cannot turn it into a call to
+     * memcpy, which this library has replaced. */
+    volatile unsigned char *d = (volatile unsigned char *)p;
+    const volatile unsigned char *s = (const volatile unsigned char *)old;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    return p;
+}
+
 void *truant_realloc(void *old, size_t new_size) {
-    if (!orig_realloc) { orig_realloc = dlsym(RTLD_NEXT, "realloc"); if (!orig_realloc) return NULL; }
+    if (is_boot(old)) return boot_realloc(old, new_size);
+    if (!orig_realloc) { resolve_originals(); if (!orig_realloc) return NULL; }
     void *ptr = orig_realloc(old, new_size);
     if (g_header && !in_hook) { in_hook = 1; ring_write(FUNC_REALLOC, (uint64_t)(uintptr_t)old, (uint64_t)new_size, (uint64_t)(uintptr_t)ptr); in_hook = 0; }
     return ptr;
@@ -520,7 +645,9 @@ char *truant_strncpy(char *dst, const char *src, size_t n) {
     return orig_strncpy(dst, src, n);
 }
 
-/* macOS dyld interposition via __DATA,__interpose */
+/* macOS dyld interposition via __DATA,__interpose. TRUANT_NO_INTERPOSE is never defined
+ * on macOS; truant's own tests define it to build the library above on Linux. */
+#ifndef TRUANT_NO_INTERPOSE
 typedef struct { void *replacement; void *original; } interpose_t;
 
 __attribute__((used)) static const interpose_t interpose_malloc    __attribute__((section("__DATA,__interpose"))) = { (void *)truant_malloc,    (void *)malloc };
@@ -534,6 +661,7 @@ __attribute__((used)) static const interpose_t interpose_memmove   __attribute__
 __attribute__((used)) static const interpose_t interpose_memset    __attribute__((section("__DATA,__interpose"))) = { (void *)truant_memset,    (void *)memset };
 __attribute__((used)) static const interpose_t interpose_strcpy    __attribute__((section("__DATA,__interpose"))) = { (void *)truant_strcpy,    (void *)strcpy };
 __attribute__((used)) static const interpose_t interpose_strncpy   __attribute__((section("__DATA,__interpose"))) = { (void *)truant_strncpy,   (void *)strncpy };
+#endif
 "#;
 
 /// Generate the sidecar memory sanitiser preload library.
@@ -950,6 +1078,138 @@ int main() {
             status.success(),
             "clean program should exit 0 under sidecar preload, got {:?}",
             status
+        );
+    }
+
+    // -----------------------------------------------------------------------------
+    // The macOS variant, executed on Linux.
+    //
+    // Apart from the dyld interposition table at the end, the macOS library is plain POSIX
+    // (SysV shared memory, dlsym). Build it for Linux without the table and run the shared C
+    // fixtures from tests/fixtures against its `truant_*` entry points, by mapping malloc and
+    // friends onto them with a prelude header. Only the dyld part is then left unexecuted.
+    // -----------------------------------------------------------------------------
+
+    /// Declares the macOS variant's entry points and maps the libc names onto them.
+    #[cfg(target_os = "linux")]
+    const MACOS_HARNESS_PRELUDE: &str = r#"
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+void *truant_malloc(size_t);
+void truant_free(void *);
+void *truant_calloc(size_t, size_t);
+void *truant_realloc(void *, size_t);
+#define malloc truant_malloc
+#define free truant_free
+#define calloc truant_calloc
+#define realloc truant_realloc
+"#;
+
+    #[cfg(target_os = "linux")]
+    fn have_tool(tool: &str) -> bool {
+        std::process::Command::new(tool)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// A fixture compiled against the macOS library, ready to be run.
+    #[cfg(target_os = "linux")]
+    struct MacosHarness {
+        _dir: tempfile::TempDir,
+        bin: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl MacosHarness {
+        /// Build the macOS library for Linux and compile `fixture` and `main_src` against it.
+        /// Returns None when gcc is missing.
+        fn build(fixture: &str, main_src: &str) -> Option<MacosHarness> {
+            if !have_tool("gcc") {
+                eprintln!("SKIP: gcc is not installed");
+                return None;
+            }
+            let td = tempfile::tempdir().expect("tempdir creation should succeed");
+            let dir = td.path();
+            std::fs::write(dir.join("mac_sidecar.c"), SIDECAR_SOURCE_MACOS).expect("write library");
+            std::fs::write(dir.join("prelude.h"), MACOS_HARNESS_PRELUDE).expect("write prelude");
+            std::fs::write(dir.join("fixture.c"), fixture).expect("write fixture");
+            std::fs::write(dir.join("main.c"), main_src).expect("write main");
+
+            let cc = |args: &[&str]| {
+                let out = std::process::Command::new("gcc")
+                    .args(args)
+                    .current_dir(dir)
+                    .output()
+                    .expect("gcc should start");
+                assert!(
+                    out.status.success(),
+                    "gcc {:?} failed:\n{}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            // The library itself builds without a single warning.
+            cc(&[
+                "-c",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-DTRUANT_NO_INTERPOSE",
+                "-o",
+                "mac_sidecar.o",
+                "mac_sidecar.c",
+            ]);
+            cc(&[
+                "-O1",
+                "-include",
+                "prelude.h",
+                "-o",
+                "harness",
+                "fixture.c",
+                "main.c",
+                "mac_sidecar.o",
+                "-ldl",
+            ]);
+            let bin = dir.join("harness");
+            Some(MacosHarness { _dir: td, bin })
+        }
+
+        fn run(&self, args: &[&str]) -> std::process::Output {
+            std::process::Command::new(&self.bin)
+                .args(args)
+                // No shared memory: pass-through mode, as for any program that is not
+                // being watched.
+                .env_remove("__TRUANT_SIDECAR_SHM_ID")
+                .output()
+                .expect("harness should start")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn macos_variant_serves_early_allocations_from_the_pool() {
+        // The fixture's constructor (priority 101) runs before the library's own
+        // constructor, so its callocs come from the bootstrap pool.
+        let Some(harness) = MacosHarness::build(
+            include_str!("../tests/fixtures/sanitiser_early_alloc.c"),
+            "int main(void) { return 0; }\n",
+        ) else {
+            return;
+        };
+        let out = harness.run(&[]);
+        assert!(
+            out.status.success() && out.stdout == b"early alloc ok\n",
+            "macOS variant failed: {:?}\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }
