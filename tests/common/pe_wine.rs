@@ -1,4 +1,5 @@
-//! Helpers for the PE tests that run programs under Wine.
+//! Helpers for the PE tests: MinGW builds, programs run under Wine, and edits to the PE
+//! headers of a compiled program (for hostile-header tests).
 //!
 //! The Wine tests skip (they print `SKIP:` and return) when Wine or the MinGW cross
 //! compilers are missing, so they run wherever the tools exist and never fail elsewhere.
@@ -99,4 +100,112 @@ pub fn run_wine_with_limit(
         cmd.env(k, v);
     }
     run_command_with_limit(cmd, limit)
+}
+
+// ---------------------------------------------------------------------------
+// Editing the headers of a compiled PE
+// ---------------------------------------------------------------------------
+
+/// Where the interesting header structures of a PE file are.
+#[derive(Debug, Clone, Copy)]
+pub struct PeLayout {
+    /// File offset of the COFF file header.
+    pub coff: usize,
+    /// File offset of the optional header.
+    pub opt: usize,
+    /// File offset of the first section header.
+    pub sections: usize,
+    pub number_of_sections: usize,
+    /// True for PE32+ (64-bit).
+    pub is_64bit: bool,
+}
+
+impl PeLayout {
+    /// Offset of `SectionAlignment` (the same in PE32 and PE32+).
+    pub fn section_alignment_off(&self) -> usize {
+        self.opt + 32
+    }
+    /// Offset of `FileAlignment` (the same in PE32 and PE32+).
+    pub fn file_alignment_off(&self) -> usize {
+        self.opt + 36
+    }
+    /// Offset of `SizeOfImage` (the same in PE32 and PE32+).
+    pub fn size_of_image_off(&self) -> usize {
+        self.opt + 56
+    }
+    /// Offset of the `Machine` field.
+    pub fn machine_off(&self) -> usize {
+        self.coff
+    }
+}
+
+/// Read the layout of a PE file. Panics if `data` is not a well-formed PE: this is for
+/// editing known-good compiler output.
+pub fn pe_layout(data: &[u8]) -> PeLayout {
+    let e_lfanew = u32::from_le_bytes(data[0x3C..0x40].try_into().unwrap()) as usize;
+    assert_eq!(&data[e_lfanew..e_lfanew + 4], b"PE\0\0");
+    let coff = e_lfanew + 4;
+    let number_of_sections = u16::from_le_bytes(data[coff + 2..coff + 4].try_into().unwrap());
+    let opt_size = u16::from_le_bytes(data[coff + 16..coff + 18].try_into().unwrap()) as usize;
+    let opt = coff + 20;
+    let magic = u16::from_le_bytes(data[opt..opt + 2].try_into().unwrap());
+    PeLayout {
+        coff,
+        opt,
+        sections: opt + opt_size,
+        number_of_sections: number_of_sections as usize,
+        is_64bit: magic == 0x20B,
+    }
+}
+
+/// Write a little-endian `u32` at `off`.
+pub fn put_u32(data: &mut [u8], off: usize, value: u32) {
+    data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Write a little-endian `u16` at `off`.
+pub fn put_u16(data: &mut [u8], off: usize, value: u16) {
+    data[off..off + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Append a section header for an uninitialised read/write section of `vsize` bytes after the
+/// last section and grow `SizeOfImage` to match. The image still parses; it is just huge,
+/// which pushes any section the rewriter appends far from the code. The file needs spare room
+/// in its header area (link with `-s`, which leaves few sections).
+pub fn add_virtual_section(data: &mut [u8], name: &str, vsize: u32) {
+    let layout = pe_layout(data);
+    let align = u32::from_le_bytes(
+        data[layout.section_alignment_off()..][..4]
+            .try_into()
+            .unwrap(),
+    );
+    let mut next_va = 0u32;
+    for i in 0..layout.number_of_sections {
+        let h = layout.sections + i * 40;
+        let virtual_size = u32::from_le_bytes(data[h + 8..h + 12].try_into().unwrap());
+        let va = u32::from_le_bytes(data[h + 12..h + 16].try_into().unwrap());
+        next_va = next_va.max(va + virtual_size);
+    }
+    let new_va = next_va.div_ceil(align) * align;
+    let h = layout.sections + layout.number_of_sections * 40;
+    assert!(
+        data[h..h + 40].iter().all(|&b| b == 0),
+        "no free section header slot at {h:#x}"
+    );
+    data[h..h + name.len()].copy_from_slice(name.as_bytes());
+    put_u32(data, h + 8, vsize);
+    put_u32(data, h + 12, new_va);
+    // SizeOfRawData and PointerToRawData stay zero: nothing is stored in the file.
+    // IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
+    put_u32(data, h + 36, 0xC000_0080);
+    put_u16(
+        data,
+        layout.coff + 2,
+        (layout.number_of_sections + 1) as u16,
+    );
+    put_u32(
+        data,
+        layout.size_of_image_off(),
+        (new_va + vsize).div_ceil(align) * align,
+    );
 }

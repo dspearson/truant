@@ -98,6 +98,64 @@ fn align_up(val: u64, align: u64) -> u64 {
     (val + align - 1) & !(align - 1)
 }
 
+/// Largest `.trcov` section the generated code can address: it refers to its own data with
+/// 32-bit displacements, and a section this size is already far beyond any real target.
+const MAX_SECTION_SIZE: u64 = 0x4000_0000;
+
+/// A header field value as `u32`, or an error that names the field.
+fn u32_field(value: u64, what: &str) -> Result<u32> {
+    u32::try_from(value)
+        .map_err(|_| anyhow::anyhow!("{what} (0x{value:x}) does not fit in a 32-bit PE field"))
+}
+
+/// Check that the new section fits and can be reached from every site that gets patched.
+///
+/// Each patched block, hook and persistent entry is overwritten with a `JMP rel32` into the
+/// new section, and the trampolines jump back the same way. An image whose sections are
+/// spread over more than 2 GiB (or a huge hostile section size) would otherwise get jumps
+/// whose displacement silently wraps.
+fn check_layout(
+    ctx: &PeContext,
+    new_section_va: u64,
+    section_size: u64,
+    hooks: &[ResolvedHook],
+    persistent_addr: Option<u64>,
+) -> Result<()> {
+    if section_size > MAX_SECTION_SIZE {
+        bail!(
+            "the rewritten code would take {section_size} bytes, more than the {MAX_SECTION_SIZE} \
+             bytes a PE section of generated code can address"
+        );
+    }
+    let section_end = new_section_va
+        .checked_add(section_size)
+        .ok_or_else(|| anyhow::anyhow!("the new section would wrap around the address space"))?;
+    if !ctx.is_64bit && section_end > u64::from(u32::MAX) {
+        bail!(
+            "the new section would end at 0x{section_end:x}, beyond the 4 GiB a 32-bit image \
+             can address"
+        );
+    }
+
+    let mut lo = ctx.text.va;
+    let mut hi = ctx.text.va.saturating_add(ctx.text.size);
+    let mut include = |va: u64, len: u64| {
+        lo = lo.min(va);
+        hi = hi.max(va.saturating_add(len));
+    };
+    if ctx.entry_point > ctx.image_base {
+        include(ctx.entry_point, 1);
+    }
+    for hook in hooks {
+        include(hook.target_va, hook.displaced_len as u64);
+    }
+    if let Some(p) = persistent_addr {
+        include(p, 16);
+    }
+    crate::addr::check_reach(lo, hi, new_section_va, section_end)
+        .context("cannot place the rewritten code in reach of the original")
+}
+
 // Auto-stripping of expendable section headers is provided by
 // crate::pe::strip_expendable_section_headers.
 
@@ -312,20 +370,23 @@ fn update_pe_headers(
     need_init_code: bool,
     init_code: &crate::trampoline::InitCode,
     current_section_count: usize,
-) {
+) -> Result<()> {
     use crate::binary_patch::PatchSet;
 
     let mut ps = PatchSet::new();
 
-    let new_num_sections = (current_section_count + 1) as u16;
+    let new_num_sections =
+        u16::try_from(current_section_count + 1).context("too many sections to add another one")?;
     ps.write_u16(
         ctx.number_of_sections_field_offset as usize,
         new_num_sections,
         "NumberOfSections",
     );
 
-    let new_size_of_image =
-        (new_section_rva + align_up(section_virtual_size, section_alignment)) as u32;
+    let new_size_of_image = new_section_rva
+        .checked_add(align_up(section_virtual_size, section_alignment))
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| anyhow::anyhow!("the rewritten image would be larger than 4 GiB"))?;
     ps.write_u32(
         ctx.size_of_image_field_offset as usize,
         new_size_of_image,
@@ -335,7 +396,11 @@ fn update_pe_headers(
     ps.zero(ctx.checksum_field_offset as usize, 4, "CheckSum");
 
     if need_init_code {
-        let new_entry_rva = (init_code.entry_va - ctx.image_base) as u32;
+        let new_entry_rva = init_code
+            .entry_va
+            .checked_sub(ctx.image_base)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| anyhow::anyhow!("the init code entry is not a valid RVA"))?;
         ps.write_u32(
             ctx.entry_point_field_offset as usize,
             new_entry_rva,
@@ -364,8 +429,8 @@ fn update_pe_headers(
         ps.zero(reloc_dd_off, 8, "BaseRelocationDirectory");
     }
 
-    // Apply all patches with overlap detection.
-    ps.apply(data).expect("PE header patches must not overlap");
+    // Apply all patches with overlap and bounds detection.
+    ps.apply(data).context("cannot update the PE headers")
 }
 
 /// Orchestrate PE patching:
@@ -410,6 +475,16 @@ fn patch_pe(
     // [persistent_wrapper] [hook data slots] [toggle bytes] [return slots] [hook trampolines]
     let data_va = new_section_va;
     let use_persistent = persistent_addr.is_some() && !ctx.is_dll;
+
+    // If even the start of the new section is out of reach, nothing generated for it can be
+    // jumped to: say so now, before any code is built.
+    check_layout(
+        ctx,
+        new_section_va,
+        0,
+        resolved_hooks,
+        persistent_addr.filter(|_| use_persistent),
+    )?;
     let persistent_data_va = if use_persistent {
         Some(data_va + DATA_SIZE)
     } else {
@@ -818,6 +893,14 @@ fn patch_pe(
     let section_virtual_size = current_va - new_section_va;
     let section_raw_size = align_up(section_virtual_size, file_alignment);
 
+    check_layout(
+        ctx,
+        new_section_va,
+        section_virtual_size,
+        resolved_hooks,
+        persistent_addr.filter(|_| use_persistent),
+    )?;
+
     // Check we have room for a new section header.
     // The section header table follows the optional header. We need 40 bytes.
     let mut current_section_count = ctx.number_of_sections as usize;
@@ -902,13 +985,14 @@ fn patch_pe(
     // Name: ".trcov\0\0" (8 bytes)
     hdr[0..6].copy_from_slice(b".trcov");
     // VirtualSize
-    hdr[8..12].copy_from_slice(&(section_virtual_size as u32).to_le_bytes());
+    hdr[8..12].copy_from_slice(&u32_field(section_virtual_size, "section size")?.to_le_bytes());
     // VirtualAddress (RVA)
-    hdr[12..16].copy_from_slice(&(new_section_rva as u32).to_le_bytes());
+    hdr[12..16].copy_from_slice(&u32_field(new_section_rva, "section address")?.to_le_bytes());
     // SizeOfRawData
-    hdr[16..20].copy_from_slice(&(section_raw_size as u32).to_le_bytes());
+    hdr[16..20].copy_from_slice(&u32_field(section_raw_size, "section raw size")?.to_le_bytes());
     // PointerToRawData
-    hdr[20..24].copy_from_slice(&(new_section_raw_offset as u32).to_le_bytes());
+    hdr[20..24]
+        .copy_from_slice(&u32_field(new_section_raw_offset, "section file offset")?.to_le_bytes());
     // Characteristics: CODE | INITIALIZED_DATA | EXECUTE | READ | WRITE
     let chars = IMAGE_SCN_CNT_CODE
         | IMAGE_SCN_CNT_INITIALIZED_DATA
@@ -929,7 +1013,7 @@ fn patch_pe(
         need_init_code,
         &init_code,
         current_section_count,
-    );
+    )?;
 
     let segment_size = section_raw_size;
 
@@ -1360,7 +1444,8 @@ fn generate_pe_init_code_impl(
     // JMP to original entry point (E9 rel32)
     cb.byte(0xE9);
     let jmp_rip = cb.va() + 4;
-    let jmp_rel = (original_entry as i64 - jmp_rip as i64) as i32;
+    let jmp_rel = crate::addr::rel32(jmp_rip, original_entry)
+        .context("the original entry point is out of reach of the init code")?;
     cb.dword(jmp_rel as u32);
 
     // ================================================================
@@ -2637,7 +2722,12 @@ fn generate_trampoline_pe32(
 
     // jmp return_va
     let jmp_ip = trampoline_va + stub.len() as u64 + 5;
-    let jmp_rel = (return_va as i64 - jmp_ip as i64) as i32;
+    let jmp_rel = crate::addr::rel32(jmp_ip, return_va).with_context(|| {
+        format!(
+            "block at 0x{:x} is out of reach of its trampoline at 0x{:x}",
+            block.va, trampoline_va
+        )
+    })?;
     stub.push(0xE9);
     stub.extend_from_slice(&jmp_rel.to_le_bytes());
 
@@ -2868,7 +2958,8 @@ fn generate_pe_persistent_wrapper(
     // jmp rel32
     code.push(0xE9);
     let jmp_rip = wrapper_va + code.len() as u64 + 4;
-    let jmp_rel = (return_va as i64 - jmp_rip as i64) as i32;
+    let jmp_rel = crate::addr::rel32(jmp_rip, return_va)
+        .context("the persistent function is out of reach of its wrapper")?;
     code.extend_from_slice(&jmp_rel.to_le_bytes());
 
     // ================================================================
@@ -3173,7 +3264,8 @@ fn generate_pe32_persistent_wrapper(
     // JMP to persistent_addr + displaced_len (rest of original function).
     code.push(0xE9);
     let jmp_rip = wrapper_va + code.len() as u64 + 4;
-    let jmp_rel = (return_va as i64 - jmp_rip as i64) as i32;
+    let jmp_rel = crate::addr::rel32(jmp_rip, return_va)
+        .context("the persistent function is out of reach of its wrapper")?;
     code.extend_from_slice(&jmp_rel.to_le_bytes());
 
     // ================================================================
@@ -4027,5 +4119,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ================================================================
+    // Layout checks
+    // ================================================================
+
+    /// A context with a 4 KiB `.text` at `image_base + 0x1000`; only what `check_layout`
+    /// reads is meaningful.
+    fn layout_ctx(is_64bit: bool, image_base: u64) -> PeContext {
+        let text_va = image_base + 0x1000;
+        PeContext {
+            text: crate::pe::TextSection {
+                va: text_va,
+                offset: 0x400,
+                size: 0x1000,
+            },
+            entry_point: text_va,
+            func_symbols: vec![],
+            pdata_functions: vec![],
+            highest_va_end: text_va + 0x1000,
+            is_dll: false,
+            is_64bit,
+            image_base,
+            section_alignment: 0x1000,
+            file_alignment: 0x200,
+            size_of_image: 0x3000,
+            size_of_headers: 0x400,
+            number_of_sections: 1,
+            sections: vec![],
+            pe_sig_offset: 0,
+            coff_header_offset: 0,
+            optional_header_offset: 0,
+            section_table_offset: 0,
+            entry_point_field_offset: 0,
+            size_of_image_field_offset: 0,
+            number_of_sections_field_offset: 0,
+            checksum_field_offset: 0,
+            size_of_code_field_offset: 0,
+            size_of_initialized_data_field_offset: 0,
+            has_reloc: false,
+            imports: vec![],
+            text_data_ranges: vec![],
+        }
+    }
+
+    #[test]
+    fn layout_accepts_a_section_next_to_the_code() {
+        let ctx = layout_ctx(true, 0x1_4000_0000);
+        check_layout(&ctx, 0x1_4000_3000, 0x10_000, &[], None).unwrap();
+        let ctx32 = layout_ctx(false, 0x40_0000);
+        check_layout(&ctx32, 0x40_3000, 0x10_000, &[], None).unwrap();
+    }
+
+    #[test]
+    fn layout_rejects_a_section_more_than_2gib_from_the_code() {
+        let ctx = layout_ctx(true, 0x1_4000_0000);
+        let err = check_layout(&ctx, 0x1_4000_0000 + 0xC000_0000, 0x1000, &[], None).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("in reach of the original") && msg.contains("GiB"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn layout_rejects_a_hook_far_from_the_new_section() {
+        // The text is fine, but a hook target in another section far below it is not.
+        let ctx = layout_ctx(true, 0x1_4000_0000);
+        let hook = crate::hooks::ResolvedHook {
+            target_va: 0x1000,
+            file_offset: 0,
+            displaced_bytes: vec![0x90; 5],
+            displaced_len: 5,
+            mode: crate::hooks::HookMode::Pre,
+            source: HookSource::Shellcode(vec![0xC3]),
+            condition: None,
+            toggle_index: 0,
+            initial_enabled: true,
+            return_slot_index: None,
+        };
+        assert!(check_layout(&ctx, 0x1_4000_3000, 0x1000, &[hook], None).is_err());
+    }
+
+    #[test]
+    fn layout_rejects_absurd_sizes_and_wraparound() {
+        let ctx = layout_ctx(true, 0x1_4000_0000);
+        assert!(check_layout(&ctx, 0x1_4000_3000, MAX_SECTION_SIZE + 1, &[], None).is_err());
+        assert!(check_layout(&ctx, u64::MAX - 0x10, 0x1000, &[], None).is_err());
+    }
+
+    #[test]
+    fn layout_keeps_a_32_bit_image_below_4gib() {
+        let ctx = layout_ctx(false, 0x40_0000);
+        let err = check_layout(&ctx, 0xFFFF_F000, 0x2000, &[], None).unwrap_err();
+        assert!(format!("{err:#}").contains("4 GiB"), "{err:#}");
+    }
+
+    #[test]
+    fn header_fields_that_do_not_fit_in_32_bits_are_errors() {
+        assert_eq!(u32_field(0x1234, "x").unwrap(), 0x1234);
+        let err = u32_field(0x1_0000_0000, "section size").unwrap_err();
+        assert!(err.to_string().contains("section size"), "{err}");
     }
 }
