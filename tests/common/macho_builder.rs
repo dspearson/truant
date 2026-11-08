@@ -1331,7 +1331,7 @@ pub fn check_structure(d: &[u8]) -> Vec<String> {
             "ncmds={} walk ends at {} but 32 + sizeofcmds = {}",
             p.ncmds,
             p.walk_end,
-            32 + p.sizeofcmds
+            32 + u64::from(p.sizeofcmds)
         ));
     }
     for l in &p.lcs {
@@ -1373,7 +1373,8 @@ pub fn check_structure(d: &[u8]) -> Vec<String> {
         for sec in &s.sections {
             if sec.offset != 0
                 && (u64::from(sec.offset) < s.fileoff
-                    || u64::from(sec.offset) + sec.size > s.fileoff + s.filesize)
+                    || u64::from(sec.offset).saturating_add(sec.size)
+                        > s.fileoff.saturating_add(s.filesize))
             {
                 bad.push(format!(
                     "section {},{} (offset 0x{:x} size 0x{:x}) is outside segment {}",
@@ -1385,7 +1386,7 @@ pub fn check_structure(d: &[u8]) -> Vec<String> {
     let mut by_va: Vec<&ParsedSegment> = p.segments.iter().collect();
     by_va.sort_by_key(|s| s.vmaddr);
     for w in by_va.windows(2) {
-        if w[0].vmaddr + w[0].vmsize > w[1].vmaddr {
+        if w[0].vmaddr.saturating_add(w[0].vmsize) > w[1].vmaddr {
             bad.push(format!(
                 "segments {} and {} overlap in memory",
                 w[0].name, w[1].name
@@ -1395,7 +1396,7 @@ pub fn check_structure(d: &[u8]) -> Vec<String> {
     let mut by_off: Vec<&ParsedSegment> = p.segments.iter().filter(|s| s.filesize > 0).collect();
     by_off.sort_by_key(|s| s.fileoff);
     for w in by_off.windows(2) {
-        if w[0].fileoff + w[0].filesize > w[1].fileoff {
+        if w[0].fileoff.saturating_add(w[0].filesize) > w[1].fileoff {
             bad.push(format!(
                 "segments {} and {} overlap in the file",
                 w[0].name, w[1].name
@@ -1414,10 +1415,10 @@ pub fn check_structure(d: &[u8]) -> Vec<String> {
         {
             bad.push("__LINKEDIT is not the last segment in the file".into());
         }
-        if le.fileoff + le.filesize != d.len() as u64 {
+        if le.fileoff.saturating_add(le.filesize) != d.len() as u64 {
             bad.push(format!(
                 "__LINKEDIT ends at {} but the file is {} bytes",
-                le.fileoff + le.filesize,
+                le.fileoff.saturating_add(le.filesize),
                 d.len()
             ));
         }
@@ -1425,7 +1426,9 @@ pub fn check_structure(d: &[u8]) -> Vec<String> {
             if size == 0 {
                 return;
             }
-            if (off as u64) < le.fileoff || (off + size) as u64 > le.fileoff + le.filesize {
+            if (off as u64) < le.fileoff
+                || (off as u64).saturating_add(size as u64) > le.fileoff.saturating_add(le.filesize)
+            {
                 bad.push(format!(
                     "{what}: 0x{off:x}+0x{size:x} is outside __LINKEDIT (0x{:x}+0x{:x})",
                     le.fileoff, le.filesize
@@ -1481,9 +1484,9 @@ pub fn check_structure(d: &[u8]) -> Vec<String> {
 
     // The entry point lies in an executable segment.
     let in_exec = |va: u64| {
-        p.segments
-            .iter()
-            .any(|s| s.initprot & 4 != 0 && va >= s.vmaddr && va < s.vmaddr + s.vmsize)
+        p.segments.iter().any(|s| {
+            s.initprot & 4 != 0 && va >= s.vmaddr && va < s.vmaddr.saturating_add(s.vmsize)
+        })
     };
     if let Some(m) = p.find(lc::MAIN).into_iter().next()
         && let Some(text) = p.segment("__TEXT")

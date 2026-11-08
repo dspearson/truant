@@ -365,12 +365,17 @@ fn compute_layout(
     hooks: &[ResolvedHook],
     no_coverage: bool,
     page_sz: u64,
-) -> MachoLayout {
+) -> Result<MachoLayout> {
     let use_got_shmat =
         ctx.chained_fixups_lc_offset.is_some() && ctx.cputype != CPU_TYPE_ARM64 && !ctx.is_dylib;
     let shmat_ordinal: u32 = if use_got_shmat {
+        // The new import goes after the existing ones: imports_count, at +16 in the header.
         let fo = ctx.chained_fixups_dataoff as usize;
-        u32::from_le_bytes(data[fo + 16..fo + 20].try_into().expect("slice is 4 bytes"))
+        let count = fo
+            .checked_add(20)
+            .and_then(|end| data.get(fo + 16..end))
+            .context("chained fixups header lies outside the file")?;
+        u32::from_le_bytes(count.try_into().expect("slice is 4 bytes"))
     } else {
         0
     };
@@ -397,7 +402,7 @@ fn compute_layout(
         segment_va + data_area_size
     };
 
-    MachoLayout {
+    Ok(MachoLayout {
         is_arm64,
         use_got_shmat,
         arm64_split,
@@ -408,7 +413,7 @@ fn compute_layout(
         shmat_ordinal,
         page_sz,
         data_area_size,
-    }
+    })
 }
 
 /// Generate init code and coverage trampolines.
@@ -1266,7 +1271,7 @@ fn insert_load_commands_and_update_entry(
         } else {
             0
         };
-    let (lc_insert_offset, _lc_end_post_shift) = find_lc_insert_offset(data, ctx, lc_total_size);
+    let (lc_insert_offset, _lc_end_post_shift) = find_lc_insert_offset(data, ctx, lc_total_size)?;
 
     if layout.arm64_split {
         write_lc_segment_64_named(
@@ -1278,7 +1283,7 @@ fn insert_load_commands_and_update_entry(
             file_layout.file_offset_of_segment,
             sizes.segment_size,
             0x3,
-        );
+        )?;
         write_lc_segment_64_named(
             data,
             lc_insert_offset + LC_SEGMENT_64_SIZE as usize,
@@ -1288,7 +1293,7 @@ fn insert_load_commands_and_update_entry(
             file_layout.file_offset_of_code_seg,
             sizes.code_segment_vmsize,
             0x7,
-        );
+        )?;
     } else {
         write_lc_segment_64(
             data,
@@ -1298,16 +1303,19 @@ fn insert_load_commands_and_update_entry(
             file_layout.file_offset_of_segment,
             sizes.segment_vmsize,
             0x7,
-        );
+        )?;
     }
 
     if sizes.needs_lc_routines_64 {
         const LC_ROUTINES_64_CMD: u32 = 0x1A;
         let r = lc_insert_offset + (LC_SEGMENT_64_SIZE * lc_seg_count) as usize;
-        data[r..r + LC_ROUTINES_64_SIZE as usize].fill(0);
-        data[r..r + 4].copy_from_slice(&LC_ROUTINES_64_CMD.to_le_bytes());
-        data[r + 4..r + 8].copy_from_slice(&LC_ROUTINES_64_SIZE.to_le_bytes());
-        data[r + 8..r + 16].copy_from_slice(&init_code.entry_va.to_le_bytes());
+        let routines = data
+            .get_mut(r..r + LC_ROUTINES_64_SIZE as usize)
+            .context("LC_ROUTINES_64 does not fit in the load command area")?;
+        routines.fill(0);
+        routines[0..4].copy_from_slice(&LC_ROUTINES_64_CMD.to_le_bytes());
+        routines[4..8].copy_from_slice(&LC_ROUTINES_64_SIZE.to_le_bytes());
+        routines[8..16].copy_from_slice(&init_code.entry_va.to_le_bytes());
         tracing::info!(
             "inserted LC_ROUTINES_64 init_address=0x{:x} (dylib has no existing init section)",
             init_code.entry_va,
@@ -1316,8 +1324,12 @@ fn insert_load_commands_and_update_entry(
 
     // Update ncmds and sizeofcmds in the header.
     let added_ncmds: u32 = lc_seg_count + if sizes.needs_lc_routines_64 { 1 } else { 0 };
-    ncmds += added_ncmds;
-    sizeofcmds += lc_total_size;
+    ncmds = ncmds
+        .checked_add(added_ncmds)
+        .context("too many load commands")?;
+    sizeofcmds = sizeofcmds
+        .checked_add(lc_total_size)
+        .context("the load commands are too large")?;
     data[ctx.ncmds_offset as usize..ctx.ncmds_offset as usize + 4]
         .copy_from_slice(&ncmds.to_le_bytes());
     data[ctx.sizeofcmds_offset as usize..ctx.sizeofcmds_offset as usize + 4]
@@ -1325,7 +1337,10 @@ fn insert_load_commands_and_update_entry(
 
     // Update __LINKEDIT and all LCs that reference LINKEDIT file offsets.
     if ctx.linkedit_segment_offset.is_some() && file_layout.new_linkedit_fileoff > 0 {
-        let linkedit_shift = file_layout.new_linkedit_fileoff - ctx.linkedit_fileoff;
+        let linkedit_shift = file_layout
+            .new_linkedit_fileoff
+            .checked_sub(ctx.linkedit_fileoff)
+            .context("__LINKEDIT would move to a lower file offset")?;
         update_linkedit_lc_offsets(data, ctx, ncmds, linkedit_shift, file_layout);
 
         tracing::info!(
@@ -1350,7 +1365,16 @@ fn insert_load_commands_and_update_entry(
         } else {
             lc_main_off
         };
-        let new_entryoff = init_code.entry_va - ctx.text_segment_vmaddr;
+        // LC_MAIN's offset is relative to __TEXT, so the init code must lie above it.
+        let new_entryoff = init_code
+            .entry_va
+            .checked_sub(ctx.text_segment_vmaddr)
+            .with_context(|| {
+                format!(
+                    "the init code at 0x{:x} lies below __TEXT (0x{:x}), so LC_MAIN cannot reach it",
+                    init_code.entry_va, ctx.text_segment_vmaddr
+                )
+            })?;
         let off = adjusted_off as usize;
         if off + 8 <= data.len() {
             data[off..off + 8].copy_from_slice(&new_entryoff.to_le_bytes());
@@ -1410,6 +1434,12 @@ fn patch_macho(
         bail!("no basic blocks to instrument");
     }
 
+    // The new segment goes in front of __LINKEDIT, which moves to the end of the file. A file
+    // without one is not a program the loader can map.
+    if ctx.linkedit_segment_offset.is_none() {
+        bail!("no __LINKEDIT segment: cannot place the coverage segment in front of it");
+    }
+
     // Clone ctx so we can update cached LC offsets after stripping/compaction.
     let mut ctx = ctx.clone();
     let ctx = &mut ctx;
@@ -1436,7 +1466,7 @@ fn patch_macho(
     }
 
     // Step 3: Compute layout parameters.
-    let layout = compute_layout(ctx, &data, hooks, no_coverage, page_sz);
+    let layout = compute_layout(ctx, &data, hooks, no_coverage, page_sz)?;
 
     // Step 4: Generate init code + coverage trampolines.
     let (init_code, trampolines, blocks_skipped, mut current_va) = generate_init_and_trampolines(
@@ -1579,74 +1609,30 @@ fn patch_macho(
 /// - insert_at: offset where the new LC should be written
 /// - lc_end_post_shift: end of all valid LCs after the shift (suitable for
 ///   appending additional LCs)
-fn find_lc_insert_offset(data: &mut [u8], ctx: &MachOContext, lc_size: u32) -> (usize, usize) {
+fn find_lc_insert_offset(
+    data: &mut [u8],
+    ctx: &MachOContext,
+    lc_size: u32,
+) -> Result<(usize, usize)> {
+    // The commands end where `ctx` says they do. (It is kept up to date when commands are
+    // removed. Walking them here and stopping at a zero command would lose the commands
+    // after an unknown one.)
+    let lc_end = ctx.lc_end_offset as usize;
     if let Some(linkedit_off) = ctx.linkedit_segment_offset {
         let insert_at = linkedit_off as usize;
-        // Read current ncmds/sizeofcmds to find end of LC area
-        let ncmds = u32::from_le_bytes(
-            data[ctx.ncmds_offset as usize..ctx.ncmds_offset as usize + 4]
-                .try_into()
-                .expect("slice is 4 bytes"),
-        );
-        // Walk LCs to find the end of valid load commands
-        let mut offset = ctx.header_size;
-        for _ in 0..ncmds {
-            if offset + 8 > data.len() {
-                break;
-            }
-            let cmd = u32::from_le_bytes(
-                data[offset..offset + 4]
-                    .try_into()
-                    .expect("slice is 4 bytes"),
-            );
-            let cmdsize = u32::from_le_bytes(
-                data[offset + 4..offset + 8]
-                    .try_into()
-                    .expect("slice is 4 bytes"),
-            );
-            if cmd == 0 || cmdsize < 8 {
-                break;
-            }
-            offset += cmdsize as usize;
-        }
-        let lc_end = offset;
+        let shifted_end = lc_end
+            .checked_add(lc_size as usize)
+            .filter(|&end| insert_at <= lc_end && end <= data.len())
+            .context("the new load commands do not fit in the header")?;
 
-        // Shift everything from linkedit_off..lc_end forward by 72 bytes
-        let shift_len = lc_end - insert_at;
-        if shift_len > 0 {
-            data.copy_within(insert_at..lc_end, insert_at + lc_size as usize);
-        }
+        // Shift everything from linkedit_off..lc_end forward by lc_size
+        data.copy_within(insert_at..lc_end, insert_at + lc_size as usize);
 
         // After the shift, lc_end is lc_size higher
-        (insert_at, lc_end + lc_size as usize)
+        Ok((insert_at, shifted_end))
     } else {
         // No __LINKEDIT found — append at end of existing LCs
-        let mut offset = ctx.header_size;
-        let ncmds = u32::from_le_bytes(
-            data[ctx.ncmds_offset as usize..ctx.ncmds_offset as usize + 4]
-                .try_into()
-                .expect("slice is 4 bytes"),
-        );
-        for _ in 0..ncmds {
-            if offset + 8 > data.len() {
-                break;
-            }
-            let cmd = u32::from_le_bytes(
-                data[offset..offset + 4]
-                    .try_into()
-                    .expect("slice is 4 bytes"),
-            );
-            let cmdsize = u32::from_le_bytes(
-                data[offset + 4..offset + 8]
-                    .try_into()
-                    .expect("slice is 4 bytes"),
-            );
-            if cmd == 0 || cmdsize < 8 {
-                break;
-            }
-            offset += cmdsize as usize;
-        }
-        (offset, offset)
+        Ok((lc_end, lc_end))
     }
 }
 
@@ -1663,7 +1649,7 @@ fn write_lc_segment_64(
     fileoff: u64,
     filesize: u64,
     initprot: u32,
-) {
+) -> Result<()> {
     write_lc_segment_64_named(
         data,
         offset,
@@ -1673,7 +1659,7 @@ fn write_lc_segment_64(
         fileoff,
         filesize,
         initprot,
-    );
+    )
 }
 
 /// Write an LC_SEGMENT_64 load command with an explicit segment name.
@@ -1691,7 +1677,7 @@ fn write_lc_segment_64_named(
     fileoff: u64,
     filesize: u64,
     initprot: u32,
-) {
+) -> Result<()> {
     use crate::binary_patch::PatchSet;
     let mut ps = PatchSet::new();
     ps.write_u32(offset, LC_SEGMENT_64, "LC_SEGMENT_64 cmd");
@@ -1706,7 +1692,7 @@ fn write_lc_segment_64_named(
     ps.write_u32(offset + 64, 0, "LC_SEGMENT_64 nsects");
     ps.write_u32(offset + 68, 0, "LC_SEGMENT_64 flags");
     ps.apply(data)
-        .expect("LC_SEGMENT_64 patches must not overlap");
+        .context("the new segment command does not fit in the load command area")
 }
 
 /// LC_DYLD_CHAINED_FIXUPS cmd value.
@@ -1758,51 +1744,40 @@ fn update_linkedit_lc_offsets(
     let new_linkedit_filesize = fl.new_linkedit_filesize;
     let new_fixups_fileoff = fl.new_fixups_fileoff;
     let new_fixups_size = fl.new_fixups_size;
-    let mut lc_off = ctx.header_size;
 
-    for _ in 0..ncmds {
-        if lc_off + 8 > data.len() {
-            break;
-        }
-        let cmd = u32::from_le_bytes(
-            data[lc_off..lc_off + 4]
-                .try_into()
-                .expect("slice is 4 bytes"),
-        );
-        let cmdsize = u32::from_le_bytes(
-            data[lc_off + 4..lc_off + 8]
-                .try_into()
-                .expect("slice is 4 bytes"),
-        );
-        if cmd == 0 || cmdsize < 8 {
-            break;
-        }
+    // A command too small to hold the fields below is not a command the loader accepts;
+    // it is left alone rather than reading into the command after it. (An unknown command
+    // is passed over like any other: no command value ends the walk.)
+    for lc in list_load_commands(data, ctx.header_size, ncmds, data.len()) {
+        let lc_off = lc.offset;
 
-        match cmd {
-            LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
+        match lc.cmd {
+            LC_DYLD_INFO | LC_DYLD_INFO_ONLY if lc.size >= 48 => {
                 // dyld_info_command: rebase_off(+8), bind_off(+16), weak_bind_off(+24),
                 // lazy_bind_off(+32), export_off(+40) — skip zeros (unused sections)
                 for field_off in [8, 16, 24, 32, 40] {
                     shift_lc_u32_field(data, lc_off + field_off, linkedit_shift);
                 }
             }
-            LC_SYMTAB => {
+            LC_SYMTAB if lc.size >= 24 => {
                 // symtab_command: symoff(+8), stroff(+16)
                 shift_lc_u32_field(data, lc_off + 8, linkedit_shift);
                 shift_lc_u32_field(data, lc_off + 16, linkedit_shift);
             }
-            LC_DYSYMTAB => {
+            LC_DYSYMTAB if lc.size >= 80 => {
                 // dysymtab_command: tocoff(+32), modtaboff(+40), extrefsymoff(+48),
                 // indirectsymoff(+56), extreloff(+64), locreloff(+72) — skip zeros
                 for field_off in [32, 40, 48, 56, 64, 72] {
                     shift_lc_u32_field(data, lc_off + field_off, linkedit_shift);
                 }
             }
-            LC_FUNCTION_STARTS | LC_DATA_IN_CODE | LC_DYLD_EXPORTS_TRIE | LC_SEGMENT_SPLIT_INFO => {
+            LC_FUNCTION_STARTS | LC_DATA_IN_CODE | LC_DYLD_EXPORTS_TRIE | LC_SEGMENT_SPLIT_INFO
+                if lc.size >= 16 =>
+            {
                 // linkedit_data_command: dataoff(+8)
                 shift_lc_u32_field(data, lc_off + 8, linkedit_shift);
             }
-            LC_DYLD_CHAINED_FIXUPS => {
+            LC_DYLD_CHAINED_FIXUPS if lc.size >= 16 => {
                 if new_fixups_fileoff > 0 {
                     // Point to rebuilt blob at EOF (not just shifted).
                     data[lc_off + 8..lc_off + 12]
@@ -1813,7 +1788,7 @@ fn update_linkedit_lc_offsets(
                     shift_lc_u32_field(data, lc_off + 8, linkedit_shift);
                 }
             }
-            LC_SEGMENT_64 => {
+            LC_SEGMENT_64 if lc.size >= 72 => {
                 let segname = &data[lc_off + 8..lc_off + 24];
                 if segname.starts_with(b"__LINKEDIT") {
                     // LC_SEGMENT_64: vmaddr(+24), vmsize(+32), fileoff(+40), filesize(+48)
@@ -1829,8 +1804,112 @@ fn update_linkedit_lc_offsets(
             }
             _ => {}
         }
+    }
+}
 
-        lc_off += cmdsize as usize;
+/// The chained fixups blob of a binary, read with every offset in it checked against its size
+/// (all of them come from the file).
+struct FixupsBlob<'a> {
+    bytes: &'a [u8],
+    version: u32,
+    starts_offset: usize,
+    imports_offset: usize,
+    symbols_offset: usize,
+    imports_count: u32,
+    imports_format: u32,
+    symbols_format: u32,
+    /// The `seg_info_offset` of every segment, as stored (relative to `starts_offset`).
+    seg_offsets: Vec<u32>,
+}
+
+impl<'a> FixupsBlob<'a> {
+    /// Size of the fixed header: seven 32-bit fields.
+    const HEADER_SIZE: usize = 28;
+
+    fn read(data: &'a [u8], ctx: &MachOContext) -> Result<Self> {
+        let off = ctx.chained_fixups_dataoff as usize;
+        let size = ctx.chained_fixups_datasize as usize;
+        let bytes = off
+            .checked_add(size)
+            .and_then(|end| data.get(off..end))
+            .context("chained fixups data out of bounds")?;
+        let u32_at = |at: usize| -> Result<u32> {
+            at.checked_add(4)
+                .and_then(|end| bytes.get(at..end))
+                .map(|b| u32::from_le_bytes(b.try_into().expect("slice is 4 bytes")))
+                .with_context(|| {
+                    format!(
+                        "chained fixups: offset {at} is outside the {}-byte blob",
+                        bytes.len()
+                    )
+                })
+        };
+        if bytes.len() < Self::HEADER_SIZE {
+            bail!(
+                "chained fixups: blob of {} bytes is shorter than its header",
+                bytes.len()
+            );
+        }
+        let version = u32_at(0)?;
+        let starts_offset = u32_at(4)? as usize;
+        let imports_offset = u32_at(8)? as usize;
+        let symbols_offset = u32_at(12)? as usize;
+        let imports_count = u32_at(16)?;
+        let imports_format = u32_at(20)?;
+        let symbols_format = u32_at(24)?;
+
+        // starts_in_image: seg_count, then one offset per segment.
+        let seg_count = u32_at(starts_offset)? as usize;
+        let table_end = seg_count
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(starts_offset + 4))
+            .filter(|&end| end <= bytes.len())
+            .with_context(|| {
+                format!("chained fixups: {seg_count} segment entries do not fit in the blob")
+            })?;
+        let seg_offsets = (starts_offset + 4..table_end)
+            .step_by(4)
+            .map(u32_at)
+            .collect::<Result<Vec<_>>>()?;
+
+        if imports_offset > bytes.len() || symbols_offset > bytes.len() {
+            bail!("chained fixups: imports or symbols lie outside the blob");
+        }
+        Ok(FixupsBlob {
+            bytes,
+            version,
+            starts_offset,
+            imports_offset,
+            symbols_offset,
+            imports_count,
+            imports_format,
+            symbols_format,
+            seg_offsets,
+        })
+    }
+
+    /// The imports table, `import_size` bytes per import.
+    fn imports(&self, import_size: usize) -> Result<&'a [u8]> {
+        (self.imports_count as usize)
+            .checked_mul(import_size)
+            .and_then(|n| self.imports_offset.checked_add(n))
+            .and_then(|end| self.bytes.get(self.imports_offset..end))
+            .context("chained fixups: the imports table lies outside the blob")
+    }
+
+    /// Everything from the symbol strings to the end of the blob.
+    fn symbols(&self) -> &'a [u8] {
+        &self.bytes[self.symbols_offset..]
+    }
+
+    /// The per-segment records between the table of offsets and the imports.
+    fn segment_records(&self) -> &'a [u8] {
+        let table_end = self.starts_offset + 4 + self.seg_offsets.len() * 4;
+        if table_end < self.imports_offset {
+            &self.bytes[table_end..self.imports_offset]
+        } else {
+            &self.bytes[0..0]
+        }
     }
 }
 
@@ -1847,42 +1926,21 @@ fn rebuild_chained_fixups_add_n_empty_segments(
     ctx: &MachOContext,
     extra_count: u32,
 ) -> Result<Vec<u8>> {
-    let orig_off = ctx.chained_fixups_dataoff as usize;
-    let orig_size = ctx.chained_fixups_datasize as usize;
-    if orig_off + orig_size > data.len() {
-        bail!("chained fixups data out of bounds");
+    let fixups = FixupsBlob::read(data, ctx)?;
+    // The imports are copied as 4-byte DYLD_CHAINED_IMPORT records.
+    if fixups.imports_count > 0 && fixups.imports_format != 1 {
+        bail!(
+            "unsupported chained fixups imports_format: {} (only DYLD_CHAINED_IMPORT supported)",
+            fixups.imports_format,
+        );
     }
-    let orig = &data[orig_off..orig_off + orig_size];
-
-    // Parse header (28 bytes)
-    let fixups_version = u32::from_le_bytes(orig[0..4].try_into().expect("slice is 4 bytes"));
-    let starts_offset =
-        u32::from_le_bytes(orig[4..8].try_into().expect("slice is 4 bytes")) as usize;
-    let imports_offset =
-        u32::from_le_bytes(orig[8..12].try_into().expect("slice is 4 bytes")) as usize;
-    let symbols_offset =
-        u32::from_le_bytes(orig[12..16].try_into().expect("slice is 4 bytes")) as usize;
-    let imports_count = u32::from_le_bytes(orig[16..20].try_into().expect("slice is 4 bytes"));
-    let imports_format = u32::from_le_bytes(orig[20..24].try_into().expect("slice is 4 bytes"));
-    let symbols_format = u32::from_le_bytes(orig[24..28].try_into().expect("slice is 4 bytes"));
-
-    // Parse starts_in_image
-    let orig_seg_count = u32::from_le_bytes(
-        orig[starts_offset..starts_offset + 4]
-            .try_into()
-            .expect("slice is 4 bytes"),
-    );
-    let new_seg_count = orig_seg_count + extra_count;
-    let orig_starts_hdr_end = starts_offset + 4 + orig_seg_count as usize * 4;
-
-    // Read original seg_info_offsets
-    let mut orig_seg_offsets = Vec::with_capacity(orig_seg_count as usize);
-    for i in 0..orig_seg_count as usize {
-        let off = starts_offset + 4 + i * 4;
-        orig_seg_offsets.push(u32::from_le_bytes(
-            orig[off..off + 4].try_into().expect("slice is 4 bytes"),
-        ));
-    }
+    let orig_size = fixups.bytes.len();
+    let starts_offset = fixups.starts_offset;
+    let imports_count = fixups.imports_count;
+    let orig_seg_count = fixups.seg_offsets.len() as u32;
+    let new_seg_count = orig_seg_count
+        .checked_add(extra_count)
+        .context("chained fixups: too many segments")?;
 
     // New segments are inserted before __LINKEDIT.
     let insert_idx = ctx
@@ -1891,23 +1949,26 @@ fn rebuild_chained_fixups_add_n_empty_segments(
         .position(|s| s.name == "__LINKEDIT")
         .unwrap_or(orig_seg_count as usize);
 
-    // Copy existing starts_in_segment data
-    let orig_sis_data = if orig_starts_hdr_end < imports_offset {
-        &orig[orig_starts_hdr_end..imports_offset]
-    } else {
-        &orig[0..0]
-    };
+    // Existing starts_in_segment data
+    let orig_sis_data = fixups.segment_records();
 
     // Build new seg_info_offsets: insert `extra_count` zeros at insert_idx,
     // shift all non-zero offsets by `extra_count * 4` (header grew by that many bytes).
-    let shift = extra_count * 4;
+    let shift = extra_count
+        .checked_mul(4)
+        .context("chained fixups: too many segments")?;
     let mut new_seg_offsets = Vec::with_capacity(new_seg_count as usize);
-    for (i, &off) in orig_seg_offsets.iter().enumerate() {
+    for (i, &off) in fixups.seg_offsets.iter().enumerate() {
         if i == insert_idx {
             new_seg_offsets.extend(std::iter::repeat_n(0u32, extra_count as usize));
         }
         // Non-zero offsets shift because the header grew.
-        new_seg_offsets.push(if off == 0 { 0 } else { off + shift });
+        new_seg_offsets.push(if off == 0 {
+            0
+        } else {
+            off.checked_add(shift)
+                .context("chained fixups: segment offset overflows")?
+        });
     }
     if insert_idx >= orig_seg_count as usize {
         new_seg_offsets.extend(std::iter::repeat_n(0u32, extra_count as usize));
@@ -1921,34 +1982,28 @@ fn rebuild_chained_fixups_add_n_empty_segments(
     }
     starts_data.extend_from_slice(orig_sis_data);
 
+    // Copy original imports and symbols verbatim
+    let orig_imports_data = fixups.imports(4)?;
+    let orig_symbols = fixups.symbols();
+
     // Recompute offsets (starts_offset unchanged; imports/symbols shift by extra_count*4)
     let new_starts_offset = starts_offset as u32;
-    let padding_before_starts = starts_offset.saturating_sub(28);
-    let new_imports_offset = new_starts_offset + starts_data.len() as u32;
-    let new_symbols_offset = new_imports_offset + imports_count * 4;
-
-    // Copy original imports and symbols verbatim
-    let orig_imports_data = if imports_offset + imports_count as usize * 4 <= orig.len() {
-        &orig[imports_offset..imports_offset + imports_count as usize * 4]
-    } else {
-        &orig[0..0]
-    };
-    let orig_symbols = if symbols_offset < orig.len() {
-        &orig[symbols_offset..]
-    } else {
-        &orig[0..0]
-    };
+    let padding_before_starts = starts_offset.saturating_sub(FixupsBlob::HEADER_SIZE);
+    let new_imports_offset = u32::try_from(starts_offset + starts_data.len())
+        .context("chained fixups: blob is too large")?;
+    let new_symbols_offset = u32::try_from(new_imports_offset as usize + orig_imports_data.len())
+        .context("chained fixups: blob is too large")?;
 
     // Assemble final blob
     let mut blob = Vec::with_capacity(orig_size + extra_count as usize * 4);
     // Header
-    blob.extend_from_slice(&fixups_version.to_le_bytes());
+    blob.extend_from_slice(&fixups.version.to_le_bytes());
     blob.extend_from_slice(&new_starts_offset.to_le_bytes());
     blob.extend_from_slice(&new_imports_offset.to_le_bytes());
     blob.extend_from_slice(&new_symbols_offset.to_le_bytes());
     blob.extend_from_slice(&imports_count.to_le_bytes());
-    blob.extend_from_slice(&imports_format.to_le_bytes());
-    blob.extend_from_slice(&symbols_format.to_le_bytes());
+    blob.extend_from_slice(&fixups.imports_format.to_le_bytes());
+    blob.extend_from_slice(&fixups.symbols_format.to_le_bytes());
     // Padding
     blob.resize(blob.len() + padding_before_starts, 0);
     // Starts
@@ -1984,24 +2039,11 @@ fn build_chained_fixups_with_shmat(
     page_sz: u64,
     libsystem_ordinal: u32,
 ) -> Result<(Vec<u8>, u32)> {
-    let orig_off = ctx.chained_fixups_dataoff as usize;
-    let orig_size = ctx.chained_fixups_datasize as usize;
-    if orig_off + orig_size > data.len() {
-        bail!("chained fixups data out of bounds");
-    }
-    let orig = &data[orig_off..orig_off + orig_size];
-
-    // Parse header (28 bytes)
-    let fixups_version = u32::from_le_bytes(orig[0..4].try_into().expect("slice is 4 bytes"));
-    let starts_offset =
-        u32::from_le_bytes(orig[4..8].try_into().expect("slice is 4 bytes")) as usize;
-    let imports_offset =
-        u32::from_le_bytes(orig[8..12].try_into().expect("slice is 4 bytes")) as usize;
-    let symbols_offset =
-        u32::from_le_bytes(orig[12..16].try_into().expect("slice is 4 bytes")) as usize;
-    let imports_count = u32::from_le_bytes(orig[16..20].try_into().expect("slice is 4 bytes"));
-    let imports_format = u32::from_le_bytes(orig[20..24].try_into().expect("slice is 4 bytes"));
-    let symbols_format = u32::from_le_bytes(orig[24..28].try_into().expect("slice is 4 bytes"));
+    let fixups = FixupsBlob::read(data, ctx)?;
+    let orig_size = fixups.bytes.len();
+    let starts_offset = fixups.starts_offset;
+    let imports_count = fixups.imports_count;
+    let imports_format = fixups.imports_format;
 
     if imports_format != 1 {
         bail!(
@@ -2010,36 +2052,31 @@ fn build_chained_fixups_with_shmat(
         );
     }
 
-    // Parse starts_in_image
-    let orig_seg_count = u32::from_le_bytes(
-        orig[starts_offset..starts_offset + 4]
-            .try_into()
-            .expect("slice is 4 bytes"),
-    );
-    let new_seg_count = orig_seg_count + 1;
-    let orig_starts_hdr_end = starts_offset + 4 + orig_seg_count as usize * 4;
-
-    // Read original seg_info_offsets (relative to starts_in_image)
-    let mut orig_seg_offsets = Vec::with_capacity(orig_seg_count as usize);
-    for i in 0..orig_seg_count as usize {
-        let off = starts_offset + 4 + i * 4;
-        orig_seg_offsets.push(u32::from_le_bytes(
-            orig[off..off + 4].try_into().expect("slice is 4 bytes"),
-        ));
+    // The import is a 4-byte record whose library ordinal has 8 bits; the values from 254
+    // on mean something else, so a higher ordinal cannot be written.
+    if libsystem_ordinal > 0xFD {
+        bail!(
+            "libSystem is dylib ordinal {libsystem_ordinal}, which a DYLD_CHAINED_IMPORT cannot encode"
+        );
     }
+
+    // Parse starts_in_image
+    let orig_seg_count = fixups.seg_offsets.len() as u32;
+    let new_seg_count = orig_seg_count
+        .checked_add(1)
+        .context("chained fixups: too many segments")?;
+
+    // Original seg_info_offsets (relative to starts_in_image)
+    let orig_seg_offsets = &fixups.seg_offsets;
 
     // Find pointer_format from first segment with fixups.
     // starts_in_segment layout: size(4) page_size(2) pointer_format(2) ...
     let mut pointer_format: u16 = 2; // DYLD_CHAINED_PTR_64
-    for &off in &orig_seg_offsets {
+    for &off in orig_seg_offsets {
         if off != 0 {
             let sis_base = starts_offset + off as usize;
-            if sis_base + 8 <= orig.len() {
-                pointer_format = u16::from_le_bytes(
-                    orig[sis_base + 6..sis_base + 8]
-                        .try_into()
-                        .expect("slice is 2 bytes"),
-                );
+            if let Some(format) = fixups.bytes.get(sis_base + 6..sis_base + 8) {
+                pointer_format = u16::from_le_bytes(format.try_into().expect("slice is 2 bytes"));
             }
             break;
         }
@@ -2053,14 +2090,17 @@ fn build_chained_fixups_with_shmat(
         .unwrap_or(orig_seg_count as usize);
 
     // Copy existing starts_in_segment data (between offset array and imports)
-    let orig_sis_data = if orig_starts_hdr_end < imports_offset {
-        &orig[orig_starts_hdr_end..imports_offset]
-    } else {
-        &orig[0..0] // empty
-    };
+    let orig_sis_data = fixups.segment_records();
 
     // Build __TR_COV starts_in_segment (24 bytes: 22-byte header + 2-byte page_start)
-    let tr_cov_segment_offset = segment_va - ctx.text_segment_vmaddr;
+    let tr_cov_segment_offset = segment_va
+        .checked_sub(ctx.text_segment_vmaddr)
+        .with_context(|| {
+            format!(
+                "the coverage segment (0x{segment_va:x}) lies below __TEXT (0x{:x})",
+                ctx.text_segment_vmaddr
+            )
+        })?;
     let mut tr_cov_sis = Vec::with_capacity(24);
     tr_cov_sis.extend_from_slice(&24u32.to_le_bytes()); // size
     tr_cov_sis.extend_from_slice(&(page_sz as u16).to_le_bytes()); // page_size
@@ -2073,14 +2113,20 @@ fn build_chained_fixups_with_shmat(
     // Build new seg_info_offsets
     // Adding one entry (+4 bytes) shifts all existing sis data by 4
     let new_starts_hdr_size = 4 + new_seg_count as usize * 4; // relative to starts_in_image
-    let tr_cov_sis_offset = (new_starts_hdr_size + orig_sis_data.len()) as u32;
+    let tr_cov_sis_offset = u32::try_from(new_starts_hdr_size + orig_sis_data.len())
+        .context("chained fixups: blob is too large")?;
 
     let mut new_seg_offsets = Vec::with_capacity(new_seg_count as usize);
     for (i, &off) in orig_seg_offsets.iter().enumerate() {
         if i == tr_cov_idx {
             new_seg_offsets.push(tr_cov_sis_offset);
         }
-        new_seg_offsets.push(if off == 0 { 0 } else { off + 4 });
+        new_seg_offsets.push(if off == 0 {
+            0
+        } else {
+            off.checked_add(4)
+                .context("chained fixups: segment offset overflows")?
+        });
     }
     if tr_cov_idx >= orig_seg_count as usize {
         new_seg_offsets.push(tr_cov_sis_offset);
@@ -2096,36 +2142,44 @@ fn build_chained_fixups_with_shmat(
     starts_data.extend_from_slice(&tr_cov_sis);
 
     // Copy original imports (4 bytes each for format 1)
-    let orig_imports_data = &orig[imports_offset..imports_offset + imports_count as usize * 4];
+    let orig_imports_data = fixups.imports(4)?;
 
     // Copy original symbols
-    let orig_symbols = &orig[symbols_offset..];
+    let orig_symbols = fixups.symbols();
 
     // Build new _shmat import: lib_ordinal(8) | weak_import(1) | name_offset(23)
     // lib_ordinal is 1-based index into LC_LOAD_DYLIB commands; use the libSystem ordinal.
     // shmat is in /usr/lib/libSystem.B.dylib (re-exported from libsystem_kernel.dylib).
-    let shmat_name_offset = orig_symbols.len() as u32;
-    let shmat_import: u32 = (libsystem_ordinal & 0xFF) /* lib_ordinal in bits 0-7, weak_import=0 in bit 8 */
+    let shmat_name_offset = u32::try_from(orig_symbols.len())
+        .ok()
+        .filter(|&offset| offset < 1 << 23)
+        .context("chained fixups: the symbol strings are too long to name another import")?;
+    let shmat_import: u32 = libsystem_ordinal /* lib_ordinal in bits 0-7, weak_import=0 in bit 8 */
         | (shmat_name_offset << 9);
 
     // Compute final offsets (all relative to blob start)
     let new_starts_offset = starts_offset as u32; // keep same padding as original
-    let padding_before_starts = starts_offset.saturating_sub(28);
-    let new_imports_offset = new_starts_offset + starts_data.len() as u32;
-    let new_imports_count = imports_count + 1;
-    let new_symbols_offset = new_imports_offset + new_imports_count * 4;
+    let padding_before_starts = starts_offset.saturating_sub(FixupsBlob::HEADER_SIZE);
+    let new_imports_offset = u32::try_from(starts_offset + starts_data.len())
+        .context("chained fixups: blob is too large")?;
+    let new_imports_count = imports_count
+        .checked_add(1)
+        .context("chained fixups: too many imports")?;
+    let new_symbols_offset =
+        u32::try_from(new_imports_offset as usize + orig_imports_data.len() + 4)
+            .context("chained fixups: blob is too large")?;
 
     // Assemble final blob
     let mut blob = Vec::with_capacity(orig_size + 64);
 
     // Header (28 bytes)
-    blob.extend_from_slice(&fixups_version.to_le_bytes());
+    blob.extend_from_slice(&fixups.version.to_le_bytes());
     blob.extend_from_slice(&new_starts_offset.to_le_bytes());
     blob.extend_from_slice(&new_imports_offset.to_le_bytes());
     blob.extend_from_slice(&new_symbols_offset.to_le_bytes());
     blob.extend_from_slice(&new_imports_count.to_le_bytes());
     blob.extend_from_slice(&imports_format.to_le_bytes());
-    blob.extend_from_slice(&symbols_format.to_le_bytes());
+    blob.extend_from_slice(&fixups.symbols_format.to_le_bytes());
 
     // Padding to starts_offset
     blob.resize(blob.len() + padding_before_starts, 0);
@@ -2182,7 +2236,15 @@ fn redirect_dylib_entry(data: &mut [u8], ctx: &MachOContext, init_va: u64) -> Re
     {
         let off = init_off.section_offset as usize;
         if off + 4 <= data.len() {
-            let offset32 = (init_va - init_off.text_segment_vmaddr) as u32;
+            let offset32 = init_va
+                .checked_sub(init_off.text_segment_vmaddr)
+                .and_then(|offset| u32::try_from(offset).ok())
+                .with_context(|| {
+                    format!(
+                        "the init code at 0x{init_va:x} cannot be reached by a 32-bit offset from __TEXT (0x{:x})",
+                        init_off.text_segment_vmaddr
+                    )
+                })?;
             data[off..off + 4].copy_from_slice(&offset32.to_le_bytes());
             tracing::info!(
                 "patched __init_offsets[0] to offset 0x{:x} (VA 0x{:x}, chains to original)",
@@ -2280,7 +2342,8 @@ mod tests {
     #[test]
     fn test_write_lc_segment_64() {
         let mut data = vec![0u8; 128];
-        write_lc_segment_64(&mut data, 0, 0x200000, 0x4000, 0x8000, 0x1234, 0x7);
+        write_lc_segment_64(&mut data, 0, 0x200000, 0x4000, 0x8000, 0x1234, 0x7)
+            .expect("the command fits");
 
         // cmd = LC_SEGMENT_64
         assert_eq!(
@@ -4141,6 +4204,76 @@ mod tests {
     }
 
     // --- x86_64 page alignment ---
+
+    #[test]
+    fn test_fixups_blob_reads_are_checked() {
+        let (data, ctx) = build_macho_all_lcs(0x0100_0007, true);
+        let blob = FixupsBlob::read(&data, &ctx).expect("the fixture's blob is valid");
+        assert!(!blob.seg_offsets.is_empty());
+        let at = ctx.chained_fixups_dataoff as usize;
+
+        // Each offset in the header, set to something the blob cannot hold.
+        for (field, value) in [(4, 0x1000u32), (4, 0xFFFF_FFFF), (8, 0xFFFF), (12, 0xFFFF)] {
+            let mut d = data.clone();
+            put_u32(&mut d, at + field, value);
+            assert!(
+                FixupsBlob::read(&d, &ctx).is_err(),
+                "header field at +{field} = {value:#x}"
+            );
+            assert!(rebuild_chained_fixups_add_n_empty_segments(&d, &ctx, 1).is_err());
+        }
+
+        // A segment count it cannot hold, and a blob shorter than its header.
+        let mut d = data.clone();
+        put_u32(&mut d, at + blob.starts_offset, 0xFFFF_FFFF);
+        assert!(FixupsBlob::read(&d, &ctx).is_err());
+        let mut short = ctx.clone();
+        short.chained_fixups_datasize = 12;
+        assert!(FixupsBlob::read(&data, &short).is_err());
+        assert!(build_chained_fixups_with_shmat(&data, &short, 0x2000, 0x1000, 1).is_err());
+
+        // An import count that does not fit.
+        let mut d = data.clone();
+        put_u32(&mut d, at + 16, 0x7FFF_FFFF);
+        assert!(build_chained_fixups_with_shmat(&d, &ctx, 0x2000, 0x1000, 1).is_err());
+
+        // A library ordinal that the 8 bits of an import cannot hold.
+        assert!(build_chained_fixups_with_shmat(&data, &ctx, 0x2000, 0x1000, 300).is_err());
+        // The coverage segment below __TEXT cannot be described.
+        assert!(build_chained_fixups_with_shmat(&data, &ctx, 0x10, 0x1000, 1).is_err());
+        // And the intact blob still rebuilds.
+        let (rebuilt, ordinal) =
+            build_chained_fixups_with_shmat(&data, &ctx, 0x2_0000_0000, 0x1000, 1)
+                .expect("the intact blob");
+        assert_eq!(ordinal, blob.imports_count);
+        assert!(rebuilt.len() > blob.bytes.len());
+    }
+
+    #[test]
+    fn test_find_lc_insert_offset_keeps_commands_behind_an_unknown_one() {
+        let (mut data, ctx) = build_macho_with_linkedit(0x0100_0007);
+        // Make the command in front of __LINKEDIT's one unknown: the old walk stopped there.
+        let commands = list_load_commands(&data, ctx.header_size, ctx.ncmds, data.len());
+        let linkedit = commands
+            .iter()
+            .position(|c| Some(c.offset as u64) == ctx.linkedit_segment_offset)
+            .expect("the fixture has a __LINKEDIT command");
+        let victim = commands
+            .get(linkedit + 1)
+            .or_else(|| commands.get(linkedit.saturating_sub(1)))
+            .expect("a neighbouring command");
+        put_u32(&mut data, victim.offset, 0);
+        let end = ctx.lc_end_offset as usize;
+
+        let (insert_at, shifted_end) = find_lc_insert_offset(&mut data, &ctx, 72).expect("it fits");
+        assert_eq!(insert_at as u64, ctx.linkedit_segment_offset.unwrap());
+        assert_eq!(shifted_end, end + 72);
+        // The command that moved is the __LINKEDIT command, whole.
+        assert_eq!(
+            &data[insert_at + 72 + 8..insert_at + 72 + 18],
+            b"__LINKEDIT"
+        );
+    }
 
     #[test]
     fn test_patch_macho_x86_64_page_alignment() {

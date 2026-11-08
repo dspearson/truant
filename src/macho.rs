@@ -132,6 +132,51 @@ const LC_LAZY_LOAD_DYLIB: u32 = 0x20;
 const CPU_TYPE_X86_64: u32 = 0x0100_0007;
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 
+/// Section types (the low byte of a section's flags) whose contents are not in the file.
+const S_ZEROFILL: u32 = 0x01;
+const S_GB_ZEROFILL: u32 = 0x0C;
+const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12;
+
+/// The first address above the user address space of 64-bit macOS (47 bits). No image the
+/// loader maps reaches it, so a segment that does is corrupt, and keeping every address of
+/// the image below it means that sums and differences of addresses cannot overflow.
+const MAX_USER_VA: u64 = 1 << 47;
+
+/// Check that a segment's address range lies in the user address space and its file range
+/// inside the file, as a loader requires. Everything the patcher computes from segment
+/// fields relies on this.
+fn check_segment(
+    name: &str,
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    file_len: usize,
+) -> Result<()> {
+    if vmaddr
+        .checked_add(vmsize)
+        .is_none_or(|end| end > MAX_USER_VA)
+    {
+        bail!(
+            "segment {name}: address range 0x{vmaddr:x} + 0x{vmsize:x} is outside the user address space"
+        );
+    }
+    if filesize > vmsize {
+        bail!(
+            "segment {name}: file size 0x{filesize:x} is larger than its size in memory 0x{vmsize:x}"
+        );
+    }
+    if fileoff
+        .checked_add(filesize)
+        .is_none_or(|end| end > file_len as u64)
+    {
+        bail!(
+            "segment {name}: file range 0x{fileoff:x} + 0x{filesize:x} extends past the end of the file ({file_len} bytes)"
+        );
+    }
+    Ok(())
+}
+
 impl MachOContext {
     /// Parse a Mach-O binary and extract all metadata needed for instrumentation.
     pub fn parse(data: &[u8]) -> Result<Self> {
@@ -171,9 +216,20 @@ impl MachOContext {
 
         let is_dylib = filetype == MH_DYLIB || filetype == MH_BUNDLE;
 
+        // The load commands lie between the header and `lc_area_end`, inside the file.
+        let lc_area_end = usize::try_from(sizeofcmds)
+            .ok()
+            .and_then(|n| header_size.checked_add(n))
+            .filter(|&end| end <= data.len())
+            .with_context(|| {
+                format!(
+                    "load commands (sizeofcmds {sizeofcmds}) extend past the end of the file ({} bytes)",
+                    data.len()
+                )
+            })?;
+
         // Iterate load commands
         let mut offset = header_size;
-        let _lc_area_end = header_size + sizeofcmds as usize;
 
         let mut text_section: Option<TextSection> = None;
         let mut text_segment_vmaddr: u64 = 0;
@@ -209,9 +265,11 @@ impl MachOContext {
         let mut dylib_ordinal: u32 = 0;
         let mut libsystem_ordinal: u32 = 1; // default: assume libSystem is first
 
-        for _ in 0..ncmds {
-            if offset + 8 > data.len() {
-                break;
+        for index in 0..ncmds {
+            if offset + 8 > lc_area_end {
+                bail!(
+                    "load command {index} of {ncmds} starts at {offset}, outside the load command area (sizeofcmds {sizeofcmds})"
+                );
             }
             let cmd = u32::from_le_bytes(
                 data[offset..offset + 4]
@@ -224,15 +282,18 @@ impl MachOContext {
                     .expect("slice is 4 bytes"),
             );
 
-            if cmdsize < 8 || offset + cmdsize as usize > data.len() {
-                break;
+            if cmdsize < 8 || offset + cmdsize as usize > lc_area_end {
+                bail!(
+                    "load command {index} (cmd 0x{cmd:x}) at {offset} has size {cmdsize}, which does not fit in the load command area (sizeofcmds {sizeofcmds})"
+                );
             }
 
             match cmd {
                 LC_SEGMENT_64 => {
                     if cmdsize < 72 {
-                        offset += cmdsize as usize;
-                        continue;
+                        bail!(
+                            "load command {index} (LC_SEGMENT_64) has size {cmdsize}, less than the 72 bytes of a segment command"
+                        );
                     }
                     // Parse LC_SEGMENT_64
                     let segname_bytes = &data[offset + 8..offset + 24];
@@ -268,7 +329,17 @@ impl MachOContext {
                             .expect("slice is 4 bytes"),
                     );
 
-                    let va_end = vmaddr.saturating_add(vmsize);
+                    check_segment(&segname, vmaddr, vmsize, fileoff, filesize, data.len())?;
+                    let sections_end = (nsects as usize)
+                        .checked_mul(80)
+                        .and_then(|n| n.checked_add(72));
+                    if sections_end.is_none_or(|end| end > cmdsize as usize) {
+                        bail!(
+                            "segment {segname}: {nsects} sections do not fit in its load command (size {cmdsize})"
+                        );
+                    }
+
+                    let va_end = vmaddr + vmsize;
                     if va_end > highest_va_end {
                         highest_va_end = va_end;
                     }
@@ -295,10 +366,7 @@ impl MachOContext {
                     // Parse sections within this segment
                     let mut sect_off = offset + 72; // past LC_SEGMENT_64 header
                     for _ in 0..nsects {
-                        if sect_off + 80 > data.len() {
-                            break;
-                        }
-
+                        // `nsects` sections fit in the command, which fits in the file.
                         let sectname_bytes = &data[sect_off..sect_off + 16];
                         let sectname = std::str::from_utf8(
                             &sectname_bytes
@@ -330,6 +398,38 @@ impl MachOContext {
                                 .try_into()
                                 .expect("slice is 4 bytes"),
                         );
+                        let sect_flags = u32::from_le_bytes(
+                            data[sect_off + 64..sect_off + 68]
+                                .try_into()
+                                .expect("slice is 4 bytes"),
+                        );
+
+                        // A section lies inside its segment, and (unless it is zero-filled)
+                        // inside the file. Later address and offset arithmetic relies on it.
+                        if sect_addr < vmaddr
+                            || sect_addr
+                                .checked_add(sect_size)
+                                .is_none_or(|end| end > vmaddr + vmsize)
+                        {
+                            bail!(
+                                "section {seg_of_sect},{sectname}: address range 0x{sect_addr:x} + 0x{sect_size:x} is outside its segment {segname}"
+                            );
+                        }
+                        let zero_filled = matches!(
+                            sect_flags & 0xFF,
+                            S_ZEROFILL | S_GB_ZEROFILL | S_THREAD_LOCAL_ZEROFILL
+                        );
+                        if !zero_filled
+                            && sect_offset != 0
+                            && u64::from(sect_offset)
+                                .checked_add(sect_size)
+                                .is_none_or(|end| end > data.len() as u64)
+                        {
+                            bail!(
+                                "section {seg_of_sect},{sectname}: file range 0x{sect_offset:x} + 0x{sect_size:x} extends past the end of the file ({} bytes)",
+                                data.len()
+                            );
+                        }
 
                         // Track first section file offset for LC space calculation
                         if sect_offset > 0 && (sect_offset as u64) < first_section_offset {
@@ -433,6 +533,18 @@ impl MachOContext {
                                 .try_into()
                                 .expect("slice is 4 bytes"),
                         );
+
+                        // Both tables lie inside the file, as a loader requires. A symbol
+                        // count the file cannot hold would otherwise keep every walk of the
+                        // table (ours and goblin's) busy for billions of failed reads.
+                        let symbols_end = u64::from(symtab_offset) + u64::from(symtab_nsyms) * 16;
+                        let strings_end = u64::from(strtab_offset) + u64::from(_strtab_size);
+                        if symbols_end.max(strings_end) > data.len() as u64 {
+                            bail!(
+                                "LC_SYMTAB: {symtab_nsyms} symbols at {symtab_offset} and {_strtab_size} bytes of strings at {strtab_offset} do not fit in the file ({} bytes)",
+                                data.len()
+                            );
+                        }
                     }
                 }
 
@@ -443,8 +555,9 @@ impl MachOContext {
                                 .try_into()
                                 .expect("slice is 8 bytes"),
                         );
-                        // entryoff is relative to __TEXT segment vmaddr
-                        entry_point = text_segment_vmaddr + entryoff;
+                        // entryoff is relative to __TEXT segment vmaddr; the sum is checked
+                        // once all the segments have been seen (below).
+                        entry_point = text_segment_vmaddr.saturating_add(entryoff);
                         lc_main_entryoff_offset = Some(offset as u64 + 8);
                     }
                 }
@@ -551,9 +664,7 @@ impl MachOContext {
 
         // If LC_MAIN was encountered before __TEXT segment, re-calculate entry point
         // (LC_MAIN may appear before LC_SEGMENT_64 for __TEXT in some linker outputs)
-        if let Some(entryoff_offset) = lc_main_entryoff_offset
-            && text_segment_vmaddr > 0
-        {
+        if let Some(entryoff_offset) = lc_main_entryoff_offset {
             let entryoff_file_pos = entryoff_offset as usize;
             if entryoff_file_pos + 8 <= data.len() {
                 let entryoff = u64::from_le_bytes(
@@ -561,11 +672,19 @@ impl MachOContext {
                         .try_into()
                         .expect("slice is 8 bytes"),
                 );
-                entry_point = text_segment_vmaddr + entryoff;
+                entry_point = text_segment_vmaddr
+                    .checked_add(entryoff)
+                    .with_context(|| format!("LC_MAIN entry offset 0x{entryoff:x} overflows"))?;
             }
+        }
+        if entry_point >= MAX_USER_VA {
+            bail!("entry point 0x{entry_point:x} is outside the user address space");
         }
 
         let text = text_section.context("no __TEXT,__text section found")?;
+        if text.offset == 0 && text.size > 0 {
+            bail!("the __TEXT,__text section has no contents in the file (offset 0)");
+        }
 
         // Calculate available LC space
         if first_section_offset == u64::MAX {
@@ -809,16 +928,16 @@ pub fn find_allocator_symbols_macho(
         }
 
         // Resolve symbol name from string table.
+        // The name lies in the string table (an index past its end names nothing).
         let str_off = strtab_off as usize + n_strx as usize;
-        if str_off >= data.len() {
+        let Some(name_area) = data.get(str_off..strtab_end) else {
             continue;
-        }
-        let name_end = data[str_off..]
+        };
+        let name_len = name_area
             .iter()
             .position(|&b| b == 0)
-            .map(|p| str_off + p)
-            .unwrap_or(data.len().min(strtab_end));
-        let name = match std::str::from_utf8(&data[str_off..name_end]) {
+            .unwrap_or(name_area.len());
+        let name = match std::str::from_utf8(&name_area[..name_len]) {
             Ok(s) => s,
             Err(_) => continue,
         };
@@ -1040,6 +1159,109 @@ mod tests {
             ctx.available_lc_space >= 72,
             "should have room for at least one LC_SEGMENT_64"
         );
+    }
+
+    /// Parse `data` after `damage` has changed it, and return the error text.
+    fn parse_error(damage: impl FnOnce(&mut Vec<u8>)) -> String {
+        let mut data = build_minimal_macho();
+        damage(&mut data);
+        format!(
+            "{:#}",
+            MachOContext::parse(&data).expect_err("the damaged file must be refused")
+        )
+    }
+
+    // Offsets in `build_minimal_macho`: the __TEXT command at 32 (segment fields at +24, the
+    // section at +72), LC_MAIN at 184.
+    const SEGMENT: usize = 32;
+    const SECTION: usize = SEGMENT + 72;
+    const MAIN_AT: usize = SEGMENT + 152;
+
+    fn put_u32(data: &mut [u8], at: usize, value: u32) {
+        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(data: &mut [u8], at: usize, value: u64) {
+        data[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn test_hostile_load_command_area_is_refused() {
+        // sizeofcmds reaches past the end of the file.
+        let e = parse_error(|d| put_u32(d, 20, 0xFFFF_FFF8));
+        assert!(e.contains("extend past the end of the file"), "{e}");
+        // More commands than sizeofcmds holds.
+        let e = parse_error(|d| put_u32(d, 16, 3));
+        assert!(e.contains("outside the load command area"), "{e}");
+        // A command that runs past the area, and one that is too small to be one.
+        let e = parse_error(|d| put_u32(d, SEGMENT + 4, 0x1000));
+        assert!(e.contains("does not fit in the load command area"), "{e}");
+        let e = parse_error(|d| put_u32(d, MAIN_AT + 4, 4));
+        assert!(e.contains("does not fit in the load command area"), "{e}");
+        // A segment command too small for its sections.
+        let e = parse_error(|d| put_u32(d, SEGMENT + 4, 72));
+        assert!(e.contains("sections do not fit"), "{e}");
+    }
+
+    #[test]
+    fn test_hostile_segments_and_sections_are_refused() {
+        // Outside the user address space, wrapping around it, or beyond the end of the file.
+        let e = parse_error(|d| put_u64(d, SEGMENT + 24, 0xFFFF_FFFF_FFFF_F000));
+        assert!(e.contains("outside the user address space"), "{e}");
+        let e = parse_error(|d| put_u64(d, SEGMENT + 32, u64::MAX));
+        assert!(e.contains("outside the user address space"), "{e}");
+        let e = parse_error(|d| put_u64(d, SEGMENT + 48, 0x10_0000));
+        assert!(
+            e.contains("larger than its size in memory") || e.contains("past the end of the file"),
+            "{e}"
+        );
+        let e = parse_error(|d| put_u64(d, SEGMENT + 40, 0x800));
+        assert!(e.contains("extends past the end of the file"), "{e}");
+        // A section that leaves its segment, wraps around, or reaches beyond the file.
+        let e = parse_error(|d| put_u64(d, SECTION + 32, 0x1_0000_1000));
+        assert!(e.contains("outside its segment"), "{e}");
+        let e = parse_error(|d| put_u64(d, SECTION + 40, u64::MAX));
+        assert!(e.contains("outside its segment"), "{e}");
+        let e = parse_error(|d| put_u32(d, SECTION + 48, 0xFFFF_FF00));
+        assert!(e.contains("past the end of the file"), "{e}");
+        // The code of the program cannot be the header.
+        let e = parse_error(|d| put_u32(d, SECTION + 48, 0));
+        assert!(e.contains("no contents in the file"), "{e}");
+    }
+
+    #[test]
+    fn test_hostile_entry_point_is_refused() {
+        // __TEXT is at 0x100000000, so this sum wraps around.
+        let e = parse_error(|d| put_u64(d, MAIN_AT + 8, u64::MAX - 0x10));
+        assert!(e.contains("overflows"), "{e}");
+        let e = parse_error(|d| put_u64(d, MAIN_AT + 8, 1 << 47));
+        assert!(e.contains("outside the user address space"), "{e}");
+    }
+
+    #[test]
+    fn test_hostile_symbol_table_is_refused() {
+        // A symbol count the file cannot hold used to keep every walk of the table busy for
+        // billions of failed reads.
+        // Add an LC_SYMTAB right behind LC_MAIN.
+        let symtab = |d: &mut Vec<u8>, nsyms: u32, stroff: u32, strsize: u32| {
+            let at = MAIN_AT + 24;
+            d[at..at + 4].copy_from_slice(&LC_SYMTAB.to_le_bytes());
+            d[at + 4..at + 8].copy_from_slice(&24u32.to_le_bytes());
+            put_u32(d, at + 8, 0x900);
+            put_u32(d, at + 12, nsyms);
+            put_u32(d, at + 16, stroff);
+            put_u32(d, at + 20, strsize);
+            put_u32(d, 16, 3);
+            put_u32(d, 20, (at + 24 - 32) as u32);
+        };
+        let e = parse_error(|d| symtab(d, 0x7FFF_FFFF, 0xA00, 16));
+        assert!(e.contains("do not fit in the file"), "{e}");
+        let e = parse_error(|d| symtab(d, 4, 0xFFFF_FFF0, 0x100));
+        assert!(e.contains("do not fit in the file"), "{e}");
+        // A table that fits is fine.
+        let mut data = build_minimal_macho();
+        symtab(&mut data, 4, 0xA00, 16);
+        MachOContext::parse(&data).expect("a symbol table inside the file is accepted");
     }
 
     #[test]
