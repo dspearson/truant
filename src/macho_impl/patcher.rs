@@ -174,6 +174,7 @@ struct FileLayout {
 /// Non-essential load command types that can be stripped to reclaim header space.
 /// These are informational or debugging LCs that dyld does not require for loading.
 const LC_UUID: u32 = 0x1B;
+const LC_CODE_SIGNATURE: u32 = 0x1D;
 const LC_BUILD_VERSION: u32 = 0x32;
 const LC_SOURCE_VERSION: u32 = 0x2A;
 const LC_LOAD_DYLINKER: u32 = 0x0E;
@@ -191,163 +192,169 @@ const STRIPPABLE_LCS: &[u32] = &[
     LC_LOAD_DYLINKER,   // ~32 bytes — dyld path, kernel supplies it anyway
 ];
 
-/// Reclaim load command space by stripping non-essential LCs.
+/// A load command in the header: where it starts, how long it is, and which one it is.
+#[derive(Debug, Clone, Copy)]
+struct LoadCommand {
+    offset: usize,
+    size: usize,
+    cmd: u32,
+}
+
+/// The first `ncmds` load commands, starting at `header_size` and not running past
+/// `area_end`. Stops at the first command that is too small or does not fit.
+fn list_load_commands(
+    data: &[u8],
+    header_size: usize,
+    ncmds: u32,
+    area_end: usize,
+) -> Vec<LoadCommand> {
+    let area_end = area_end.min(data.len());
+    let mut out = Vec::new();
+    let mut pos = header_size;
+    for _ in 0..ncmds {
+        let Some(head) = pos.checked_add(8).and_then(|end| data.get(pos..end)) else {
+            break;
+        };
+        let cmd = u32::from_le_bytes(head[0..4].try_into().expect("slice is 4 bytes"));
+        let size = u32::from_le_bytes(head[4..8].try_into().expect("slice is 4 bytes")) as usize;
+        match pos.checked_add(size) {
+            Some(end) if size >= 8 && end <= area_end => {
+                out.push(LoadCommand {
+                    offset: pos,
+                    size,
+                    cmd,
+                });
+                pos = end;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Recompute the offsets of the load commands that `ctx` remembers, from the header as it
+/// is now. Needed after the commands have been moved.
+fn rescan_cached_offsets(data: &[u8], ctx: &mut MachOContext) {
+    ctx.linkedit_segment_offset = None;
+    ctx.lc_main_entryoff_offset = None;
+    ctx.lc_unixthread_pc_offset = None;
+    ctx.chained_fixups_lc_offset = None;
+    ctx.code_signature_lc_offset = None;
+    ctx.code_signature_lc_size = 0;
+
+    let area_end = ctx.lc_end_offset as usize;
+    for lc in list_load_commands(data, ctx.header_size, ctx.ncmds, area_end) {
+        let at = lc.offset as u64;
+        match lc.cmd {
+            LC_SEGMENT_64 => {
+                if data
+                    .get(lc.offset + 8..lc.offset + 24)
+                    .is_some_and(|name| name.starts_with(b"__LINKEDIT\0"))
+                {
+                    ctx.linkedit_segment_offset = Some(at);
+                }
+            }
+            LC_MAIN if lc.size >= 24 => ctx.lc_main_entryoff_offset = Some(at + 8),
+            LC_UNIXTHREAD => {
+                if ctx.cputype == 0x0100_0007 && lc.size >= 152 {
+                    ctx.lc_unixthread_pc_offset = Some(at + 144);
+                } else if ctx.cputype == CPU_TYPE_ARM64 && lc.size >= 280 {
+                    ctx.lc_unixthread_pc_offset = Some(at + 272);
+                }
+            }
+            LC_DYLD_CHAINED_FIXUPS if lc.size >= 16 => ctx.chained_fixups_lc_offset = Some(at),
+            LC_CODE_SIGNATURE => {
+                ctx.code_signature_lc_offset = Some(at);
+                ctx.code_signature_lc_size = lc.size as u32;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Remove the load commands flagged in `remove` (parallel to `lcs`), close the gaps so the
+/// rest stay contiguous, zero the freed tail, and bring the Mach-O header and `ctx` up to
+/// date (`ncmds`, `sizeofcmds`, free space, and the cached command offsets).
+fn remove_load_commands(
+    data: &mut [u8],
+    ctx: &mut MachOContext,
+    lcs: &[LoadCommand],
+    remove: &[bool],
+) {
+    let area_end = ctx.lc_end_offset as usize;
+    let mut write_pos = ctx.header_size;
+    let mut removed_count = 0u32;
+    let mut removed_bytes = 0u32;
+    for (lc, &gone) in lcs.iter().zip(remove) {
+        if gone {
+            removed_count += 1;
+            removed_bytes += lc.size as u32;
+            continue;
+        }
+        if write_pos != lc.offset {
+            data.copy_within(lc.offset..lc.offset + lc.size, write_pos);
+        }
+        write_pos += lc.size;
+    }
+    data[write_pos..area_end].fill(0);
+
+    ctx.ncmds -= removed_count;
+    ctx.sizeofcmds -= removed_bytes;
+    ctx.lc_end_offset = write_pos as u64;
+    ctx.available_lc_space = ctx.first_section_offset.saturating_sub(ctx.lc_end_offset);
+    data[ctx.ncmds_offset as usize..ctx.ncmds_offset as usize + 4]
+        .copy_from_slice(&ctx.ncmds.to_le_bytes());
+    data[ctx.sizeofcmds_offset as usize..ctx.sizeofcmds_offset as usize + 4]
+        .copy_from_slice(&ctx.sizeofcmds.to_le_bytes());
+    rescan_cached_offsets(data, ctx);
+}
+
+/// Reclaim load command space.
 ///
-/// Always strips LC_CODE_SIGNATURE (it will be re-signed after patching).
-/// If that's not enough for `min_space`, progressively strips informational LCs
-/// (UUID, build version, source version, data-in-code, function starts, dylinker)
-/// and compacts the remaining LC area.
-///
-/// After compaction, re-scans the LC area to update cached offsets in `ctx`
-/// (linkedit_segment_offset, lc_main_entryoff_offset, etc.).
+/// Always removes `LC_CODE_SIGNATURE`, wherever it sits (the signature is invalid after
+/// patching and the file is re-signed). If that is not enough for `min_space`, removes
+/// informational commands from the `STRIPPABLE_LCS` allowlist, in that order, until there is.
+/// The remaining commands are compacted, and the header and the offsets cached in `ctx`
+/// updated.
 ///
 /// Returns (ncmds, sizeofcmds, available_lc_space) after stripping.
-/// Mutates `ctx` in place to update cached LC offsets after compaction.
 fn reclaim_lc_space(data: &mut [u8], ctx: &mut MachOContext, min_space: u64) -> (u32, u32, u64) {
-    let mut ncmds = ctx.ncmds;
-    let mut sizeofcmds = ctx.sizeofcmds;
-    let mut available_lc_space = ctx.available_lc_space;
+    let lcs = list_load_commands(data, ctx.header_size, ctx.ncmds, ctx.lc_end_offset as usize);
+    let mut remove = vec![false; lcs.len()];
+    let mut available = ctx.available_lc_space;
 
-    // Phase 1: Strip LC_CODE_SIGNATURE if present.
-    if let Some(codesig_offset) = ctx.code_signature_lc_offset {
-        let off = codesig_offset as usize;
-        if off + ctx.code_signature_lc_size as usize <= data.len() {
-            for b in &mut data[off..off + ctx.code_signature_lc_size as usize] {
-                *b = 0;
-            }
-            ncmds -= 1;
-            sizeofcmds -= ctx.code_signature_lc_size;
-            available_lc_space += ctx.code_signature_lc_size as u64;
-
+    for (i, lc) in lcs.iter().enumerate() {
+        if lc.cmd == LC_CODE_SIGNATURE {
+            remove[i] = true;
+            available += lc.size as u64;
             tracing::info!(
                 "stripped LC_CODE_SIGNATURE ({} bytes) — re-sign with: codesign -f -s - <output>",
-                ctx.code_signature_lc_size,
+                lc.size,
             );
         }
     }
 
-    // Phase 2: If still insufficient, strip non-essential LCs and compact.
-    if available_lc_space < min_space {
-        let lc_area_start = ctx.header_size;
-        let lc_area_end = ctx.lc_end_offset as usize;
-
-        // Collect (offset, size, cmd_type) for all LCs in the area.
-        let mut lcs: Vec<(usize, usize, u32)> = Vec::new();
-        let mut pos = lc_area_start;
-        while pos + 8 <= lc_area_end {
-            let cmd = u32::from_le_bytes(data[pos..pos + 4].try_into().expect("slice is 4 bytes"));
-            let cmdsize =
-                u32::from_le_bytes(data[pos + 4..pos + 8].try_into().expect("slice is 4 bytes"))
-                    as usize;
-            if cmdsize == 0 || pos + cmdsize > lc_area_end {
-                break;
-            }
-            lcs.push((pos, cmdsize, cmd));
-            pos += cmdsize;
+    for &target_cmd in STRIPPABLE_LCS {
+        if available >= min_space {
+            break;
         }
-
-        // Mark non-essential LCs for removal until we have enough space.
-        let mut to_strip: Vec<bool> = vec![false; lcs.len()];
-        for &target_cmd in STRIPPABLE_LCS {
-            if available_lc_space >= min_space {
-                break;
-            }
-            for (i, &(_, size, cmd)) in lcs.iter().enumerate() {
-                if cmd == target_cmd && !to_strip[i] {
-                    to_strip[i] = true;
-                    ncmds -= 1;
-                    sizeofcmds -= size as u32;
-                    available_lc_space += size as u64;
-                    tracing::info!(
-                        "stripped LC 0x{:x} ({} bytes) to reclaim header space",
-                        target_cmd,
-                        size,
-                    );
-                }
-            }
-        }
-
-        // Compact: copy surviving LCs into a contiguous block, then re-scan
-        // to find updated offsets for LINKEDIT, LC_MAIN, etc.
-        if to_strip.iter().any(|&s| s) {
-            let mut write_pos = lc_area_start;
-            for (i, &(read_pos, size, _)) in lcs.iter().enumerate() {
-                if to_strip[i] {
-                    continue;
-                }
-                if write_pos != read_pos {
-                    data.copy_within(read_pos..read_pos + size, write_pos);
-                }
-                write_pos += size;
-            }
-            // Zero out the freed tail.
-            for b in &mut data[write_pos..lc_area_end] {
-                *b = 0;
-            }
-
-            // Re-scan compacted LCs to update cached offsets in ctx.
-            ctx.linkedit_segment_offset = None;
-            ctx.lc_main_entryoff_offset = None;
-            ctx.lc_unixthread_pc_offset = None;
-            ctx.chained_fixups_lc_offset = None;
-
-            let mut offset = lc_area_start;
-            for _ in 0..ncmds {
-                if offset + 8 > data.len() {
-                    break;
-                }
-                let cmd = u32::from_le_bytes(
-                    data[offset..offset + 4]
-                        .try_into()
-                        .expect("slice is 4 bytes"),
+        for (i, lc) in lcs.iter().enumerate() {
+            if lc.cmd == target_cmd && !remove[i] {
+                remove[i] = true;
+                available += lc.size as u64;
+                tracing::info!(
+                    "stripped LC 0x{:x} ({} bytes) to reclaim header space",
+                    target_cmd,
+                    lc.size,
                 );
-                let cmdsize = u32::from_le_bytes(
-                    data[offset + 4..offset + 8]
-                        .try_into()
-                        .expect("slice is 4 bytes"),
-                ) as usize;
-                if cmd == 0 || cmdsize < 8 {
-                    break;
-                }
-                match cmd {
-                    LC_SEGMENT_64 => {
-                        if offset + 24 <= data.len()
-                            && data[offset + 8..offset + 24].starts_with(b"__LINKEDIT\0")
-                        {
-                            ctx.linkedit_segment_offset = Some(offset as u64);
-                        }
-                    }
-                    LC_MAIN => {
-                        if cmdsize >= 24 {
-                            ctx.lc_main_entryoff_offset = Some(offset as u64 + 8);
-                        }
-                    }
-                    LC_UNIXTHREAD => {
-                        if ctx.cputype == 0x0100_0007 && cmdsize >= 152 {
-                            ctx.lc_unixthread_pc_offset = Some(offset as u64 + 144);
-                        } else if ctx.cputype == 0x0100_000C && cmdsize >= 280 {
-                            ctx.lc_unixthread_pc_offset = Some(offset as u64 + 272);
-                        }
-                    }
-                    LC_DYLD_CHAINED_FIXUPS => {
-                        if cmdsize >= 16 {
-                            ctx.chained_fixups_lc_offset = Some(offset as u64);
-                        }
-                    }
-                    _ => {}
-                }
-                offset += cmdsize;
             }
         }
     }
 
-    // Update header fields.
-    data[ctx.ncmds_offset as usize..ctx.ncmds_offset as usize + 4]
-        .copy_from_slice(&ncmds.to_le_bytes());
-    data[ctx.sizeofcmds_offset as usize..ctx.sizeofcmds_offset as usize + 4]
-        .copy_from_slice(&sizeofcmds.to_le_bytes());
-
-    (ncmds, sizeofcmds, available_lc_space)
+    if remove.iter().any(|&r| r) {
+        remove_load_commands(data, ctx, &lcs, &remove);
+    }
+    (ctx.ncmds, ctx.sizeofcmds, ctx.available_lc_space)
 }
 
 /// Compute the layout for new segments: architecture, VAs, GOT strategy, page size.

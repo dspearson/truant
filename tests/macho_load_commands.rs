@@ -132,3 +132,118 @@ fn a_dylib_that_already_has_an_init_section_needs_no_routines_command() {
         "no LC_ROUTINES_64 is needed"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// E2: LC_CODE_SIGNATURE can be anywhere in the list
+// ---------------------------------------------------------------------------------------
+
+/// The load commands of a typical executable with `LC_CODE_SIGNATURE` at position `at` of
+/// the commands that follow `__LINKEDIT`.
+fn order_with_signature_at(at: usize) -> Vec<Lc> {
+    let mut tail = vec![
+        Lc::ExportsTrie,
+        Lc::Symtab,
+        Lc::Dysymtab,
+        Lc::LoadDylinker,
+        Lc::Uuid,
+        Lc::BuildVersion,
+        Lc::SourceVersion,
+        Lc::Main,
+        Lc::LoadDylib(LIBSYSTEM.into()),
+        Lc::FunctionStarts,
+        Lc::DataInCode,
+    ];
+    tail.insert(at, Lc::CodeSignature);
+    let mut order = vec![Lc::PageZero, Lc::Text, Lc::LinkEdit];
+    order.extend(tail);
+    order
+}
+
+/// The commands that are not segments, in file order, with their bytes.
+fn other_commands(d: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let p = Parsed::parse(d).unwrap();
+    p.lcs
+        .iter()
+        .filter(|l| l.cmd != lc::SEGMENT_64)
+        .map(|l| (l.cmd, d[l.off..l.off + l.size].to_vec()))
+        .collect()
+}
+
+#[test]
+fn a_code_signature_anywhere_in_the_list_is_removed_and_nothing_else_is_lost() {
+    for (arch, builder) in [
+        ("x86_64", MachoBuilder::exe_x86_64()),
+        #[cfg(feature = "aarch64")]
+        ("arm64", MachoBuilder::exe_arm64()),
+    ] {
+        let tail_len = order_with_signature_at(0).len() - 3 - 1;
+        // First, in the middle, just before the last command, and last (the usual place).
+        for at in [0, 3, 8, tail_len - 1, tail_len] {
+            let built = builder
+                .clone()
+                .order(order_with_signature_at(at))
+                .slack(0x200)
+                .build();
+            let before = other_commands(&built.bytes);
+            let out = run(&built.bytes).unwrap_or_else(|e| panic!("{arch}, at {at}: {e}"));
+
+            let problems = check_structure(&out);
+            assert!(problems.is_empty(), "{arch}, at {at}: {problems:?}");
+            let after = other_commands(&out);
+            assert!(
+                !after.iter().any(|(c, _)| *c == lc::CODE_SIGNATURE),
+                "{arch}, at {at}: the signature command is still there"
+            );
+
+            // Every other command is still there, in order. The linkedit data commands
+            // point at moved data and LC_MAIN at the new entry, so compare them by number
+            // and size only; the rest byte for byte.
+            let expect: Vec<_> = before
+                .iter()
+                .filter(|(c, _)| *c != lc::CODE_SIGNATURE)
+                .collect();
+            assert_eq!(after.len(), expect.len(), "{arch}, at {at}: commands lost");
+            for ((c_after, b_after), (c_before, b_before)) in after.iter().zip(expect) {
+                assert_eq!(c_after, c_before, "{arch}, at {at}: order changed");
+                let moves = matches!(
+                    *c_before,
+                    lc::MAIN
+                        | lc::SYMTAB
+                        | lc::DYSYMTAB
+                        | lc::FUNCTION_STARTS
+                        | lc::DATA_IN_CODE
+                        | lc::DYLD_EXPORTS_TRIE
+                );
+                if moves {
+                    assert_eq!(b_after.len(), b_before.len());
+                } else {
+                    assert_eq!(b_after, b_before, "{arch}, at {at}: command 0x{c_before:x}");
+                }
+            }
+
+            // The entry point was redirected by the command that now sits at a different
+            // offset: it must lead into the new code.
+            let p = Parsed::parse(&out).unwrap();
+            let main = p.find(lc::MAIN)[0];
+            let entry = p.segment("__TEXT").unwrap().vmaddr + rd_u64(&out, main.off + 8);
+            let added = p.segment("__TR_COV").expect("the new code segment");
+            assert!(
+                entry >= added.vmaddr && entry < added.vmaddr + added.vmsize,
+                "{arch}, at {at}: LC_MAIN entry 0x{entry:x} is not in __TR_COV"
+            );
+
+            // The commands after the signature point at data that is still intact.
+            for (cmd, blob) in [
+                (lc::FUNCTION_STARTS, "function_starts"),
+                (lc::DATA_IN_CODE, "data_in_code"),
+            ] {
+                let (off, size) = p.linkedit_data(&out, cmd).unwrap();
+                assert_eq!(
+                    out[off..off + size],
+                    built.blob_bytes(blob)[..],
+                    "{arch}, at {at}: 0x{cmd:x}"
+                );
+            }
+        }
+    }
+}
