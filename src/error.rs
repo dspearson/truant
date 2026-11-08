@@ -20,6 +20,15 @@ pub enum TruantError {
     #[error("the rewritten binary failed validation and was not written: {0}")]
     InvalidOutput(String),
 
+    /// The input is the output of an earlier rewrite. Its patched windows are entered from
+    /// the first rewrite's segment, which a second analysis does not see, so patching it
+    /// again corrupts it.
+    #[error(
+        "this binary was already rewritten by truant; rewrite the original instead \
+         (coverage, hooks and sanitisers can be combined in one run)"
+    )]
+    AlreadyRewritten,
+
     #[error("no basic blocks found to instrument")]
     NoBasicBlocks,
 

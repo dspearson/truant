@@ -7,6 +7,12 @@ use goblin::elf::{Elf, program_header, section_header};
 /// `PT_GNU_PROPERTY` program header type (not defined by goblin).
 const PT_GNU_PROPERTY: u32 = 0x6474_e553;
 
+/// Marks the program header entry that truant adds, in its `p_paddr`. That field means
+/// nothing on Linux, so a distinctive value there tells a later run that the binary has
+/// already been rewritten, without putting a string in the file that truant's own
+/// executable would contain as well.
+pub const TRUANT_SEGMENT_PADDR: u64 = u64::from_le_bytes(*b"TRUANT\x00\x01");
+
 /// Size of an ELF64 program header entry. The kernel refuses to run a binary with any
 /// other `e_phentsize`, and the rewrite sizes and moves the table by this value.
 const ELF64_PHDR_SIZE: u16 = 56;
@@ -120,6 +126,8 @@ pub struct ElfContext {
     pub e_phnum: u16,
     /// ELF `e_type` (`ET_EXEC` or `ET_DYN`).
     pub e_type: u16,
+    /// The binary already has the segment truant adds (see [`TRUANT_SEGMENT_PADDR`]).
+    pub already_rewritten: bool,
     /// A program header entry that can be repurposed for the new segment when there is no
     /// `PT_NOTE`: a `PT_GNU_PROPERTY` or a `PT_NULL` entry.
     pub spare_phdr: Option<NoteSegment>,
@@ -320,6 +328,9 @@ impl ElfContext {
             e_phoff: elf.header.e_phoff,
             e_phnum: elf.header.e_phnum,
             e_type: elf.header.e_type,
+            already_rewritten: elf.program_headers.iter().any(|ph| {
+                ph.p_type == program_header::PT_LOAD && ph.p_paddr == TRUANT_SEGMENT_PADDR
+            }),
             spare_phdr,
             pt_phdr_offset,
             occupied_file_ranges,

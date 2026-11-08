@@ -482,6 +482,13 @@ pub fn rewrite(config: &RewriteConfig) -> error::Result<RewriteResult> {
         ctx.func_symbols().len(),
     );
 
+    // The output of a rewrite cannot be rewritten again (ELF only; see the error).
+    if let Some(elf_ctx) = ctx.as_any().downcast_ref::<ElfBinaryContext>()
+        && elf_ctx.inner().already_rewritten
+    {
+        return Err(TruantError::AlreadyRewritten);
+    }
+
     // PT_NOTE warning: ELF-specific. Check via downcast; suppress if not ELF.
     if let Some(elf_ctx) = ctx.as_any().downcast_ref::<ElfBinaryContext>()
         && elf_ctx.inner().note_segment.is_none()

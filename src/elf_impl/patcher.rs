@@ -1294,7 +1294,12 @@ fn patch_phdr_note_to_load(
     ps.write_u32(off + 4, 7, "p_flags (RWX)");
     ps.write_u64(off + 8, file_offset, "p_offset");
     ps.write_u64(off + 16, segment_va, "p_vaddr");
-    ps.write_u64(off + 24, segment_va, "p_paddr");
+    // p_paddr is unused on Linux; it carries the mark that stops a second rewrite.
+    ps.write_u64(
+        off + 24,
+        crate::elf::TRUANT_SEGMENT_PADDR,
+        "p_paddr (truant mark)",
+    );
     ps.write_u64(off + 32, segment_size, "p_filesz");
     ps.write_u64(off + 40, segment_size, "p_memsz");
     ps.write_u64(off + 48, 0x1000, "p_align");
