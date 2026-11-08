@@ -1113,17 +1113,21 @@ fn emit_condition_check_x86_64(code: &mut Vec<u8>, condition: &HookCondition) ->
     emit_mov_from_rsp_off(code, 0x48, 0x8B, 0x04, XMM_SAVE_SIZE as i32 + reg_offset);
 
     if condition.op == CondOp::BitSet || condition.op == CondOp::BitClear {
-        // TEST rax, mask
-        if condition.value <= u32::MAX as u64 {
-            // test rax, imm32 (sign-extended): 48 A9 <imm32>
-            code.extend_from_slice(&[0x48, 0xA9]);
-            code.extend_from_slice(&(condition.value as u32).to_le_bytes());
+        // The mask goes through r11 as a full 64-bit immediate: `test`/`and`/`cmp` take a
+        // sign-extended imm32, which turns every mask from 0x8000_0000 up into a mask that
+        // also covers bits 32..63. r11 is saved in the RegContext, so it is free here.
+        // mov r11, imm64
+        code.extend_from_slice(&[0x49, 0xBB]);
+        code.extend_from_slice(&condition.value.to_le_bytes());
+        if condition.op == CondOp::BitSet {
+            // All mask bits set: (reg & mask) == mask.
+            // and rax, r11; cmp rax, r11
+            code.extend_from_slice(&[0x4C, 0x21, 0xD8]);
+            code.extend_from_slice(&[0x4C, 0x39, 0xD8]);
         } else {
-            // mov rcx, imm64; test rax, rcx
-            code.extend_from_slice(&[0x48, 0xB9]);
-            code.extend_from_slice(&condition.value.to_le_bytes());
-            // test rax, rcx: 48 85 C8
-            code.extend_from_slice(&[0x48, 0x85, 0xC8]);
+            // All mask bits clear: (reg & mask) == 0.
+            // test rax, r11
+            code.extend_from_slice(&[0x4C, 0x85, 0xD8]);
         }
     } else {
         // CMP rax, value
@@ -1143,16 +1147,7 @@ fn emit_condition_check_x86_64(code: &mut Vec<u8>, condition: &HookCondition) ->
     // Jcc rel32 — skip hook when condition is FALSE.
     // The Jcc is the INVERSE of the condition: if cond says "eq", we skip
     // when NOT equal (JNE).
-    let jcc_opcode = match condition.op {
-        CondOp::Eq => 0x85,       // JNE — skip if not equal
-        CondOp::Ne => 0x84,       // JE  — skip if equal
-        CondOp::Gt => 0x86,       // JBE — skip if below or equal (unsigned)
-        CondOp::Gte => 0x82,      // JB  — skip if below (unsigned)
-        CondOp::Lt => 0x83,       // JAE — skip if above or equal (unsigned)
-        CondOp::Lte => 0x87,      // JA  — skip if above (unsigned)
-        CondOp::BitSet => 0x84,   // JE  — skip if ZF=1 (TEST result zero → bits not set)
-        CondOp::BitClear => 0x85, // JNE — skip if ZF=0 (TEST result nonzero → bits are set)
-    };
+    let jcc_opcode = jcc_skip_opcode(condition.op);
 
     // 0F 8x <rel32> — 6-byte near conditional jump
     code.extend_from_slice(&[0x0F, jcc_opcode]);
@@ -1160,6 +1155,23 @@ fn emit_condition_check_x86_64(code: &mut Vec<u8>, condition: &HookCondition) ->
     code.extend_from_slice(&0i32.to_le_bytes()); // placeholder displacement
 
     Ok(fixup_pos)
+}
+
+/// The `0F 8x` opcode of the conditional jump that SKIPS the hook, given the flags the
+/// comparison for `op` leaves behind (shared by the x86-64 and PE32 checks).
+fn jcc_skip_opcode(op: CondOp) -> u8 {
+    match op {
+        CondOp::Eq => 0x85,  // JNE — skip if not equal
+        CondOp::Ne => 0x84,  // JE  — skip if equal
+        CondOp::Gt => 0x86,  // JBE — skip if below or equal (unsigned)
+        CondOp::Gte => 0x82, // JB  — skip if below (unsigned)
+        CondOp::Lt => 0x83,  // JAE — skip if above or equal (unsigned)
+        CondOp::Lte => 0x87, // JA  — skip if above (unsigned)
+        // `cmp (reg & mask), mask` leaves ZF=1 when every mask bit is set.
+        CondOp::BitSet => 0x85, // JNE — skip if some mask bit is clear
+        // `test reg, mask` leaves ZF=1 when every mask bit is clear.
+        CondOp::BitClear => 0x85, // JNE — skip if some mask bit is set
+    }
 }
 
 /// Fix up a Jcc rel32 placeholder to jump to the current code position.
@@ -1885,29 +1897,41 @@ fn emit_condition_check_pe32(code: &mut Vec<u8>, condition: &HookCondition) -> R
         code.extend_from_slice(&reg_offset.to_le_bytes());
     }
 
-    if condition.op == CondOp::BitSet || condition.op == CondOp::BitClear {
-        // test eax, imm32  ; A9 <imm32>
-        code.push(0xA9);
-        code.extend_from_slice(&(condition.value as u32).to_le_bytes());
-    } else {
-        // cmp eax, imm32  ; 3D <imm32>
-        code.push(0x3D);
-        code.extend_from_slice(&(condition.value as u32).to_le_bytes());
+    // A 32-bit register cannot be compared against a wider value; truncating it would
+    // quietly change what the condition means.
+    let value = u32::try_from(condition.value).map_err(|_| {
+        anyhow::anyhow!(
+            "condition value {:#x} does not fit the 32-bit register '{}'",
+            condition.value,
+            condition.register
+        )
+    })?;
+
+    match condition.op {
+        CondOp::BitSet => {
+            // All mask bits set: (reg & mask) == mask.
+            // and eax, imm32 ; 25 <imm32>
+            code.push(0x25);
+            code.extend_from_slice(&value.to_le_bytes());
+            // cmp eax, imm32 ; 3D <imm32>
+            code.push(0x3D);
+            code.extend_from_slice(&value.to_le_bytes());
+        }
+        CondOp::BitClear => {
+            // All mask bits clear: (reg & mask) == 0.
+            // test eax, imm32  ; A9 <imm32>
+            code.push(0xA9);
+            code.extend_from_slice(&value.to_le_bytes());
+        }
+        _ => {
+            // cmp eax, imm32  ; 3D <imm32>
+            code.push(0x3D);
+            code.extend_from_slice(&value.to_le_bytes());
+        }
     }
 
     // Jcc rel32 — skip hook when condition is FALSE (inverse logic).
-    let jcc_opcode = match condition.op {
-        CondOp::Eq => 0x85,       // JNE
-        CondOp::Ne => 0x84,       // JE
-        CondOp::Gt => 0x86,       // JBE
-        CondOp::Gte => 0x82,      // JB
-        CondOp::Lt => 0x83,       // JAE
-        CondOp::Lte => 0x87,      // JA
-        CondOp::BitSet => 0x84,   // JE
-        CondOp::BitClear => 0x85, // JNE
-    };
-
-    code.extend_from_slice(&[0x0F, jcc_opcode]);
+    code.extend_from_slice(&[0x0F, jcc_skip_opcode(condition.op)]);
     let fixup_pos = code.len();
     code.extend_from_slice(&0i32.to_le_bytes()); // placeholder
     Ok(fixup_pos)
@@ -2753,26 +2777,110 @@ mod tests {
         );
     }
 
+    /// Disassemble `code` (x86-64 or x86) into Intel-syntax lines.
+    fn disassemble(bits: u32, code: &[u8]) -> Vec<String> {
+        use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
+        let mut decoder = Decoder::with_ip(bits, code, 0x1000, DecoderOptions::NONE);
+        let mut formatter = IntelFormatter::new();
+        formatter.options_mut().set_hex_prefix("0x");
+        formatter.options_mut().set_hex_suffix("");
+        formatter.options_mut().set_uppercase_hex(false);
+        formatter
+            .options_mut()
+            .set_space_after_operand_separator(false);
+        let mut lines = Vec::new();
+        while decoder.can_decode() {
+            let insn = decoder.decode();
+            let mut text = String::new();
+            formatter.format(&insn, &mut text);
+            lines.push(text);
+        }
+        lines
+    }
+
+    fn condition(register: &str, op: CondOp, value: u64) -> HookCondition {
+        HookCondition {
+            register: register.to_string(),
+            op,
+            value,
+        }
+    }
+
     #[test]
-    fn test_condition_check_bit_set() {
-        let cond = HookCondition {
-            register: "rsi".to_string(),
-            op: CondOp::BitSet,
-            value: 0x80, // bit 7
-        };
+    fn test_condition_check_bit_set_tests_every_mask_bit() {
+        // (reg & mask) == mask: and, then compare with the mask itself.
+        for mask in [0x80u64, 0x8000_0000, 0xFFFF_FFFF, 0x1_0000_0000, u64::MAX] {
+            let mut code = Vec::new();
+            let fixup =
+                emit_condition_check_x86_64(&mut code, &condition("rsi", CondOp::BitSet, mask))
+                    .expect("bit_set check");
+            let asm = disassemble(64, &code[..fixup - 2]);
+            // The mask is a full 64-bit immediate in r11, never a sign-extended imm32.
+            assert_eq!(
+                asm[1..],
+                [
+                    format!("mov r11,{mask:#x}"),
+                    "and rax,r11".to_string(),
+                    "cmp rax,r11".to_string(),
+                ],
+                "mask {mask:#x}"
+            );
+            // Skip the hook (JNE) unless every mask bit is set.
+            assert_eq!(&code[fixup - 2..fixup], [0x0F, 0x85], "mask {mask:#x}");
+        }
+    }
+
+    #[test]
+    fn test_condition_check_bit_clear_tests_every_mask_bit() {
+        for mask in [0x80u64, 0x8000_0000, 0xFFFF_FFFF, 0x1_0000_0000, u64::MAX] {
+            let mut code = Vec::new();
+            let fixup =
+                emit_condition_check_x86_64(&mut code, &condition("rsi", CondOp::BitClear, mask))
+                    .expect("bit_clear check");
+            let asm = disassemble(64, &code[..fixup - 2]);
+            assert_eq!(
+                asm[1..],
+                [format!("mov r11,{mask:#x}"), "test rax,r11".to_string()],
+                "mask {mask:#x}"
+            );
+            // Skip the hook (JNE) when some mask bit is set.
+            assert_eq!(&code[fixup - 2..fixup], [0x0F, 0x85], "mask {mask:#x}");
+        }
+    }
+
+    #[test]
+    fn test_pe32_bit_conditions() {
+        for (op, expected) in [
+            (
+                CondOp::BitSet,
+                vec!["and eax,0x80000000", "cmp eax,0x80000000"],
+            ),
+            (CondOp::BitClear, vec!["test eax,0x80000000"]),
+        ] {
+            let mut code = Vec::new();
+            let fixup = emit_condition_check_pe32(&mut code, &condition("ecx", op, 0x8000_0000))
+                .expect("PE32 bit check");
+            let asm = disassemble(32, &code[..fixup - 2]);
+            assert_eq!(asm[1..], expected, "{op:?}");
+            assert_eq!(&code[fixup - 2..fixup], [0x0F, 0x85], "{op:?}");
+        }
+    }
+
+    #[test]
+    fn test_pe32_condition_value_wider_than_the_register_is_an_error() {
+        for op in [CondOp::Eq, CondOp::Gt, CondOp::BitSet, CondOp::BitClear] {
+            let mut code = Vec::new();
+            let err = emit_condition_check_pe32(&mut code, &condition("eax", op, 0x1_0000_0000))
+                .expect_err("a 33-bit value cannot be compared with eax");
+            assert!(
+                err.to_string().contains("32-bit"),
+                "unexpected error for {op:?}: {err}"
+            );
+        }
+        // The largest 32-bit value is fine.
         let mut code = Vec::new();
-        let _fixup = emit_condition_check_x86_64(&mut code, &cond)
-            .expect("condition check for BitSet should succeed");
-        // Should contain TEST rax, imm32 (48 A9)
-        assert!(
-            code.windows(2).any(|w| w == [0x48, 0xA9]),
-            "expected TEST RAX, imm32 for BitSet"
-        );
-        // Should have JE (0F 84) — skip if ZF (bits not set)
-        assert!(
-            code.windows(2).any(|w| w == [0x0F, 0x84]),
-            "expected JE (0F 84) for BitSet condition"
-        );
+        emit_condition_check_pe32(&mut code, &condition("eax", CondOp::Eq, 0xFFFF_FFFF))
+            .expect("u32::MAX fits");
     }
 
     #[test]
