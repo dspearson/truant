@@ -267,32 +267,48 @@ fn build_section_data(
     section_data
 }
 
-/// Patch basic blocks with JMP rel32 to their trampolines.
+/// Overwrite `len` bytes at file offset `fo` with `branch`, padded with NOPs. Fails if the
+/// window is not inside the file.
+fn write_branch(data: &mut [u8], fo: u64, len: usize, branch: &[u8]) -> Result<()> {
+    let window = usize::try_from(fo)
+        .ok()
+        .and_then(|start| Some(start..start.checked_add(len.max(branch.len()))?))
+        .filter(|w| w.end <= data.len())
+        .ok_or_else(|| anyhow::anyhow!("file offset 0x{fo:x} is outside the file"))?;
+    data[window.start..window.start + branch.len()].copy_from_slice(branch);
+    data[window.start + branch.len()..window.end].fill(0x90);
+    Ok(())
+}
+
+/// Patch basic blocks with JMP rel32 to their trampolines. Returns how many blocks were
+/// patched and how many had to be skipped.
 fn patch_coverage_blocks(
     data: &mut [u8],
     trampolines: &[(&BasicBlock, crate::trampoline::Trampoline)],
     tramp_gen: &dyn TrampolineGenerator,
-) -> Result<usize> {
-    let mut blocks_instrumented = 0;
+) -> Result<(usize, usize)> {
+    let mut patched = 0;
+    let mut skipped = 0;
     for (block, tramp) in trampolines {
         let branch = tramp_gen
             .encode_branch(block.va, tramp.va)
             .with_context(|| format!("failed to encode branch at 0x{:x}", block.va))?;
-        let fo = block.file_offset as usize;
-        if fo + branch.len() > data.len() {
-            tracing::warn!("block at 0x{:x}: file offset out of range", block.va);
-            continue;
+        match write_branch(data, block.file_offset, block.displaced_len, &branch) {
+            Ok(()) => patched += 1,
+            Err(e) => {
+                tracing::warn!("block at 0x{:x}: {e}, skipping", block.va);
+                skipped += 1;
+            }
         }
-        data[fo..fo + branch.len()].copy_from_slice(&branch);
-        for i in branch.len()..block.displaced_len {
-            data[fo + i] = 0x90;
-        }
-        blocks_instrumented += 1;
     }
-    Ok(blocks_instrumented)
+    Ok((patched, skipped))
 }
 
 /// Patch hook targets with JMP rel32 to hook trampolines.
+///
+/// Hooks that share a target are chained into one trampoline and patched once; the result is
+/// the number of hooks that are now active, so a chain of three counts three. A hook that
+/// cannot be patched is an error: the user asked for it.
 fn patch_hook_targets(
     data: &mut [u8],
     resolved_hooks: &[ResolvedHook],
@@ -300,30 +316,28 @@ fn patch_hook_targets(
     tramp_gen: &dyn TrampolineGenerator,
 ) -> Result<usize> {
     let mut hooks_applied = 0;
-    let mut hook_tramp_map: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     for (i, tramp) in hook_trampolines {
         let hook = &resolved_hooks[*i];
-        hook_tramp_map.insert(hook.target_va, tramp.va);
-    }
-    for hook in resolved_hooks {
-        if let Some(&tramp_va) = hook_tramp_map.get(&hook.target_va) {
-            let branch = tramp_gen
-                .encode_branch(hook.target_va, tramp_va)
-                .with_context(|| {
-                    format!("failed to encode hook branch at 0x{:x}", hook.target_va)
-                })?;
-            let fo = hook.file_offset as usize;
-            if fo + branch.len() > data.len() {
-                tracing::warn!("hook at 0x{:x}: file offset out of range", hook.target_va);
-                continue;
-            }
-            data[fo..fo + branch.len()].copy_from_slice(&branch);
-            for i in branch.len()..hook.displaced_len {
-                data[fo + i] = 0x90;
-            }
-            hooks_applied += 1;
-            hook_tramp_map.remove(&hook.target_va);
-        }
+        let branch = tramp_gen
+            .encode_branch(hook.target_va, tramp.va)
+            .with_context(|| {
+                format!(
+                    "hook at 0x{:x}: cannot branch to its trampoline",
+                    hook.target_va
+                )
+            })?;
+        write_branch(data, hook.file_offset, hook.displaced_len, &branch)
+            .with_context(|| format!("hook at 0x{:x} cannot be patched", hook.target_va))?;
+        hooks_applied += resolved_hooks
+            .iter()
+            .filter(|h| h.target_va == hook.target_va)
+            .count();
+        tracing::info!(
+            "hook: patched 0x{:x} -> trampoline 0x{:x} (mode={:?})",
+            hook.target_va,
+            tramp.va,
+            hook.mode,
+        );
     }
     Ok(hooks_applied)
 }
@@ -343,13 +357,8 @@ fn patch_persistent_addr(
             .with_context(|| format!("failed to encode persistent branch at 0x{:x}", p_addr))?;
         let fo = crate::pe::va_to_file_offset_pe(p_addr, ctx)
             .ok_or_else(|| anyhow::anyhow!("persistent_addr 0x{:x} has no file mapping", p_addr))?;
-        if fo + branch.len() > data.len() {
-            bail!("persistent_addr 0x{:x}: file offset out of range", p_addr);
-        }
-        data[fo..fo + branch.len()].copy_from_slice(&branch);
-        for i in branch.len()..persistent_displaced_len {
-            data[fo + i] = 0x90;
-        }
+        write_branch(data, fo as u64, persistent_displaced_len, &branch)
+            .with_context(|| format!("persistent_addr 0x{p_addr:x} cannot be patched"))?;
     }
     Ok(())
 }
@@ -667,11 +676,13 @@ fn patch_pe(
 
                     // Size must match pass2 since hook info hasn't changed (only VAs in
                     // embedded data, which are fixed-size). If not, bail.
-                    assert_eq!(
-                        init_pass3.code.len(),
-                        init_pass2.code.len(),
-                        "PE init code size changed between pass 2 and 3 — layout bug",
-                    );
+                    if init_pass3.code.len() != init_pass2.code.len() {
+                        bail!(
+                            "PE init code size changed between passes ({} -> {} bytes)",
+                            init_pass2.code.len(),
+                            init_pass3.code.len(),
+                        );
+                    }
                     init_code = init_pass3;
                 } else {
                     init_code = init_pass2;
@@ -813,21 +824,27 @@ fn patch_pe(
                     hook_abi,
                 ) {
                     Ok((entry_tramp, ret_tramp)) => {
-                        assert!(
-                            (entry_tramp.code.len() as u64) <= estimated_entry_size,
-                            "return hook entry trampoline exceeded estimate",
-                        );
+                        if entry_tramp.code.len() as u64 > estimated_entry_size {
+                            bail!(
+                                "return hook at 0x{:x}: entry trampoline ({} bytes) exceeds the \
+                                 reserved {} bytes",
+                                hook.target_va,
+                                entry_tramp.code.len(),
+                                estimated_entry_size,
+                            );
+                        }
                         hook_trampolines.push((i, entry_tramp));
                         current_va = ret_tramp.va + ret_tramp.code.len() as u64;
                         current_va = align_up(current_va, 8);
                         return_trampolines.push(ret_tramp);
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            "return hook at 0x{:x}: trampoline generation failed: {}",
-                            hook.target_va,
-                            e,
-                        );
+                        return Err(e).with_context(|| {
+                            format!(
+                                "return hook at 0x{:x}: trampoline generation failed",
+                                hook.target_va
+                            )
+                        });
                     }
                 }
             } else {
@@ -845,11 +862,12 @@ fn patch_pe(
                         hook_trampolines.push((i, tramp));
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            "hook at 0x{:x}: trampoline generation failed: {}",
-                            hook.target_va,
-                            e,
-                        );
+                        return Err(e).with_context(|| {
+                            format!(
+                                "hook at 0x{:x}: trampoline generation failed",
+                                hook.target_va
+                            )
+                        });
                     }
                 }
             }
@@ -879,11 +897,12 @@ fn patch_pe(
                     hook_trampolines.push((indices[0], tramp));
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        "chained hooks at 0x{:x}: trampoline generation failed: {}",
-                        chain_hooks[0].target_va,
-                        e,
-                    );
+                    return Err(e).with_context(|| {
+                        format!(
+                            "chained hooks at 0x{:x}: trampoline generation failed",
+                            chain_hooks[0].target_va
+                        )
+                    });
                 }
             }
         }
@@ -953,7 +972,9 @@ fn patch_pe(
     );
 
     // Patch basic blocks with JMP rel32 to trampolines.
-    let blocks_instrumented = patch_coverage_blocks(&mut data, &trampolines, tramp_gen)?;
+    let (blocks_instrumented, unpatched_blocks) =
+        patch_coverage_blocks(&mut data, &trampolines, tramp_gen)?;
+    blocks_skipped += unpatched_blocks;
 
     // Patch hook targets with JMP rel32 to hook trampolines.
     let hooks_applied =
