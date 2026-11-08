@@ -329,3 +329,30 @@ fn without_a_forkserver_there_is_no_deferred_forkserver() {
     assert!(run(&[]).contains("(deferred forkserver)"));
     assert!(!run(&["--no-forkserver"]).contains("(deferred forkserver)"));
 }
+
+#[cfg(feature = "coverage")]
+#[test]
+fn validate_runs_a_persistent_binary_instead_of_hanging() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    // --validate gives the binary a bitmap and no forkserver. A persistent binary used to
+    // stop itself in the first iteration, and the wait for it never ended.
+    let dir = test_dir();
+    let original = compile_bin_flags(dir.path(), "target", TARGET, &["-O1", "-no-pie"]);
+    let addr = find_symbol_va(&original, "fuzz_one").unwrap();
+    let mut config = coverage_config(&original, &dir.path().join("unused"));
+    config.persistent_addr = Some(addr);
+    config.validate = true;
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(truant::validate(&config));
+    });
+    let result = receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("validate hung: nothing resumes a persistent binary that stops itself")
+        .expect("validate failed");
+    assert!(result.success, "{result:?}");
+    assert!(result.edge_count > 0, "{result:?}");
+}
