@@ -136,7 +136,7 @@ impl ElfContext {
             .program_headers
             .iter()
             .filter(|ph| ph.p_type == program_header::PT_LOAD)
-            .map(|ph| ph.p_vaddr + ph.p_memsz)
+            .map(|ph| ph.p_vaddr.saturating_add(ph.p_memsz))
             .max()
             .unwrap_or(0);
 

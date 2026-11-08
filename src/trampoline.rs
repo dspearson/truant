@@ -160,7 +160,8 @@ pub fn generate_trampoline(
 
     // jmp return_va   ; 5 bytes: E9 <rel32>
     let jmp_ip = trampoline_va + stub.len() as u64 + 5;
-    let jmp_rel = (return_va as i64 - jmp_ip as i64) as i32;
+    let jmp_rel = crate::addr::rel32(jmp_ip, return_va)
+        .with_context(|| format!("block at 0x{:x}: jump back to the original code", block.va))?;
     stub.push(0xE9);
     stub.extend_from_slice(&jmp_rel.to_le_bytes());
 
@@ -660,7 +661,8 @@ pub fn generate_init_code(
     let lea_rax_pos = code.len();
     code.extend_from_slice(&[0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00]);
     let lea_rax_rip = init_va + code.len() as u64;
-    let delta = (original_entry as i64 - lea_rax_rip as i64) as i32;
+    let delta = crate::addr::rel32(lea_rax_rip, original_entry)
+        .context("init code cannot reach the original entry point")?;
     code[lea_rax_pos + 3..lea_rax_pos + 7].copy_from_slice(&delta.to_le_bytes());
     // jmp rax
     code.extend_from_slice(&[0xFF, 0xE0]);
@@ -929,7 +931,8 @@ pub fn generate_so_init_code(
         let lea_pos = code.len();
         code.extend_from_slice(&[0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00]);
         let rip_after = init_va + code.len() as u64;
-        let delta = (orig_init as i64 - rip_after as i64) as i32;
+        let delta = crate::addr::rel32(rip_after, orig_init)
+            .context("init code cannot reach the original DT_INIT")?;
         code[lea_pos + 3..lea_pos + 7].copy_from_slice(&delta.to_le_bytes());
         // jmp rax  ; tail-call the original DT_INIT (it will ret to ld.so)
         code.extend_from_slice(&[0xFF, 0xE0]);
@@ -1451,7 +1454,8 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
 
     // jmp return_va (persistent_addr + displaced_len)
     let jmp_ip = wrapper_va + code.len() as u64 + 5;
-    let jmp_rel = (return_va as i64 - jmp_ip as i64) as i32;
+    let jmp_rel = crate::addr::rel32(jmp_ip, return_va)
+        .context("persistent wrapper cannot reach the code after its entry")?;
     code.push(0xE9);
     code.extend_from_slice(&jmp_rel.to_le_bytes());
 

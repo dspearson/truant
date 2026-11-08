@@ -49,7 +49,8 @@ impl Patcher for ElfPatcher {
 
 /// Align a value up to the given alignment.
 fn align_up(val: u64, align: u64) -> u64 {
-    (val + align - 1) & !(align - 1)
+    // Saturating: a hostile header must lead to an "out of reach" error, not an overflow.
+    val.saturating_add(align - 1) & !(align - 1)
 }
 
 /// Orchestrate the entire patching process:
@@ -77,7 +78,7 @@ pub fn patch(
     }
 
     // Compute new segment VA, page-aligned and with a gap.
-    let segment_va = align_up(ctx.highest_va_end, 0x1000) + 0x1000;
+    let segment_va = align_up(ctx.highest_va_end, 0x1000).saturating_add(0x1000);
 
     // Layout within the new segment:
     // [data area: 16 bytes] [persistent_data: 160 (if enabled)] [init code]
@@ -303,10 +304,19 @@ pub fn patch(
     ) {
         current_va = align_up(current_va, 8);
         let reloc_va = current_va;
-        let dyn_off = dyn_file_off as usize;
-        let dyn_sz = dyn_size as usize;
-        let end = (dyn_off + dyn_sz).min(data.len());
-        let mut relocated = data[dyn_off..end].to_vec();
+        let dyn_off = usize::try_from(dyn_file_off).unwrap_or(usize::MAX);
+        let dyn_sz = usize::try_from(dyn_size).unwrap_or(usize::MAX);
+        let Some(dynamic_bytes) = dyn_off
+            .checked_add(dyn_sz)
+            .map(|end| end.min(data.len()))
+            .and_then(|end| data.get(dyn_off..end))
+        else {
+            bail!(
+                ".dynamic section (offset 0x{dyn_file_off:x}, size {dyn_size}) lies outside the file ({} bytes)",
+                data.len()
+            );
+        };
+        let mut relocated = dynamic_bytes.to_vec();
 
         // Find the DT_NULL entry (last 16-byte record with tag==0) and replace
         // it with DT_INIT pointing to our init code VA.
@@ -508,6 +518,29 @@ pub fn patch(
     let segment_end_va = current_va;
     let segment_size = segment_end_va - segment_va;
 
+    // Every patched site must reach the new segment with a 32-bit displacement. Check
+    // before generating anything, so a binary with a huge .bss gets a clear error instead
+    // of silently truncated jumps.
+    {
+        let mut lo = ctx.text.va;
+        let mut hi = ctx.text.va.saturating_add(ctx.text.size);
+        let mut include = |va: u64, len: u64| {
+            lo = lo.min(va);
+            hi = hi.max(va.saturating_add(len));
+        };
+        if ctx.entry_point != 0 {
+            include(ctx.entry_point, 1);
+        }
+        for hook in resolved_hooks {
+            include(hook.target_va, hook.displaced_len as u64);
+        }
+        if let Some(p) = effective_persistent_addr {
+            include(p, 16);
+        }
+        crate::addr::check_reach(lo, hi, segment_va, segment_end_va)
+            .context("cannot place the rewritten code in reach of the original")?;
+    }
+
     // Build the new segment data.
     let mut segment_data = vec![0u8; segment_size as usize];
 
@@ -661,7 +694,8 @@ pub fn patch(
         } else {
             // x86_64: JMP rel32 (5 bytes)
             let jmp_source = p_addr + 5;
-            let rel32 = (wrapper_va as i64 - jmp_source as i64) as i32;
+            let rel32 = crate::addr::rel32(jmp_source, wrapper_va)
+                .context("persistent entry cannot reach its wrapper")?;
             data[file_offset] = 0xE9;
             data[file_offset + 1..file_offset + 5].copy_from_slice(&rel32.to_le_bytes());
             for i in 5..displaced_len {
@@ -701,7 +735,10 @@ pub fn patch(
                 AllocEntryKind::FuncEntry => {
                     // Overwrite first 5 bytes with JMP rel32 to wrapper.
                     if off + 5 <= data.len() {
-                        let rel32 = (wrapper_va as i64 - (alloc.patch_va as i64 + 5)) as i32;
+                        let rel32 = crate::addr::rel32(alloc.patch_va + 5, wrapper_va)
+                            .with_context(|| {
+                                format!("heap san: {name} cannot reach its wrapper")
+                            })?;
                         data[off] = 0xE9;
                         data[off + 1..off + 5].copy_from_slice(&rel32.to_le_bytes());
                         heap_san_intercepted += 1;

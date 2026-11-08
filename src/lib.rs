@@ -7,6 +7,7 @@
 //! With the `coverage` feature enabled, also provides AFL-compatible coverage
 //! instrumentation (SHM bitmaps, forkserver, persistent mode).
 
+pub mod addr;
 pub mod arch;
 pub mod binary_patch;
 pub mod detect;
