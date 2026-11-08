@@ -78,10 +78,10 @@ pub struct RewriteConfig {
     /// inherit loaded libraries with zero re-init overhead.
     pub defer: bool,
     /// Ask for post-rewrite validation: run the rewritten binary once on a trivial input and
-    /// require that it recorded at least one coverage edge (edge count > 0) and was not killed
-    /// by a signal. The command-line tool calls [`validate`] when this is set and writes no
-    /// output file; [`rewrite`] itself ignores the field, and [`validate`] works whatever it
-    /// says.
+    /// require that it recorded at least one coverage edge (edge count > 0) and finished
+    /// without being killed by a signal or by the time limit. The command-line tool calls
+    /// [`validate`] when this is set and writes no output file; [`rewrite`] itself ignores the
+    /// field, and [`validate`] works whatever it says.
     #[cfg(feature = "coverage")]
     pub validate: bool,
     /// Restrict coverage instrumentation to functions matching these module name substrings.
@@ -129,19 +129,165 @@ pub struct ValidateResult {
     pub edge_count: u64,
     /// Number of blocks instrumented in the rewritten binary.
     pub blocks_instrumented: usize,
-    /// Whether validation succeeded (edge_count > 0).
+    /// Whether validation succeeded: the binary ran to the end without a fatal signal and
+    /// `edge_count > 0`.
     pub success: bool,
-    /// Error description if execution failed.
+    /// Why the run failed: it could not be started, was killed by a signal, or was still
+    /// running when the time limit expired. `None` when the run itself was fine (an
+    /// `edge_count` of 0 can still make `success` false).
     pub error: Option<String>,
+    /// The binary was still running when the time limit expired and was killed.
+    /// `edge_count` then holds what it had recorded up to that point.
+    pub timed_out: bool,
 }
 
-/// Validate an ELF binary by rewriting to a temp path and running it once.
+/// How long [`validate`] lets the rewritten binary run before it is killed.
+#[cfg(all(feature = "coverage", unix))]
+pub const DEFAULT_VALIDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The 64 KiB SysV shared-memory segment that holds the coverage bitmap during validation,
+/// attached to this process.
 ///
-/// Rewrites to a secure temp directory, passes a trivial input file,
-/// sets up a SysV SHM segment, runs the binary, and counts edges.
-/// Returns success when edge_count > 0.
+/// Dropping it detaches the segment and marks it for removal, so however `validate` is left
+/// (an early `?`, a panic, the normal return) no segment is leaked in the kernel.
+#[cfg(all(feature = "coverage", unix))]
+struct ShmBitmap {
+    id: libc::c_int,
+    ptr: *mut libc::c_void,
+}
+
+#[cfg(all(feature = "coverage", unix))]
+impl ShmBitmap {
+    const SIZE: usize = 65536;
+
+    fn create() -> Result<Self> {
+        // SAFETY: shmget with IPC_PRIVATE always creates a new segment; no pointer is involved.
+        // The result is checked straight away.
+        let id = unsafe { libc::shmget(libc::IPC_PRIVATE, Self::SIZE, libc::IPC_CREAT | 0o600) };
+        if id < 0 {
+            anyhow::bail!("shmget failed: {}", std::io::Error::last_os_error());
+        }
+        // SAFETY: id is a valid segment id (checked above). The (void *)-1 error value is
+        // handled below.
+        let ptr = unsafe { libc::shmat(id, std::ptr::null(), 0) };
+        if ptr as isize == -1 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: id is valid; IPC_RMID removes the segment (nothing is attached).
+            unsafe {
+                libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut());
+            }
+            anyhow::bail!("shmat failed: {err}");
+        }
+        // SAFETY: ptr is valid for SIZE bytes (shmat succeeded) and no other process has
+        // attached yet.
+        unsafe {
+            std::ptr::write_bytes(ptr as *mut u8, 0, Self::SIZE);
+        }
+        Ok(Self { id, ptr })
+    }
+
+    /// The segment id, to hand to the target as `__AFL_SHM_ID`.
+    fn id(&self) -> libc::c_int {
+        self.id
+    }
+
+    /// Number of non-zero bytes in the bitmap.
+    ///
+    /// Call this only once every process that had the segment attached has been waited for:
+    /// the read is not synchronised with writers.
+    fn edge_count(&self) -> u64 {
+        // SAFETY: ptr is valid for SIZE bytes until the guard is dropped, and the caller
+        // guarantees that nothing writes to it any more.
+        let bitmap = unsafe { std::slice::from_raw_parts(self.ptr as *const u8, Self::SIZE) };
+        bitmap.iter().filter(|&&b| b != 0).count() as u64
+    }
+}
+
+#[cfg(all(feature = "coverage", unix))]
+impl Drop for ShmBitmap {
+    fn drop(&mut self) {
+        // SAFETY: ptr came from a successful shmat and is detached exactly once, here.
+        // IPC_RMID marks the segment for removal once every process has detached.
+        unsafe {
+            libc::shmdt(self.ptr);
+            libc::shmctl(self.id, libc::IPC_RMID, std::ptr::null_mut());
+        }
+    }
+}
+
+/// How a run under [`run_with_timeout`] ended.
+#[cfg(all(feature = "coverage", unix))]
+enum RunOutcome {
+    Exited(std::process::ExitStatus),
+    /// Still running at the deadline; it has been killed and reaped.
+    TimedOut,
+}
+
+/// Run `command` with no stdin and its output discarded, killing it if it is still running
+/// after `timeout`.
+///
+/// The child is always reaped before this returns, so nothing is left running or a zombie.
+/// Only the child itself is killed, not processes it started: it stays in this process's
+/// group so that Ctrl-C still reaches it.
+#[cfg(all(feature = "coverage", unix))]
+fn run_with_timeout(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<RunOutcome> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    // `spawn` inherits stdin unless told otherwise (unlike `output`): a target that reads it
+    // would block on the terminal.
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    let mut nap = Duration::from_millis(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(RunOutcome::Exited(status)),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(RunOutcome::TimedOut);
+        }
+        // Back off from 1 ms to 20 ms: quick programs are noticed quickly, slow ones do not
+        // keep the CPU busy.
+        std::thread::sleep(nap.min(deadline - now));
+        nap = (nap * 2).min(Duration::from_millis(20));
+    }
+}
+
+/// Validate a binary by rewriting it to a temp path and running it once, for at most
+/// [`DEFAULT_VALIDATE_TIMEOUT`].
+///
+/// Rewrites to a secure temp directory, passes a trivial input file, sets up a SysV SHM
+/// segment, runs the binary and counts the edges it recorded. Succeeds when the run ends
+/// without a fatal signal and `edge_count > 0`; a binary still running at the time limit is
+/// killed and reported as a failure (see [`ValidateResult::timed_out`]). The shared-memory
+/// segment is always removed again.
 #[cfg(all(feature = "coverage", unix))]
 pub fn validate(config: &RewriteConfig) -> Result<ValidateResult> {
+    validate_with_timeout(config, DEFAULT_VALIDATE_TIMEOUT)
+}
+
+/// [`validate`] with an explicit limit on how long the rewritten binary may run.
+#[cfg(all(feature = "coverage", unix))]
+pub fn validate_with_timeout(
+    config: &RewriteConfig,
+    timeout: std::time::Duration,
+) -> Result<ValidateResult> {
     // Use secure temp files to avoid predictable paths and symlink races.
     let tmp_dir = tempfile::tempdir().context("failed to create temp directory for validation")?;
     let tmp_output = tmp_dir.path().join("output");
@@ -198,37 +344,15 @@ pub fn validate(config: &RewriteConfig) -> Result<ValidateResult> {
         }
     };
 
-    // Create a 65536-byte SysV SHM segment
-    // SAFETY: shmget with IPC_PRIVATE always creates a new segment; no pointer aliasing.
-    // We check the return value immediately below and bail on failure.
-    let shm_id = unsafe { libc::shmget(libc::IPC_PRIVATE, 65536, libc::IPC_CREAT | 0o600) };
-    if shm_id < 0 {
-        anyhow::bail!("shmget failed (errno={})", std::io::Error::last_os_error());
-    }
-    // SAFETY: shm_id is a valid segment ID (checked above). The returned pointer is
-    // valid for 65536 bytes until shmdt. We check for the (void *)-1 error sentinel below.
-    let shm_ptr = unsafe { libc::shmat(shm_id, std::ptr::null(), 0) };
-    if shm_ptr as isize == -1 {
-        // SAFETY: shm_id is valid; IPC_RMID marks the segment for removal after last detach.
-        unsafe {
-            libc::shmctl(shm_id, libc::IPC_RMID, std::ptr::null_mut());
-        }
-        anyhow::bail!("shmat failed");
-    }
-
-    // Zero the bitmap before running
-    // SAFETY: shm_ptr is a valid pointer to a 65536-byte SHM segment (shmat succeeded,
-    // checked above). We have exclusive access — no other process has attached yet.
-    unsafe {
-        std::ptr::write_bytes(shm_ptr as *mut u8, 0, 65536);
-    }
+    // The coverage bitmap. The guard removes the segment however this function is left.
+    let shm = ShmBitmap::create()?;
 
     // For dylibs: compile a dlopen harness that loads the rewritten dylib AND calls
     // its exported functions (to trigger trampolines and write coverage edges).
     // The dylib init code (called via LC_ROUTINES_64 or __mod_init_func) reads
     // __AFL_SHM_ID from KERN_PROCARGS2, attaches SHM, stores the pointer.
     // Trampolines only fire when code runs, so we must call exported functions.
-    let run_result = if is_macho_dylib {
+    let command: std::io::Result<std::process::Command> = if is_macho_dylib {
         #[cfg(target_os = "macos")]
         {
             let tmp_harness = tmp_dir.path().join("harness");
@@ -315,11 +439,9 @@ int main(int argc, char **argv) {{
                         "compiled dlopen harness for dylib validation ({} syms)",
                         exported_syms.len()
                     );
-                    std::process::Command::new(&tmp_harness)
-                        .env("__AFL_SHM_ID", shm_id.to_string())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .output()
+                    let mut harness = std::process::Command::new(&tmp_harness);
+                    harness.env("__AFL_SHM_ID", shm.id().to_string());
+                    Ok(harness)
                 }
                 Ok(s) => Err(std::io::Error::other(format!(
                     "cc failed to compile dlopen harness (exit {:?})",
@@ -332,61 +454,45 @@ int main(int argc, char **argv) {{
         {
             // Non-macOS: dylibs are ELF .so files; run as executable is not supported.
             // Fall through to the standard path which will fail gracefully.
-            std::process::Command::new(&tmp_output)
+            let mut target = std::process::Command::new(&tmp_output);
+            target
                 .arg(&tmp_input)
-                .env("__AFL_SHM_ID", shm_id.to_string())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
+                .env("__AFL_SHM_ID", shm.id().to_string());
+            Ok(target)
         }
     } else {
         // Executables: run directly
-        std::process::Command::new(&tmp_output)
+        let mut target = std::process::Command::new(&tmp_output);
+        target
             .arg(&tmp_input)
-            .env("__AFL_SHM_ID", shm_id.to_string())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
+            .env("__AFL_SHM_ID", shm.id().to_string());
+        Ok(target)
     };
 
-    // Count edges before cleanup
-    // SAFETY: shm_ptr is still valid (not yet detached) and points to 65536 bytes.
-    // The child process has exited, so no concurrent writes are possible.
-    let bitmap = unsafe { std::slice::from_raw_parts(shm_ptr as *const u8, 65536) };
-    let edge_count = bitmap.iter().filter(|&&b| b != 0).count() as u64;
+    // run_with_timeout has reaped the child by the time it returns, so nothing writes to the
+    // bitmap while it is counted.
+    let run_result = command.and_then(|command| run_with_timeout(command, timeout));
+    let edge_count = shm.edge_count();
 
-    // Cleanup SHM
-    // SAFETY: shm_ptr was returned by a successful shmat and has not been detached.
-    // shmctl IPC_RMID marks the segment for removal once all processes detach.
-    unsafe {
-        libc::shmdt(shm_ptr);
-        libc::shmctl(shm_id, libc::IPC_RMID, std::ptr::null_mut());
-    }
-
-    // tmp_dir is cleaned up on drop (tempfile::TempDir).
+    // tmp_dir is cleaned up on drop (tempfile::TempDir), the segment when `shm` drops.
 
     // Check execution result
+    let mut timed_out = false;
     let error = match run_result {
         Err(e) => Some(format!("failed to execute binary: {}", e)),
-        Ok(output) => {
-            if !output.status.success() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::ExitStatusExt;
-                    output.status.signal().map(|sig| {
-                        format!(
-                            "binary exited with signal {} (may indicate crash on trivial input)",
-                            sig
-                        )
-                    })
-                }
-                #[cfg(not(unix))]
-                {
-                    None
-                }
-            } else {
-                None
-            }
+        Ok(RunOutcome::TimedOut) => {
+            timed_out = true;
+            Some(format!(
+                "binary was still running after {timeout:?} and was killed ({edge_count} edges \
+                 recorded so far); a program that waits for input or serves requests needs a \
+                 longer --validate-timeout"
+            ))
+        }
+        Ok(RunOutcome::Exited(status)) => {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal().map(|sig| {
+                format!("binary exited with signal {sig} (may indicate crash on trivial input)")
+            })
         }
     };
 
@@ -408,6 +514,7 @@ int main(int argc, char **argv) {{
         blocks_instrumented,
         success,
         error,
+        timed_out,
     })
 }
 
@@ -2073,5 +2180,104 @@ int main(int argc, char **argv) {
              (out of {} instrumented)",
             result.blocks_skipped, result.blocks_instrumented
         );
+    }
+
+    /// Whether the kernel still knows the SysV segment `id`.
+    #[cfg(all(feature = "coverage", unix))]
+    fn segment_exists(id: libc::c_int) -> bool {
+        // SAFETY: an all-zero shmid_ds is a valid value to pass to IPC_STAT, which only
+        // writes into it.
+        let mut info: libc::shmid_ds = unsafe { std::mem::zeroed() };
+        // SAFETY: info is valid for the duration of the call.
+        unsafe { libc::shmctl(id, libc::IPC_STAT, &mut info) == 0 }
+    }
+
+    #[cfg(all(feature = "coverage", unix))]
+    #[test]
+    fn the_bitmap_segment_is_removed_when_its_guard_is_dropped() {
+        let shm = ShmBitmap::create().unwrap();
+        let id = shm.id();
+        assert!(segment_exists(id));
+        assert_eq!(shm.edge_count(), 0, "a new bitmap is empty");
+
+        // A second attachment stands in for the target process writing coverage.
+        // SAFETY: id is a valid segment; the extra attachment is detached again below, and
+        // the three offsets are inside the 64 KiB segment.
+        unsafe {
+            let other = libc::shmat(id, std::ptr::null(), 0) as *mut u8;
+            assert_ne!(other as isize, -1);
+            *other = 1;
+            *other.add(7) = 255;
+            *other.add(ShmBitmap::SIZE - 1) = 3;
+            libc::shmdt(other as *const libc::c_void);
+        }
+        assert_eq!(shm.edge_count(), 3, "counts the non-zero bytes");
+
+        drop(shm);
+        assert!(!segment_exists(id), "segment {id} was leaked");
+    }
+
+    #[cfg(all(feature = "coverage", unix))]
+    #[test]
+    fn the_bitmap_segment_is_removed_when_unwinding() {
+        let id = std::sync::atomic::AtomicI32::new(-1);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let shm = ShmBitmap::create().unwrap();
+            id.store(shm.id(), std::sync::atomic::Ordering::SeqCst);
+            panic!("simulated failure while the segment is in use");
+        }));
+        assert!(outcome.is_err());
+        let id = id.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(id >= 0);
+        assert!(!segment_exists(id), "segment {id} was leaked by a panic");
+    }
+
+    #[cfg(all(feature = "coverage", unix))]
+    #[test]
+    fn a_command_that_outlives_the_limit_is_killed_and_reaped() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("echo $$ > {}; exec sleep 60", pid_file.display()));
+
+        let started = Instant::now();
+        let outcome = run_with_timeout(command, Duration::from_millis(1500)).unwrap();
+        assert!(matches!(outcome, RunOutcome::TimedOut));
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "waited for the command instead of stopping it"
+        );
+
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 only tests whether the process exists. A killed child that had
+        // not been waited for would still count as existing (a zombie).
+        let exists = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(
+            !exists,
+            "process {pid} outlived the limit or was not reaped"
+        );
+    }
+
+    #[cfg(all(feature = "coverage", unix))]
+    #[test]
+    fn a_command_that_finishes_reports_its_status_and_has_no_stdin() {
+        use std::time::Duration;
+        // `cat` would wait on an inherited terminal; with no stdin it ends at once.
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg("cat > /dev/null; exit 3");
+        match run_with_timeout(command, Duration::from_secs(60)).unwrap() {
+            RunOutcome::Exited(status) => assert_eq!(status.code(), Some(3)),
+            RunOutcome::TimedOut => panic!("stdin was not closed for the child"),
+        }
+
+        let missing = std::process::Command::new("/nonexistent/truant-test-command");
+        assert!(run_with_timeout(missing, Duration::from_secs(1)).is_err());
     }
 }

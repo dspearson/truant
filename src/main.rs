@@ -72,7 +72,21 @@ fn main() -> Result<()> {
             Arg::new("validate")
                 .long("validate")
                 .action(ArgAction::SetTrue)
-                .help("Rewrite to temp, run, and check edge count"),
+                .help(
+                    "Rewrite to a temporary file, run it once and check that it recorded coverage \
+                     edges (see --validate-timeout)",
+                ),
+        )
+        .arg(
+            Arg::new("validate_timeout")
+                .long("validate-timeout")
+                .value_name("SECONDS")
+                .value_parser(clap::value_parser!(u64).range(1..=86_400))
+                .default_value("30")
+                .help(
+                    "With --validate: kill the rewritten binary if it is still running after this \
+                     many seconds (the validation then fails)",
+                ),
         )
         .arg(
             Arg::new("heap_san")
@@ -263,7 +277,13 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
 
     #[cfg(all(feature = "coverage", unix))]
     if validate {
-        let validated = truant::validate(&config)?;
+        let timeout = std::time::Duration::from_secs(
+            matches
+                .get_one::<u64>("validate_timeout")
+                .copied()
+                .unwrap_or(30),
+        );
+        let validated = truant::validate_with_timeout(&config, timeout)?;
         println!(
             "validation: {} edges, {} blocks instrumented",
             validated.edge_count, validated.blocks_instrumented,

@@ -216,8 +216,9 @@ truant target_binary -o target_instrumented \
 
 The output carries the strings afl-fuzz searches for (`__AFL_SHM_ID`, and in persistent mode
 `##SIG_AFL_PERSISTENT##` and `##SIG_AFL_DEFER_FORKSRV##`), so it is accepted without
-`AFL_SKIP_BIN_CHECK=1`. `truant --validate` rewrites to a temporary file, runs it once and reports
-the number of edges seen.
+`AFL_SKIP_BIN_CHECK=1`. `truant --validate` rewrites to a temporary file, runs it once (with no
+stdin) and reports the number of edges seen. The run fails if the binary dies from a signal or is
+still running after `--validate-timeout` seconds (default 30), in which case it is killed.
 
 How persistent mode behaves:
 
@@ -376,6 +377,7 @@ cargo build --release    # optimised build
 | `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, hooks combined with coverage and persistent mode |
 | `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output, binaries without a `PT_NOTE`, rewriting an already rewritten binary, command-line behaviour |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++ |
+| `validate_e2e` | `--validate`: the time limit, and the shared-memory segment being removed after a normal exit, a crash and a timeout |
 | `heap_san_inline_e2e` | The inline heap sanitiser of static binaries |
 | `pe_e2e` | PE32/PE64 structural validation, headers, entry points, hooks, heap/sidecar sanitiser, auto-strip, DLL .reloc |
 
