@@ -65,29 +65,26 @@ jobs:
             name: arm64
     runs-on: ${{ matrix.os }}
     name: linux-tests (${{ matrix.name }})
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install cross-compilers (x64 only)
+      # Tests that need a tool that is missing print SKIP and pass, so install what the
+      # runner image lacks: g++ (C++ unwinding), musl (static binaries), MinGW (PE files).
+      - name: Install tools (x64 only)
         if: matrix.name == 'x64'
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+          sudo apt-get install -y g++ musl-tools gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
 
       - name: Build
         run: cargo build
 
-      - name: Integration tests
-        run: |
-          cargo test --test feature_parity -- --test-threads=1
-          cargo test --test hook_e2e -- --test-threads=1
-          cargo test --test hook_unit -- --test-threads=1
-          cargo test --test corpus_e2e -- --test-threads=1
-
-      - name: PE tests (x64 only)
-        if: matrix.name == 'x64'
-        run: cargo test --test pe_e2e -- --test-threads=1
+      # Everything: unit tests and every integration test. The tests marked #[ignore]
+      # (Wine, the AFL++ campaign) run in the extended-tests job.
+      - name: Test suite
+        run: cargo test -- --test-threads=1
 
       # ── Live ELF: rewrite system binary, run it ──────────────
       - name: "ELF: rewrite /bin/ls and execute"
@@ -95,8 +92,13 @@ jobs:
           ./target/debug/truant /bin/ls --info
           ./target/debug/truant /bin/ls -o /tmp/ls_rewritten
           chmod +x /tmp/ls_rewritten
-          /tmp/ls_rewritten /tmp
-          echo "PASS: rewritten /bin/ls executed successfully"
+          # Same listing, same status, nothing extra on stderr.
+          STATUS_ORIG=0; /bin/ls -a / > /tmp/ls_orig.out 2> /tmp/ls_orig.err || STATUS_ORIG=$?
+          STATUS_NEW=0; /tmp/ls_rewritten -a / > /tmp/ls_new.out 2> /tmp/ls_new.err || STATUS_NEW=$?
+          test "$STATUS_ORIG" = "$STATUS_NEW"
+          cmp /tmp/ls_orig.out /tmp/ls_new.out
+          cmp /tmp/ls_orig.err /tmp/ls_new.err
+          echo "rewritten /bin/ls behaves like the original (status $STATUS_NEW)"
 
       # ── Live ELF: coverage rewrite produces valid binary ─────
       - name: "ELF: coverage-rewritten binary runs clean"
@@ -110,10 +112,10 @@ jobs:
           chmod +x /tmp/cov_test_out
           OUTPUT=$(/tmp/cov_test_out)
           test "$OUTPUT" = "coverage test ok"
-          echo "PASS: coverage-rewritten binary output correct"
+          echo "coverage-rewritten binary output is correct"
 
-      # ── Live ELF: hook rewrite (structural) ─────────────────
-      - name: "ELF: hook rewrite (structural)"
+      # ── Live ELF: hook rewrite ───────────────────────────────
+      - name: "ELF: hook rewrite"
         run: |
           cat > /tmp/hook_test.c << 'EOF'
           #include <stdio.h>
@@ -137,11 +139,15 @@ jobs:
           EOF
           ./target/debug/truant /tmp/hook_test -o /tmp/hook_test_out --hooks /tmp/hook_test.toml --no-coverage
           chmod +x /tmp/hook_test_out
-          RESULT=$(/tmp/hook_test_out; echo $?)
-          echo "PASS: hooked binary exit code $RESULT"
+          # add_ten(5) is 15. A pre hook that just returns must not change it.
+          ORIG=0; /tmp/hook_test || ORIG=$?
+          HOOKED=0; /tmp/hook_test_out || HOOKED=$?
+          echo "exit status: original $ORIG, hooked $HOOKED"
+          test "$ORIG" = "15"
+          test "$HOOKED" = "15"
 
-      # ── Live ELF: hook on PIE binary (structural) ───────────
-      - name: "ELF: hook on PIE binary (structural)"
+      # ── Live ELF: hook on PIE binary ─────────────────────────
+      - name: "ELF: hook on PIE binary"
         run: |
           cat > /tmp/pie_test.c << 'EOF'
           __attribute__((noinline))
@@ -162,10 +168,15 @@ jobs:
           shellcode = $SC
           EOF
           ./target/debug/truant /tmp/pie_test -o /tmp/pie_test_out --hooks /tmp/pie_hooks.toml --no-coverage
-          echo "PASS: PIE binary rewritten with hook (structural)"
+          chmod +x /tmp/pie_test_out
+          ORIG=0; /tmp/pie_test || ORIG=$?
+          HOOKED=0; /tmp/pie_test_out || HOOKED=$?
+          echo "exit status: original $ORIG, hooked $HOOKED"
+          test "$ORIG" = "42"
+          test "$HOOKED" = "42"
 
       # ── Live ELF: hook on static binary ──────────────────────
-      - name: "ELF: hook on static binary (structural)"
+      - name: "ELF: hook on static binary"
         run: |
           cat > /tmp/static_test.c << 'EOF'
           __attribute__((noinline))
@@ -186,7 +197,12 @@ jobs:
           shellcode = $SC
           EOF
           ./target/debug/truant /tmp/static_test -o /tmp/static_test_out --hooks /tmp/static_hooks.toml --no-coverage
-          echo "PASS: static binary rewritten with hook"
+          chmod +x /tmp/static_test_out
+          ORIG=0; /tmp/static_test || ORIG=$?
+          HOOKED=0; /tmp/static_test_out || HOOKED=$?
+          echo "exit status: original $ORIG, hooked $HOOKED"
+          test "$ORIG" = "99"
+          test "$HOOKED" = "99"
 
       - name: "ELF: hook on musl-linked binary (x64 only)"
         if: matrix.name == 'x64'
@@ -202,10 +218,17 @@ jobs:
           [[hook]]
           target = "$VA"
           mode = "replace"
-          shellcode = [0x48, 0xC7, 0xC0, 0x0A, 0x00, 0x00, 0x00, 0xC3]
+          # mov qword [rdi], 10; ret -- rdi points at the saved registers and slot 0 (rax)
+          # becomes the return value of the replaced function.
+          shellcode = [0x48, 0xC7, 0x07, 0x0A, 0x00, 0x00, 0x00, 0xC3]
           EOF
           ./target/debug/truant /tmp/musl_test -o /tmp/musl_test_out --hooks /tmp/musl_hooks.toml --no-coverage
-          echo "PASS: musl binary rewritten with hook"
+          chmod +x /tmp/musl_test_out
+          ORIG=0; /tmp/musl_test || ORIG=$?
+          HOOKED=0; /tmp/musl_test_out || HOOKED=$?
+          echo "exit status: original $ORIG, hooked $HOOKED"
+          test "$ORIG" = "50"
+          test "$HOOKED" = "10"
 
       # ── Live ELF: rewrite .so ────────────────────────────────
       - name: "ELF: rewrite shared object (.so)"
@@ -216,7 +239,23 @@ jobs:
           gcc -shared -fPIC -o /tmp/so_test.so /tmp/so_test.c
           ./target/debug/truant /tmp/so_test.so -o /tmp/so_test_out.so
           file /tmp/so_test_out.so | grep -q "shared object"
-          echo "PASS: rewritten .so is still a valid shared object"
+          # ... and it still loads and computes the same thing.
+          cat > /tmp/so_main.c << 'EOF'
+          #include <dlfcn.h>
+          #include <stdio.h>
+          int main(void) {
+              void *h = dlopen("/tmp/so_test_out.so", RTLD_NOW);
+              if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+              int (*f)(int) = (int (*)(int))dlsym(h, "so_func");
+              if (!f) { fprintf(stderr, "dlsym: %s\n", dlerror()); return 2; }
+              printf("%d\n", f(5));
+              return 0;
+          }
+          EOF
+          gcc -o /tmp/so_main /tmp/so_main.c -ldl
+          OUTPUT=$(/tmp/so_main)
+          test "$OUTPUT" = "15"
+          echo "rewritten .so loads and so_func(5) = $OUTPUT"
 
   # ── macOS: live Mach-O verification (ARM64) ──────────────────
   macos-tests:
@@ -253,7 +292,7 @@ jobs:
           test "$OUTPUT" = "mac ok"
           echo "PASS: coverage-rewritten Mach-O output correct"
 
-      - name: "Mach-O: hook rewrite (structural)"
+      - name: "Mach-O: replace hook changes the return value"
         run: |
           cat > /tmp/mac_hook.c << 'EOF'
           __attribute__((noinline))
@@ -271,7 +310,13 @@ jobs:
           shellcode = [0x1F, 0x00, 0x00, 0xF9, 0xC0, 0x03, 0x5F, 0xD6]
           EOF
           ./target/debug/truant /tmp/mac_hook -o /tmp/mac_hook_out --hooks /tmp/mac_hooks.toml --no-coverage
-          echo "PASS: Mach-O binary rewritten with hook"
+          chmod +x /tmp/mac_hook_out
+          # get_val returns 42; the hook leaves 0 in the saved x0, which becomes the result.
+          ORIG=0; /tmp/mac_hook || ORIG=$?
+          HOOKED=0; /tmp/mac_hook_out || HOOKED=$?
+          echo "exit status: original $ORIG, hooked $HOOKED"
+          test "$ORIG" = "42"
+          test "$HOOKED" = "0"
 
       - name: "Mach-O: system binary corpus (LC stripping)"
         run: |
@@ -336,10 +381,16 @@ jobs:
           [[hook]]
           target = "$VA"
           mode = "replace"
-          shellcode = [0x48, 0xC7, 0xC0, 0x07, 0x00, 0x00, 0x00, 0xC3]
+          # mov qword [rcx], 7; ret -- rcx points at the saved registers and slot 0 (rax)
+          # becomes the return value of the replaced function.
+          shellcode = [0x48, 0xC7, 0x01, 0x07, 0x00, 0x00, 0x00, 0xC3]
           EOF
           ./target/debug/truant.exe /tmp/pe_hook.exe -o /tmp/pe_hook_out.exe --hooks /tmp/pe_hooks.toml --no-coverage
-          echo "PASS: PE binary rewritten with hook"
+          ORIG=0; /tmp/pe_hook.exe || ORIG=$?
+          HOOKED=0; /tmp/pe_hook_out.exe || HOOKED=$?
+          echo "exit status: original $ORIG, hooked $HOOKED"
+          test "$ORIG" = "42"
+          test "$HOOKED" = "7"
 
       - name: "PE: coverage rewrite preserves execution"
         shell: bash
@@ -419,6 +470,31 @@ jobs:
           OUTPUT=$(/tmp/pe32_heap_out.exe)
           test "$OUTPUT" = "heap ok"
           echo "PASS: PE32 heap-san rewrite + execution on Windows"
+
+  # ── Extended: the tests that need Wine and AFL++ ─────────────
+  # Best effort: package versions differ between runner images, so a failure here is
+  # reported but does not turn the workflow red. It runs everything, including the tests
+  # marked #[ignore] (PE files under Wine, a one-minute AFL++ campaign on a planted crash).
+  extended-tests:
+    runs-on: ubuntu-latest
+    name: extended-tests (Wine, AFL++)
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ musl-tools gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 wine64 afl++
+          wine64 --version || true
+          afl-fuzz -h 2>&1 | head -n 1 || true
+
+      - name: Test suite, including ignored tests
+        env:
+          WINEDEBUG: "-all"
+        run: cargo test -- --include-ignored --test-threads=1
 
   # ── Clippy + format ───────────────────────────────────────────
   lint:

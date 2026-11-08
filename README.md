@@ -400,6 +400,20 @@ Tests run on 5 CI platform/architecture combinations (plus local macOS Intel ver
 Hook E2E and corpus tests are arch-portable (x86_64 + AArch64 shellcode).
 macOS CI also instruments a corpus of 20 system binaries (/usr/bin/true through /usr/bin/top).
 
+What each CI job does:
+
+- `build`: a debug build and the unit tests on every platform, with and without default features.
+- `msrv`: the same on the minimum supported Rust version (1.88).
+- `linux-tests`: the whole test suite on x86_64 and AArch64, then live checks that rewrite real
+  programs and compare what they print and return with the originals (a system `ls`, hooks on
+  PIE, static and musl binaries, a shared object that is `dlopen`ed).
+- `macos-tests`, `windows-tests`: the unit and hook tests, live rewrites, and a hook that changes a
+  return value.
+- `extended-tests`: everything including the `#[ignore]`d tests (Wine, the AFL++ campaign), with
+  Wine and AFL++ installed. It is best effort: a failure there is reported but does not fail the
+  workflow.
+- `lint`: `cargo clippy -- -D warnings` and `cargo fmt --check`.
+
 ### Cross-compiling PE test binaries
 
 PE integration tests require MinGW cross-compilers:
