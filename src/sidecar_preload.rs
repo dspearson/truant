@@ -27,6 +27,7 @@ const SIDECAR_SOURCE: &str = r#"/* truant sidecar memory sanitiser -- LD_PRELOAD
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/shm.h>
@@ -59,10 +60,11 @@ struct ring_header {
     uint8_t  _pad2[7];
 };
 
-/* Ring buffer entry (32 bytes) */
+/* Ring buffer entry (32 bytes). seq tells the consumer that the entry is complete. */
 struct ring_entry {
     uint8_t  func_id;
-    uint8_t  _pad[7];
+    uint8_t  _pad[3];
+    uint32_t seq;         /* (uint32_t)(position + 1) once the record is published */
     uint64_t a;
     uint64_t b;
     uint64_t c;
@@ -126,25 +128,49 @@ static void *boot_alloc(size_t count, size_t size) {
     return boot_pool + off + 16;
 }
 
+/* The ring. Any number of producer threads and one consumer share it. A record has a
+ * position p in the stream and lives in entry p % RING_SIZE. head is the next position to
+ * reserve and tail the next one the consumer reads, so head - tail never exceeds RING_SIZE.
+ *
+ * A producer
+ *   1. reserves position p with a compare-and-swap on head, but only while the ring is not
+ *      full: the signed difference p - tail is below RING_SIZE, which means the consumer has
+ *      finished with the record that lived in this entry one lap earlier;
+ *   2. fills the entry in;
+ *   3. publishes it by storing (uint32_t)(p + 1) in entry.seq with release semantics.
+ * The consumer takes position p = tail only when entry.seq == (uint32_t)(p + 1) (a load with
+ * acquire semantics), copies the entry, and then stores tail = p + 1 (with release semantics).
+ * seq starts at 0, and the value a stale entry holds from the previous lap, p - RING_SIZE + 1,
+ * can never be mistaken for p + 1, so a half-written entry is never read. A consumer that
+ * ignores seq sees the same layout as before but may read an entry that is still being filled.
+ * A producer that dies between the reservation and the publication leaves the consumer waiting
+ * for that entry. */
 static void ring_write(uint8_t func_id, uint64_t a, uint64_t b, uint64_t c) {
     if (!g_header) return;
 
-    /* Claim a slot */
-    uint64_t slot = __atomic_fetch_add(&g_header->head, 1, __ATOMIC_ACQ_REL);
-
-    /* Backpressure: spin if ring is full */
-    while ((slot - __atomic_load_n(&g_header->tail, __ATOMIC_ACQUIRE)) >= RING_SIZE) {
-        /* busy wait -- sidecar thread drains quickly */
+    uint64_t pos = __atomic_load_n(&g_header->head, __ATOMIC_RELAXED);
+    unsigned spins = 0;
+    for (;;) {
+        uint64_t tail = __atomic_load_n(&g_header->tail, __ATOMIC_ACQUIRE);
+        if ((int64_t)(pos - tail) >= (int64_t)RING_SIZE) {
+            /* Full: wait for the consumer, which drains quickly; give the CPU away after a
+             * while in case it needs it. */
+            if (++spins >= 200) { sched_yield(); spins = 0; }
+            pos = __atomic_load_n(&g_header->head, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (__atomic_compare_exchange_n(&g_header->head, &pos, pos + 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            break;
+        /* Another producer was first; pos holds the new head. */
     }
 
-    uint64_t idx = slot % RING_SIZE;
-    volatile struct ring_entry *e = &g_entries[idx];
+    volatile struct ring_entry *e = &g_entries[pos % RING_SIZE];
     e->func_id = func_id;
     e->a = a;
     e->b = b;
     e->c = c;
-
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&e->seq, (uint32_t)(pos + 1), __ATOMIC_RELEASE);
 }
 
 /* Look up the real functions. dlsym may call calloc, and perhaps malloc, while it does; those
@@ -401,6 +427,7 @@ const SIDECAR_SOURCE_MACOS: &str = r#"/* truant sidecar memory sanitiser -- DYLD
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/shm.h>
@@ -433,10 +460,11 @@ struct ring_header {
     uint8_t  _pad2[7];
 };
 
-/* Ring buffer entry (32 bytes) */
+/* Ring buffer entry (32 bytes). seq tells the consumer that the entry is complete. */
 struct ring_entry {
     uint8_t  func_id;
-    uint8_t  _pad[7];
+    uint8_t  _pad[3];
+    uint32_t seq;         /* (uint32_t)(position + 1) once the record is published */
     uint64_t a;
     uint64_t b;
     uint64_t c;
@@ -499,17 +527,49 @@ static void *boot_alloc(size_t count, size_t size) {
     return boot_pool + off + 16;
 }
 
+/* The ring. Any number of producer threads and one consumer share it. A record has a
+ * position p in the stream and lives in entry p % RING_SIZE. head is the next position to
+ * reserve and tail the next one the consumer reads, so head - tail never exceeds RING_SIZE.
+ *
+ * A producer
+ *   1. reserves position p with a compare-and-swap on head, but only while the ring is not
+ *      full: the signed difference p - tail is below RING_SIZE, which means the consumer has
+ *      finished with the record that lived in this entry one lap earlier;
+ *   2. fills the entry in;
+ *   3. publishes it by storing (uint32_t)(p + 1) in entry.seq with release semantics.
+ * The consumer takes position p = tail only when entry.seq == (uint32_t)(p + 1) (a load with
+ * acquire semantics), copies the entry, and then stores tail = p + 1 (with release semantics).
+ * seq starts at 0, and the value a stale entry holds from the previous lap, p - RING_SIZE + 1,
+ * can never be mistaken for p + 1, so a half-written entry is never read. A consumer that
+ * ignores seq sees the same layout as before but may read an entry that is still being filled.
+ * A producer that dies between the reservation and the publication leaves the consumer waiting
+ * for that entry. */
 static void ring_write(uint8_t func_id, uint64_t a, uint64_t b, uint64_t c) {
     if (!g_header) return;
-    uint64_t slot = __atomic_fetch_add(&g_header->head, 1, __ATOMIC_ACQ_REL);
-    while ((slot - __atomic_load_n(&g_header->tail, __ATOMIC_ACQUIRE)) >= RING_SIZE) {}
-    uint64_t idx = slot % RING_SIZE;
-    volatile struct ring_entry *e = &g_entries[idx];
+
+    uint64_t pos = __atomic_load_n(&g_header->head, __ATOMIC_RELAXED);
+    unsigned spins = 0;
+    for (;;) {
+        uint64_t tail = __atomic_load_n(&g_header->tail, __ATOMIC_ACQUIRE);
+        if ((int64_t)(pos - tail) >= (int64_t)RING_SIZE) {
+            /* Full: wait for the consumer, which drains quickly; give the CPU away after a
+             * while in case it needs it. */
+            if (++spins >= 200) { sched_yield(); spins = 0; }
+            pos = __atomic_load_n(&g_header->head, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (__atomic_compare_exchange_n(&g_header->head, &pos, pos + 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            break;
+        /* Another producer was first; pos holds the new head. */
+    }
+
+    volatile struct ring_entry *e = &g_entries[pos % RING_SIZE];
     e->func_id = func_id;
     e->a = a;
     e->b = b;
     e->c = c;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&e->seq, (uint32_t)(pos + 1), __ATOMIC_RELEASE);
 }
 
 /* Look up the real functions. dlsym may call calloc, and perhaps malloc, while it does; those
@@ -1063,6 +1123,44 @@ int main() {
         );
     }
 
+    /// The ring does not depend on the platform, so the macOS source has the same ring as the
+    /// Linux one. The Linux copy is stress-tested with many threads in
+    /// tests/sanitiser_sidecar.rs; this keeps the other copy from drifting away from it.
+    #[test]
+    fn the_macos_source_has_the_ring_the_linux_stress_test_runs() {
+        fn part<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
+            let start = source.find(from).unwrap_or_else(|| panic!("no {from:?}"));
+            let end = source[start..]
+                .find(to)
+                .unwrap_or_else(|| panic!("no {to:?} after {from:?}"))
+                + start;
+            &source[start..end]
+        }
+        for (from, to) in [
+            ("struct ring_entry {", "};"),
+            ("/* The ring. Any number", "\n}\n"),
+        ] {
+            assert_eq!(
+                part(SIDECAR_SOURCE, from, to),
+                part(SIDECAR_SOURCE_MACOS, from, to),
+                "the macOS copy of {from:?} differs from the Linux one"
+            );
+        }
+        // A record is published only when it is complete. (A producer that published first
+        // would be read half-written only if the consumer looked in the few nanoseconds in
+        // between, which the stress tests cannot be relied on to catch.)
+        for source in [SIDECAR_SOURCE, SIDECAR_SOURCE_MACOS] {
+            let written = source.find("e->c = c;").expect("the entry is filled in");
+            let published = source
+                .find("__atomic_store_n(&e->seq")
+                .expect("the entry is published");
+            assert!(
+                written < published,
+                "an entry is published before it is complete"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------------
     // The macOS variant, executed on Linux.
     //
@@ -1071,6 +1169,10 @@ int main() {
     // fixtures from tests/fixtures against its `truant_*` entry points, by mapping malloc and
     // friends onto them with a prelude header. Only the dyld part is then left unexecuted.
     // -----------------------------------------------------------------------------
+
+    // The consumer's side of the ring, shared with tests/sanitiser_sidecar.rs.
+    #[cfg(target_os = "linux")]
+    include!("../tests/fixtures/sanitiser_ring.rs");
 
     /// Declares the macOS variant's entry points and maps the libc names onto them.
     #[cfg(target_os = "linux")]
@@ -1085,10 +1187,12 @@ void *truant_malloc(size_t);
 void truant_free(void *);
 void *truant_calloc(size_t, size_t);
 void *truant_realloc(void *, size_t);
+void *truant_memcpy(void *, const void *, size_t);
 #define malloc truant_malloc
 #define free truant_free
 #define calloc truant_calloc
 #define realloc truant_realloc
+#define memcpy truant_memcpy
 "#;
 
     #[cfg(target_os = "linux")]
@@ -1158,6 +1262,7 @@ void *truant_realloc(void *, size_t);
                 "main.c",
                 "mac_sidecar.o",
                 "-ldl",
+                "-pthread",
             ]);
             let bin = dir.join("harness");
             Some(MacosHarness { _dir: td, bin })
@@ -1171,6 +1276,26 @@ void *truant_realloc(void *, size_t);
                 .env_remove("__TRUANT_SIDECAR_SHM_ID")
                 .output()
                 .expect("harness should start")
+        }
+
+        /// Run with a ring attached and a consumer reading it, like the validator does.
+        /// Returns what the program did and the records it logged.
+        fn run_with_ring(&self, args: &[&str]) -> (std::process::Output, Vec<ring::Record>, u64) {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let ring = ring::Ring::new();
+            let finished = AtomicBool::new(false);
+            let (out, records) = std::thread::scope(|scope| {
+                let consumer = scope.spawn(|| ring::consume(&ring, &finished, false));
+                let out = std::process::Command::new(&self.bin)
+                    .args(args)
+                    .env("__TRUANT_SIDECAR_SHM_ID", ring.id().to_string())
+                    .output()
+                    .expect("harness should start");
+                finished.store(true, Ordering::Release);
+                (out, consumer.join().expect("the consumer panicked"))
+            });
+            let head = ring.head().load(Ordering::Relaxed);
+            (out, records, head)
         }
     }
 
@@ -1193,5 +1318,29 @@ void *truant_realloc(void *, size_t);
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// The macOS ring under several producer threads and a consumer reading like the
+    /// validator: every record arrives, intact and in the order its thread made it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn macos_variant_delivers_every_record_intact_and_in_order() {
+        let Some(harness) = MacosHarness::build(
+            include_str!("../tests/fixtures/sanitiser_ring_producer.c"),
+            "",
+        ) else {
+            return;
+        };
+        let (threads, calls) = (4usize, 20_000usize);
+        let (out, records, head) =
+            harness.run_with_ring(&[&threads.to_string(), &calls.to_string()]);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success() && stdout.ends_with("DONE\n"),
+            "{:?}\nstdout: {stdout}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ring::check_stress(&stdout, &records, head, threads, calls);
     }
 }

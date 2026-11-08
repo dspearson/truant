@@ -3,7 +3,8 @@
 //! It wraps the allocator and the memory functions and logs every call to a SysV shared
 //! memory ring that a validator reads. These tests build the preload library with
 //! `truant::sidecar_preload::generate_sidecar_preload_lib` and run programs under it, first
-//! without the shared memory (pass-through mode, which has to be invisible).
+//! without the shared memory (pass-through mode, which has to be invisible) and then with a
+//! ring and a consumer that reads it the way the validator does.
 
 #![cfg(all(target_os = "linux", feature = "coverage"))]
 
@@ -11,11 +12,17 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::*;
 
+// The consumer's side of the ring, shared with the unit tests of the macOS variant.
+include!("fixtures/sanitiser_ring.rs");
+use ring::{Record, Ring, check_stress, consume};
+
 const EARLY_ALLOC: &str = include_str!("fixtures/sanitiser_early_alloc.c");
+const RING_PRODUCER: &str = include_str!("fixtures/sanitiser_ring_producer.c");
 
 /// Build the sidecar library into `dir` and return its path.
 fn sidecar_lib(dir: &Path) -> PathBuf {
@@ -111,4 +118,76 @@ fn everyday_programs_behave_the_same_under_the_sidecar_library() {
             preloaded.describe()
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// The ring: a program under the library with a consumer reading the shared memory
+// ---------------------------------------------------------------------------------------
+
+/// Run `prog` with `args` under the sidecar library `lib` and a new ring that a consumer
+/// thread reads while the program runs. Returns how the program ended, the records it logged
+/// (in the order the ring delivered them), and the ring itself, for its final head.
+fn run_with_ring(
+    prog: &Path,
+    lib: &Path,
+    args: &[String],
+    slow: bool,
+) -> (Outcome, Vec<Record>, Ring) {
+    let ring = Ring::new();
+    let finished = AtomicBool::new(false);
+    let (got, records) = std::thread::scope(|scope| {
+        let consumer = scope.spawn(|| consume(&ring, &finished, slow));
+        let mut cmd = Command::new(prog);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .env("LD_PRELOAD", lib)
+            .env("__TRUANT_SIDECAR_SHM_ID", ring.id().to_string());
+        let got = run_command_with_limit(cmd, Duration::from_secs(300));
+        finished.store(true, Ordering::Release);
+        (got, consumer.join().expect("the consumer panicked"))
+    });
+    (got, records, ring)
+}
+
+// ---------------------------------------------------------------------------------------
+// C6: the ring buffer, written by many threads and read by one consumer
+// ---------------------------------------------------------------------------------------
+
+/// Run `threads` producer threads of `calls` calls each under the sidecar library, with a
+/// consumer reading the ring at the same time, and check what arrives.
+fn ring_stress(threads: usize, calls: usize, slow: bool) {
+    let dir = test_dir();
+    let lib = sidecar_lib(dir.path());
+    let prog = compile_bin_flags(
+        dir.path(),
+        "ring_producer",
+        RING_PRODUCER,
+        &["-O1", "-pthread"],
+    );
+    let args = [threads.to_string(), calls.to_string()];
+    let (got, records, ring) = run_with_ring(&prog, &lib, &args, slow);
+    assert_eq!(got.code, Some(0), "{}", got.describe());
+    let stdout = String::from_utf8_lossy(&got.stdout);
+    assert!(stdout.ends_with("DONE\n"), "{}", got.describe());
+    let head = ring.head().load(Ordering::Relaxed);
+    check_stress(&stdout, &records, head, threads, calls);
+    // The records went through the ring many times over.
+    assert!(head > ring::RING_SLOTS * 10, "the ring was hardly used");
+}
+
+#[test]
+fn many_producers_deliver_every_record_intact_and_in_order() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    ring_stress(8, 60_000, false);
+}
+
+/// The consumer stops now and then, so the ring is full and the producers wait for space.
+#[test]
+fn producers_wait_for_a_full_ring_without_overwriting_unread_records() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    ring_stress(8, 30_000, true);
 }
