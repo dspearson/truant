@@ -14,8 +14,19 @@ static void (*truant_free)(void *);
 static void *(*truant_calloc)(size_t, size_t);
 static void *(*truant_realloc)(void *, size_t);
 
+/* A fault (the sanitiser touches the guard page when it finds an error) ends the process
+ * with exit code 139, the code the other platforms' fixtures use after SIGSEGV, instead of
+ * leaving wine waiting for its debugger. */
+static LONG WINAPI on_fault(EXCEPTION_POINTERS *info)
+{
+    (void)info;
+    ExitProcess(139);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 __attribute__((constructor)) static void load_sanitiser(void)
 {
+    SetUnhandledExceptionFilter(on_fault);
     HMODULE m = LoadLibraryA(TRUANT_DLL);
     if (!m) {
         fprintf(stderr, "cannot load %s (error %lu)\n", TRUANT_DLL, GetLastError());

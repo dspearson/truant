@@ -49,6 +49,64 @@ static int raw_mprotect(void *addr, size_t len, int prot) {
     return (int)syscall(SYS_mprotect, addr, len, prot);
 }
 
+/* The user region of a block ends where the 16-byte (or larger) alignment puts it, which is
+ * up to alignment-1 bytes short of the guard page; an overflow of those last bytes would
+ * never touch the guard page. They hold a canary instead, which free and realloc check. The
+ * pattern varies with the position, so that an overflow with a repeated byte is noticed. */
+static inline unsigned char canary_byte(size_t i) {
+    return (unsigned char)(0xB7 + 29 * i);
+}
+
+/* Small formatting helpers: the sanitiser may not allocate or call printf. */
+static size_t put_str(char *buf, size_t n, size_t cap, const char *s) {
+    while (*s && n < cap) buf[n++] = *s++;
+    return n;
+}
+
+static size_t put_num(char *buf, size_t n, size_t cap, uint64_t v, unsigned base) {
+    char tmp[24];
+    int len = 0;
+    do {
+        unsigned d = (unsigned)(v % base);
+        tmp[len++] = (char)(d < 10 ? '0' + d : 'a' + (d - 10));
+        v /= base;
+    } while (v);
+    while (len && n < cap) buf[n++] = tmp[--len];
+    return n;
+}
+
+/* Say what was found, then fault the way the overflow itself would have done: by touching
+ * the block's guard page, so that every error the sanitiser finds ends in SIGSEGV. */
+static void report_overflow(const char *op, void *ptr, size_t size, size_t bad, void *guard)
+    __attribute__((noreturn));
+static void report_overflow(const char *op, void *ptr, size_t size, size_t bad, void *guard) {
+    char msg[240];
+    size_t cap = sizeof msg - 1, n = 0;
+    n = put_str(msg, n, cap, "truant heap-san: heap-buffer-overflow in ");
+    n = put_str(msg, n, cap, op);
+    n = put_str(msg, n, cap, "(0x");
+    n = put_num(msg, n, cap, (uintptr_t)ptr, 16);
+    n = put_str(msg, n, cap, "): the block has ");
+    n = put_num(msg, n, cap, size, 10);
+    n = put_str(msg, n, cap, " bytes, the byte at offset ");
+    n = put_num(msg, n, cap, size + bad, 10);
+    n = put_str(msg, n, cap, " (");
+    n = put_num(msg, n, cap, bad + 1, 10);
+    n = put_str(msg, n, cap, " past the end) was overwritten\n");
+    syscall(SYS_write, 2, msg, n);
+    *(volatile char *)guard = 0;
+    __builtin_trap(); /* only reached if a SIGSEGV handler returned */
+}
+
+/* The bytes between the end of the user region and the guard page. */
+static void check_canary(const struct heap_meta *m, void *ptr, const char *op) {
+    unsigned char *end = (unsigned char *)ptr + m->requested_size;
+    unsigned char *guard = (unsigned char *)m->mmap_base + (m->total_size - PAGE_SIZE);
+    for (size_t i = 0; end + i < guard; i++)
+        if (end[i] != canary_byte(i))
+            report_overflow(op, ptr, m->requested_size, i, guard);
+}
+
 static void *guard_alloc(size_t size, size_t alignment) {
     if (alignment < 16) alignment = 16;
     /* The mapping holds the header, the user bytes and room to align, rounded up to whole
@@ -84,6 +142,11 @@ static void *guard_alloc(size_t size, size_t alignment) {
     meta->total_size     = total;
     meta->requested_size = size;
 
+    /* Fill the gap between the user bytes and the guard page with the canary. */
+    unsigned char *end = (unsigned char *)(user_ptr + size);
+    size_t pad = (uintptr_t)base + data_pages - (uintptr_t)end;
+    for (size_t i = 0; i < pad; i++) end[i] = canary_byte(i);
+
     return (void *)user_ptr;
 }
 
@@ -94,6 +157,11 @@ static struct heap_meta *get_meta(void *ptr) {
     return m;
 }
 
+/* Make every access to the block fault from now on. */
+static void release(struct heap_meta *meta) {
+    raw_mprotect(meta->mmap_base, meta->total_size, 0);
+}
+
 void *malloc(size_t size) {
     return guard_alloc(size, 16);
 }
@@ -101,7 +169,8 @@ void *malloc(size_t size) {
 void free(void *ptr) {
     struct heap_meta *meta = get_meta(ptr);
     if (!meta) return;
-    raw_mprotect(meta->mmap_base, meta->total_size, 0);
+    check_canary(meta, ptr, "free");
+    release(meta);
 }
 
 void *calloc(size_t count, size_t size) {
@@ -119,17 +188,21 @@ void *realloc(void *ptr, size_t new_size) {
     if (!new_size) { free(ptr); return (void *)0; }
 
     struct heap_meta *meta = get_meta(ptr);
-    size_t old_size = meta ? meta->requested_size : 0;
+    size_t old_size = 0;
+    if (meta) {
+        check_canary(meta, ptr, "realloc");
+        old_size = meta->requested_size;
+    }
 
     void *new_ptr = guard_alloc(new_size, 16);
     if (!new_ptr) return (void *)0;
 
-    if (old_size > 0) {
+    if (meta) {
         size_t n = old_size < new_size ? old_size : new_size;
         const char *s = (const char *)ptr;
         char *d = (char *)new_ptr;
         for (size_t i = 0; i < n; i++) d[i] = s[i];
-        free(ptr);
+        release(meta);
     }
     return new_ptr;
 }
@@ -182,6 +255,65 @@ static void *raw_mmap(size_t len) {
                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 }
 
+/* The user region of a block ends where the 16-byte (or larger) alignment puts it, which is
+ * up to alignment-1 bytes short of the guard page; an overflow of those last bytes would
+ * never touch the guard page. They hold a canary instead, which free and realloc check. The
+ * pattern varies with the position, so that an overflow with a repeated byte is noticed. */
+static inline unsigned char canary_byte(size_t i) {
+    return (unsigned char)(0xB7 + 29 * i);
+}
+
+/* Small formatting helpers: the sanitiser may not allocate or call printf. */
+static size_t put_str(char *buf, size_t n, size_t cap, const char *s) {
+    while (*s && n < cap) buf[n++] = *s++;
+    return n;
+}
+
+static size_t put_num(char *buf, size_t n, size_t cap, uint64_t v, unsigned base) {
+    char tmp[24];
+    int len = 0;
+    do {
+        unsigned d = (unsigned)(v % base);
+        tmp[len++] = (char)(d < 10 ? '0' + d : 'a' + (d - 10));
+        v /= base;
+    } while (v);
+    while (len && n < cap) buf[n++] = tmp[--len];
+    return n;
+}
+
+/* Say what was found, then fault the way the overflow itself would have done: by touching
+ * the block's guard page, so that every error the sanitiser finds ends in SIGSEGV. */
+static void report_overflow(const char *op, void *ptr, size_t size, size_t bad, void *guard)
+    __attribute__((noreturn));
+static void report_overflow(const char *op, void *ptr, size_t size, size_t bad, void *guard) {
+    char msg[240];
+    size_t cap = sizeof msg - 1, n = 0;
+    n = put_str(msg, n, cap, "truant heap-san: heap-buffer-overflow in ");
+    n = put_str(msg, n, cap, op);
+    n = put_str(msg, n, cap, "(0x");
+    n = put_num(msg, n, cap, (uintptr_t)ptr, 16);
+    n = put_str(msg, n, cap, "): the block has ");
+    n = put_num(msg, n, cap, size, 10);
+    n = put_str(msg, n, cap, " bytes, the byte at offset ");
+    n = put_num(msg, n, cap, size + bad, 10);
+    n = put_str(msg, n, cap, " (");
+    n = put_num(msg, n, cap, bad + 1, 10);
+    n = put_str(msg, n, cap, " past the end) was overwritten\n");
+    ssize_t written = write(2, msg, n);
+    (void)written;
+    *(volatile char *)guard = 0;
+    __builtin_trap(); /* only reached if a SIGSEGV handler returned */
+}
+
+/* The bytes between the end of the user region and the guard page. */
+static void check_canary(const struct heap_meta *m, void *ptr, const char *op) {
+    unsigned char *end = (unsigned char *)ptr + m->requested_size;
+    unsigned char *guard = (unsigned char *)m->mmap_base + (m->total_size - PAGE_SIZE);
+    for (size_t i = 0; end + i < guard; i++)
+        if (end[i] != canary_byte(i))
+            report_overflow(op, ptr, m->requested_size, i, guard);
+}
+
 static void *guard_alloc(size_t size, size_t alignment) {
     if (alignment < 16) alignment = 16;
     /* The mapping holds the header, the user bytes and room to align, rounded up to whole
@@ -217,6 +349,11 @@ static void *guard_alloc(size_t size, size_t alignment) {
     meta->total_size     = total;
     meta->requested_size = size;
 
+    /* Fill the gap between the user bytes and the guard page with the canary. */
+    unsigned char *end = (unsigned char *)(user_ptr + size);
+    size_t pad = (uintptr_t)base + data_pages - (uintptr_t)end;
+    for (size_t i = 0; i < pad; i++) end[i] = canary_byte(i);
+
     return (void *)user_ptr;
 }
 
@@ -227,6 +364,11 @@ static struct heap_meta *get_meta(void *ptr) {
     return m;
 }
 
+/* Make every access to the block fault from now on. */
+static void release(struct heap_meta *meta) {
+    mprotect(meta->mmap_base, meta->total_size, PROT_NONE);
+}
+
 void *truant_malloc(size_t size) {
     return guard_alloc(size, 16);
 }
@@ -234,7 +376,8 @@ void *truant_malloc(size_t size) {
 void truant_free(void *ptr) {
     struct heap_meta *meta = get_meta(ptr);
     if (!meta) return;
-    mprotect(meta->mmap_base, meta->total_size, PROT_NONE);
+    check_canary(meta, ptr, "free");
+    release(meta);
 }
 
 void *truant_calloc(size_t count, size_t size) {
@@ -251,17 +394,21 @@ void *truant_realloc(void *ptr, size_t new_size) {
     if (!new_size) { truant_free(ptr); return (void *)0; }
 
     struct heap_meta *meta = get_meta(ptr);
-    size_t old_size = meta ? meta->requested_size : 0;
+    size_t old_size = 0;
+    if (meta) {
+        check_canary(meta, ptr, "realloc");
+        old_size = meta->requested_size;
+    }
 
     void *new_ptr = guard_alloc(new_size, 16);
     if (!new_ptr) return (void *)0;
 
-    if (old_size > 0) {
+    if (meta) {
         size_t n = old_size < new_size ? old_size : new_size;
         const char *s = (const char *)ptr;
         char *d = (char *)new_ptr;
         for (size_t i = 0; i < n; i++) d[i] = s[i];
-        truant_free(ptr);
+        release(meta);
     }
     return new_ptr;
 }
@@ -388,6 +535,65 @@ struct heap_meta {
     uint64_t requested_size;
 };
 
+/* The user region of a block ends where the 16-byte (or larger) alignment puts it, which is
+ * up to alignment-1 bytes short of the guard page; an overflow of those last bytes would
+ * never touch the guard page. They hold a canary instead, which free and realloc check. The
+ * pattern varies with the position, so that an overflow with a repeated byte is noticed. */
+static inline unsigned char canary_byte(size_t i) {
+    return (unsigned char)(0xB7 + 29 * i);
+}
+
+/* Small formatting helpers: the sanitiser may not allocate or call printf. */
+static size_t put_str(char *buf, size_t n, size_t cap, const char *s) {
+    while (*s && n < cap) buf[n++] = *s++;
+    return n;
+}
+
+static size_t put_num(char *buf, size_t n, size_t cap, uint64_t v, unsigned base) {
+    char tmp[24];
+    int len = 0;
+    do {
+        unsigned d = (unsigned)(v % base);
+        tmp[len++] = (char)(d < 10 ? '0' + d : 'a' + (d - 10));
+        v /= base;
+    } while (v);
+    while (len && n < cap) buf[n++] = tmp[--len];
+    return n;
+}
+
+/* Say what was found, then fault the way the overflow itself would have done: by touching
+ * the block's guard page, so that every error the sanitiser finds is an access violation. */
+static void report_overflow(const char *op, void *ptr, size_t size, size_t bad, void *guard)
+    __attribute__((noreturn));
+static void report_overflow(const char *op, void *ptr, size_t size, size_t bad, void *guard) {
+    char msg[240];
+    size_t cap = sizeof msg - 1, n = 0;
+    n = put_str(msg, n, cap, "truant heap-san: heap-buffer-overflow in ");
+    n = put_str(msg, n, cap, op);
+    n = put_str(msg, n, cap, "(0x");
+    n = put_num(msg, n, cap, (uintptr_t)ptr, 16);
+    n = put_str(msg, n, cap, "): the block has ");
+    n = put_num(msg, n, cap, size, 10);
+    n = put_str(msg, n, cap, " bytes, the byte at offset ");
+    n = put_num(msg, n, cap, size + bad, 10);
+    n = put_str(msg, n, cap, " (");
+    n = put_num(msg, n, cap, bad + 1, 10);
+    n = put_str(msg, n, cap, " past the end) was overwritten\n");
+    DWORD written;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)n, &written, NULL);
+    *(volatile char *)guard = 0;
+    __builtin_trap(); /* only reached if an exception handler resumed execution */
+}
+
+/* The bytes between the end of the user region and the guard page. */
+static void check_canary(const struct heap_meta *m, void *ptr, const char *op) {
+    unsigned char *end = (unsigned char *)ptr + m->requested_size;
+    unsigned char *guard = (unsigned char *)m->alloc_base + (m->total_size - PAGE_SIZE);
+    for (size_t i = 0; end + i < guard; i++)
+        if (end[i] != canary_byte(i))
+            report_overflow(op, ptr, m->requested_size, i, guard);
+}
+
 static void *guard_alloc(size_t size, size_t alignment) {
     if (alignment < 16) alignment = 16;
     /* The mapping holds the header, the user bytes and room to align, rounded up to whole
@@ -425,6 +631,11 @@ static void *guard_alloc(size_t size, size_t alignment) {
     meta->total_size     = total;
     meta->requested_size = size;
 
+    /* Fill the gap between the user bytes and the guard page with the canary. */
+    unsigned char *end = (unsigned char *)(user_ptr + size);
+    size_t pad = (uintptr_t)base + data_pages - (uintptr_t)end;
+    for (size_t i = 0; i < pad; i++) end[i] = canary_byte(i);
+
     return (void *)user_ptr;
 }
 
@@ -433,6 +644,12 @@ static struct heap_meta *get_meta(void *ptr) {
     struct heap_meta *m = (struct heap_meta *)((uintptr_t)ptr - 32);
     if (m->magic != MAGIC) return NULL;
     return m;
+}
+
+/* Make every access to the block fault from now on. */
+static void release(struct heap_meta *meta) {
+    DWORD old_prot;
+    VirtualProtect(meta->alloc_base, (SIZE_T)meta->total_size, PAGE_NOACCESS, &old_prot);
 }
 
 /* Original CRT function pointers */
@@ -463,8 +680,8 @@ __declspec(dllexport) void truant_free(void *ptr) {
         if (orig_free) orig_free(ptr);
         return;
     }
-    DWORD old_prot;
-    VirtualProtect(meta->alloc_base, (SIZE_T)meta->total_size, PAGE_NOACCESS, &old_prot);
+    check_canary(meta, ptr, "free");
+    release(meta);
 }
 
 __declspec(dllexport) void *truant_calloc(size_t count, size_t size) {
@@ -482,15 +699,19 @@ __declspec(dllexport) void *truant_realloc(void *ptr, size_t new_size) {
     if (!new_size) { truant_free(ptr); return NULL; }
 
     struct heap_meta *meta = get_meta(ptr);
-    size_t old_size = meta ? (size_t)meta->requested_size : 0;
+    size_t old_size = 0;
+    if (meta) {
+        check_canary(meta, ptr, "realloc");
+        old_size = (size_t)meta->requested_size;
+    }
 
     void *new_ptr = guard_alloc(new_size, 16);
     if (!new_ptr) return NULL;
 
-    if (old_size > 0) {
+    if (meta) {
         size_t n = old_size < new_size ? old_size : new_size;
         memcpy(new_ptr, ptr, n);
-        truant_free(ptr);
+        release(meta);
     }
     return new_ptr;
 }
@@ -873,64 +1094,77 @@ int truant_posix_memalign(void **, size_t, size_t);
             .unwrap_or(false)
     }
 
-    /// Build the macOS allocator for Linux, compile `fixture` against it and run it.
-    /// `defines` are extra `-D` options for the fixture. Returns None when gcc is missing.
+    /// A fixture compiled against the macOS allocator, ready to be run with arguments.
     #[cfg(target_os = "linux")]
-    fn run_macos_variant(fixture: &str, defines: &[&str]) -> Option<std::process::Output> {
-        if !have_tool("gcc") {
-            eprintln!("SKIP: gcc is not installed");
-            return None;
+    struct MacosHarness {
+        _dir: tempfile::TempDir,
+        bin: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl MacosHarness {
+        /// Build the macOS allocator for Linux and compile `fixture` against it. `defines`
+        /// are extra `-D` options for the fixture. Returns None when gcc is missing.
+        fn build(fixture: &str, defines: &[&str]) -> Option<MacosHarness> {
+            if !have_tool("gcc") {
+                eprintln!("SKIP: gcc is not installed");
+                return None;
+            }
+            let td = tempfile::tempdir().expect("tempdir creation should succeed");
+            let dir = td.path();
+            std::fs::write(dir.join("mac_san.c"), PRELOAD_SOURCE_MACOS).expect("write allocator");
+            std::fs::write(dir.join("prelude.h"), MACOS_HARNESS_PRELUDE).expect("write prelude");
+            std::fs::write(dir.join("fixture.c"), fixture).expect("write fixture");
+
+            let cc = |args: &[&str]| {
+                let out = std::process::Command::new("gcc")
+                    .args(args)
+                    .current_dir(dir)
+                    .output()
+                    .expect("gcc should start");
+                assert!(
+                    out.status.success(),
+                    "gcc {:?} failed:\n{}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            // The allocator itself builds without a single warning.
+            cc(&[
+                "-c",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-DTRUANT_NO_INTERPOSE",
+                "-o",
+                "mac_san.o",
+                "mac_san.c",
+            ]);
+            let mut args = vec!["-O1", "-include", "prelude.h"];
+            args.extend(defines.iter().copied());
+            args.extend(["-o", "harness", "fixture.c", "mac_san.o", "-ldl"]);
+            cc(&args);
+
+            let bin = dir.join("harness");
+            Some(MacosHarness { _dir: td, bin })
         }
-        let td = tempfile::tempdir().expect("tempdir creation should succeed");
-        let dir = td.path();
-        std::fs::write(dir.join("mac_san.c"), PRELOAD_SOURCE_MACOS).expect("write allocator");
-        std::fs::write(dir.join("prelude.h"), MACOS_HARNESS_PRELUDE).expect("write prelude");
-        std::fs::write(dir.join("fixture.c"), fixture).expect("write fixture");
 
-        let cc = |args: &[&str]| {
-            let out = std::process::Command::new("gcc")
+        fn run(&self, args: &[&str]) -> std::process::Output {
+            std::process::Command::new(&self.bin)
                 .args(args)
-                .current_dir(dir)
                 .output()
-                .expect("gcc should start");
-            assert!(
-                out.status.success(),
-                "gcc {:?} failed:\n{}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        // The allocator itself builds without a single warning.
-        cc(&[
-            "-c",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-DTRUANT_NO_INTERPOSE",
-            "-o",
-            "mac_san.o",
-            "mac_san.c",
-        ]);
-        let mut args = vec!["-O1", "-include", "prelude.h"];
-        args.extend(defines.iter().copied());
-        args.extend(["-o", "harness", "fixture.c", "mac_san.o", "-ldl"]);
-        cc(&args);
-
-        Some(
-            std::process::Command::new(dir.join("harness"))
-                .current_dir(dir)
-                .output()
-                .expect("harness should start"),
-        )
+                .expect("harness should start")
+        }
     }
 
     /// Run a fixture against the macOS variant and require it to print `OK`.
     #[cfg(target_os = "linux")]
     fn assert_macos_variant_ok(fixture: &str, defines: &[&str]) {
-        let Some(out) = run_macos_variant(fixture, defines) else {
+        let Some(harness) = MacosHarness::build(fixture, defines) else {
             return;
         };
+        let out = harness.run(&[]);
         assert!(
             out.status.success() && out.stdout.ends_with(b"OK\n"),
             "macOS variant failed: {:?}\nstdout: {}\nstderr: {}",
@@ -951,5 +1185,47 @@ int truant_posix_memalign(void **, size_t, size_t);
             include_str!("../tests/fixtures/sanitiser_huge.c"),
             &MACOS_NO_ALIGNED,
         );
+    }
+
+    /// Exit code of the canary fixture's SIGSEGV handler.
+    #[cfg(target_os = "linux")]
+    const CRASHED: i32 = 139;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn macos_variant_reports_a_one_byte_overflow_at_every_size() {
+        let Some(harness) = MacosHarness::build(
+            include_str!("../tests/fixtures/sanitiser_canary.c"),
+            &MACOS_NO_ALIGNED,
+        ) else {
+            return;
+        };
+        for size in 0..=64usize {
+            let size_arg = size.to_string();
+            for mode in ["free", "realloc"] {
+                let out = harness.run(&[&size_arg, mode, "1"]);
+                assert_eq!(
+                    out.status.code(),
+                    Some(CRASHED),
+                    "a 1-byte overflow of a {size}-byte block went unnoticed ({mode}): {:?}",
+                    out
+                );
+                if size % 16 != 0 {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        stderr.contains("heap-buffer-overflow"),
+                        "size {size} ({mode}) faulted without saying why: {stderr}"
+                    );
+                }
+            }
+            for mode in ["clean-free", "clean-realloc"] {
+                let out = harness.run(&[&size_arg, mode, "0"]);
+                assert!(
+                    out.status.success() && out.stdout == b"SURVIVED\n" && out.stderr.is_empty(),
+                    "a correct program was disturbed at size {size} ({mode}): {:?}",
+                    out
+                );
+            }
+        }
     }
 }

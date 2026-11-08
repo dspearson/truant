@@ -9,59 +9,151 @@
 
 mod common;
 
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::*;
 
 const PRELUDE: &str = include_str!("fixtures/sanitiser_win_prelude.h");
+const RUNNER: &str = include_str!("fixtures/sanitiser_win_runner.c");
 const HUGE: &str = include_str!("fixtures/sanitiser_huge.c");
+const CANARY: &str = include_str!("fixtures/sanitiser_canary.c");
 
 /// Calls the Windows DLL does not have.
 const NO_ALIGNED: [&str; 3] = ["-DNO_MEMALIGN", "-DNO_ALIGNED_ALLOC", "-DNO_POSIX_MEMALIGN"];
 
-/// Build the heap sanitiser DLL and `fixture` (compiled against it) into a temporary
-/// directory and run the program under wine. A crash under wine can leave it waiting for a
-/// debugger, so the run has a time limit. Returns None when mingw or wine is missing.
-fn run_against_dll(fixture: &str, defines: &[&str]) -> Option<Outcome> {
-    if !require_tools(&["x86_64-w64-mingw32-gcc", "wine64"]) {
-        return None;
+/// The exit code the fixtures' fault handler uses.
+const CRASHED: i32 = 139;
+
+/// A temporary directory holding the sanitiser DLL and a fixture program compiled against
+/// it. The DLL sits next to the program, so LoadLibrary finds it by name.
+struct WindowsFixture {
+    dir: tempfile::TempDir,
+}
+
+impl WindowsFixture {
+    /// Build the DLL and compile `fixture` (with `defines` as extra `-D` options) into
+    /// `prog.exe`. Returns None when mingw or wine is missing.
+    fn build(fixture: &str, defines: &[&str]) -> Option<Self> {
+        if !require_tools(&["x86_64-w64-mingw32-gcc", "wine64"]) {
+            return None;
+        }
+        let dir = test_dir();
+        let exe = dir.path().join("prog.exe");
+        let dll = truant::preload::generate_preload_dll(&exe, false)
+            .expect("the Windows heap sanitiser DLL must compile");
+        let dll_name = dll.file_name().unwrap().to_str().unwrap().to_string();
+
+        std::fs::write(dir.path().join("prelude.h"), PRELUDE).unwrap();
+        std::fs::write(dir.path().join("fixture.c"), fixture).unwrap();
+        let out = Command::new("x86_64-w64-mingw32-gcc")
+            .current_dir(dir.path())
+            .args([
+                "-O1",
+                "-Wall",
+                "-D__USE_MINGW_ANSI_STDIO=1",
+                "-include",
+                "prelude.h",
+            ])
+            .arg(format!("-DTRUANT_DLL=\"{dll_name}\""))
+            .args(defines)
+            .args(["-o", "prog.exe", "fixture.c"])
+            .output()
+            .expect("mingw gcc should start");
+        assert!(
+            out.status.success(),
+            "the fixture does not compile for Windows:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(WindowsFixture { dir })
     }
-    let dir = test_dir();
-    let exe = dir.path().join("prog.exe");
-    let dll = truant::preload::generate_preload_dll(&exe, false)
-        .expect("the Windows heap sanitiser DLL must compile");
-    let dll_name = dll.file_name().unwrap().to_str().unwrap().to_string();
 
-    std::fs::write(dir.path().join("prelude.h"), PRELUDE).unwrap();
-    std::fs::write(dir.path().join("fixture.c"), fixture).unwrap();
-    let out = Command::new("x86_64-w64-mingw32-gcc")
-        .current_dir(dir.path())
-        .args([
-            "-O1",
-            "-Wall",
-            "-D__USE_MINGW_ANSI_STDIO=1",
-            "-include",
-            "prelude.h",
-        ])
-        .arg(format!("-DTRUANT_DLL=\"{dll_name}\""))
-        .args(defines)
-        .args(["-o", "prog.exe", "fixture.c"])
-        .output()
-        .expect("mingw gcc should start");
-    assert!(
-        out.status.success(),
-        "the fixture does not compile for Windows:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
 
-    // The DLL sits next to the program, so LoadLibrary finds it by name.
-    let mut cmd = Command::new("wine64");
-    cmd.arg(&exe)
-        .current_dir(dir.path())
-        .stdin(Stdio::null())
-        .env("WINEDEBUG", "-all");
-    Some(run_command_with_limit(cmd, Duration::from_secs(90)))
+    /// Run `wine64 args...` in the directory. A crash under wine can leave it waiting for a
+    /// debugger, so the run has a time limit.
+    fn wine(&self, args: &[String]) -> Outcome {
+        let mut cmd = Command::new("wine64");
+        cmd.args(args)
+            .current_dir(self.path())
+            .stdin(Stdio::null())
+            .env("WINEDEBUG", "-all");
+        run_command_with_limit(cmd, Duration::from_secs(180))
+    }
+
+    /// Run the program once.
+    fn run(&self) -> Outcome {
+        self.wine(&["prog.exe".to_string()])
+    }
+
+    /// Run the program once for each case (arguments joined by ':') inside a single wine
+    /// session, and return what each run printed and its exit code.
+    fn run_cases(&self, cases: &[String]) -> Vec<CaseResult> {
+        let runner: PathBuf = self.path().join("runner.exe");
+        std::fs::write(self.path().join("runner.c"), RUNNER).unwrap();
+        let out = Command::new("x86_64-w64-mingw32-gcc")
+            .current_dir(self.path())
+            .args([
+                "-O1",
+                "-D__USE_MINGW_ANSI_STDIO=1",
+                "-o",
+                "runner.exe",
+                "runner.c",
+            ])
+            .output()
+            .expect("mingw gcc should start");
+        assert!(
+            out.status.success(),
+            "the runner does not compile:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(runner.exists());
+
+        let mut args = vec!["runner.exe".to_string(), "prog.exe".to_string()];
+        args.extend(cases.iter().cloned());
+        let got = self.wine(&args);
+        assert_eq!(got.code, Some(0), "{}", got.describe());
+
+        // The runner prints each program's output, then "[case] exit=<code>".
+        let text = String::from_utf8_lossy(&got.stdout).replace("\r\n", "\n");
+        let mut results = Vec::new();
+        let mut pending = String::new();
+        for line in text.lines() {
+            let finished = cases.iter().find_map(|c| {
+                let prefix = format!("[{c}] exit=");
+                line.strip_prefix(&prefix)
+                    .and_then(|code| code.trim().parse::<u32>().ok())
+                    .map(|code| (c.clone(), code))
+            });
+            match finished {
+                Some((case, code)) => results.push(CaseResult {
+                    case,
+                    code: code as i32,
+                    output: std::mem::take(&mut pending),
+                }),
+                None => {
+                    pending.push_str(line);
+                    pending.push('\n');
+                }
+            }
+        }
+        assert_eq!(
+            results.len(),
+            cases.len(),
+            "the runner lost some cases:\n{text}"
+        );
+        results
+    }
+}
+
+/// What one run of the program inside the runner did.
+struct CaseResult {
+    case: String,
+    code: i32,
+    output: String,
 }
 
 /// Require the program to have printed `OK` as its last line and exited with 0.
@@ -77,7 +169,52 @@ fn assert_ok(got: &Outcome) {
 
 #[test]
 fn windows_huge_requests_fail_with_enomem() {
-    if let Some(got) = run_against_dll(HUGE, &NO_ALIGNED) {
-        assert_ok(&got);
+    if let Some(fixture) = WindowsFixture::build(HUGE, &NO_ALIGNED) {
+        assert_ok(&fixture.run());
+    }
+}
+
+#[test]
+fn windows_reports_a_one_byte_overflow_at_every_size() {
+    let Some(fixture) = WindowsFixture::build(CANARY, &[]) else {
+        return;
+    };
+    let mut cases = Vec::new();
+    for size in 0..=64usize {
+        for mode in ["free", "realloc"] {
+            cases.push(format!("{size}:{mode}:1"));
+        }
+        for mode in ["clean-free", "clean-realloc"] {
+            cases.push(format!("{size}:{mode}:0"));
+        }
+    }
+    for r in fixture.run_cases(&cases) {
+        let mut parts = r.case.split(':');
+        let size: usize = parts.next().unwrap().parse().unwrap();
+        let mode = parts.next().unwrap();
+        if mode.starts_with("clean") {
+            assert!(
+                r.code == 0 && r.output == "SURVIVED\n",
+                "a correct program was disturbed [{}]: exit {} output {:?}",
+                r.case,
+                r.code,
+                r.output
+            );
+        } else {
+            assert_eq!(
+                r.code, CRASHED,
+                "a 1-byte overflow went unnoticed [{}]: {:?}",
+                r.case, r.output
+            );
+            // A block that does not end on a 16-byte boundary ends in the canary padding.
+            if size & 15 != 0 {
+                assert!(
+                    r.output.contains("heap-buffer-overflow"),
+                    "faulted without saying why [{}]: {:?}",
+                    r.case,
+                    r.output
+                );
+            }
+        }
     }
 }
