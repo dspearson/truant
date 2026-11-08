@@ -33,5 +33,20 @@ name = "fuzz_pe_disasm"
 path = "fuzz_targets/fuzz_pe_disasm.rs"
 doc = false
 
+[[bin]]
+name = "fuzz_elf_patch"
+path = "fuzz_targets/fuzz_elf_patch.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pe_patch"
+path = "fuzz_targets/fuzz_pe_patch.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_macho_patch"
+path = "fuzz_targets/fuzz_macho_patch.rs"
+doc = false
+
 [workspace]
 members = ["."]

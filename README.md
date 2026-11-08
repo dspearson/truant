@@ -385,6 +385,23 @@ Tests that need a tool that is not installed (g++, musl-gcc, MinGW, Wine, AFL++,
 print `SKIP` and pass. The AFL++ campaign that looks for a planted crash (about a minute) and the
 Wine runtime tests are `#[ignore]`d: run them with `cargo test -- --ignored`.
 
+### Fuzzing truant itself
+
+`fuzz/` holds [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets: the parsers
+(`fuzz_elf_parse`, `fuzz_pe_parse`, `fuzz_macho_parse`, `fuzz_pe_disasm`) and, for each format, the
+whole rewrite on arbitrary bytes through `truant::rewrite_bytes` (`fuzz_elf_patch`,
+`fuzz_pe_patch`, `fuzz_macho_patch`; the last byte of the input chooses options such as the
+forkserver and persistent mode). Whatever the input, the answer must be a result or an error,
+never a panic.
+
+```sh
+cd fuzz
+cargo +nightly fuzz run fuzz_elf_patch corpus/fuzz_elf_patch seeds/elf
+```
+
+`fuzz/seeds/` is the starting corpus. `cargo test --test rewrite_bytes_e2e` also damages real
+programs at random for a bounded time (`TRUANT_SMOKE_ITERATIONS=40000` makes that run much longer).
+
 ### CI matrix
 
 Tests run on 5 CI platform/architecture combinations (plus local macOS Intel verification):
