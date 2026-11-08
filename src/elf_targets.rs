@@ -414,7 +414,14 @@ fn parse_eh_frame(sec: &[u8], sec_va: u64, image: &dyn ImageView, out: &mut Unwi
                 .entry(cie_pos)
                 .or_insert_with(|| cie_at(sec, cie_pos).and_then(parse_cie));
             if let Some(cie) = cie {
-                parse_fde(&sec[body..end], sec_va + body as u64, cie, image, out);
+                // A hostile section address may sit at the very top of memory.
+                parse_fde(
+                    &sec[body..end],
+                    sec_va.wrapping_add(body as u64),
+                    cie,
+                    image,
+                    out,
+                );
             }
         }
         pos = end;
@@ -578,9 +585,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn eh_frame_functions_and_landing_pads_are_extracted() {
-        // One CIE ("zPLR"-less "zR": FDE encoding pcrel|sdata4) and one FDE with no LSDA.
+    /// An .eh_frame section placed at `sec_va`: one CIE ("zR": FDE encoding pcrel|sdata4) and one
+    /// FDE with no LSDA, for a function at 0x401000 that is 0x40 bytes long.
+    fn sample_eh_frame(sec_va: u64) -> Vec<u8> {
         let mut sec = Vec::new();
         // CIE
         let cie_body: Vec<u8> = {
@@ -603,9 +610,8 @@ mod tests {
         // FDE for a function at 0x401000, 0x40 bytes long. The pc_begin field is at
         // section offset sec.len() + 4 (length) + 4 (cie pointer).
         let fde_start = sec.len();
-        let sec_va = 0x402000u64;
-        let field_va = sec_va + fde_start as u64 + 8;
-        let pc_rel = (0x401000i64 - field_va as i64) as i32;
+        let field_va = sec_va.wrapping_add(fde_start as u64 + 8);
+        let pc_rel = (0x401000i64.wrapping_sub(field_va as i64)) as i32;
         let mut fde = Vec::new();
         fde.extend_from_slice(&((fde_start + 4) as u32).to_le_bytes()); // distance back to the CIE
         fde.extend_from_slice(&pc_rel.to_le_bytes());
@@ -617,7 +623,13 @@ mod tests {
         sec.extend_from_slice(&(fde.len() as u32).to_le_bytes());
         sec.extend_from_slice(&fde);
         sec.extend_from_slice(&0u32.to_le_bytes()); // terminator
+        sec
+    }
 
+    #[test]
+    fn eh_frame_functions_and_landing_pads_are_extracted() {
+        let sec_va = 0x402000u64;
+        let sec = sample_eh_frame(sec_va);
         let image = Flat {
             base: 0,
             bytes: Vec::new(),
@@ -626,6 +638,22 @@ mod tests {
         parse_eh_frame(&sec, sec_va, &image, &mut out);
         assert_eq!(out.functions, vec![(0x401000, 0x401040)]);
         assert!(out.landing_pads.is_empty());
+    }
+
+    #[test]
+    fn eh_frame_at_the_top_of_the_address_space_does_not_overflow() {
+        // A damaged section header can claim any address; adding the record offset to it
+        // used to overflow (a panic in debug builds).
+        let image = Flat {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        for sec_va in [u64::MAX, u64::MAX - 3, u64::MAX - 40, 1 << 63] {
+            let sec = sample_eh_frame(sec_va);
+            let mut out = UnwindInfo::default();
+            parse_eh_frame(&sec, sec_va, &image, &mut out);
+            assert_eq!(out.functions.len(), 1, "sec_va={sec_va:#x}");
+        }
     }
 
     #[test]
