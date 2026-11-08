@@ -453,3 +453,38 @@ fn a_text_section_that_leaves_the_file_is_refused_not_sliced() {
         }
     }
 }
+
+/// A PLT stub is executable, so the persistent-mode entry accepted it as a place to patch and
+/// then took its offset relative to `.text`, which comes after the PLT: an underflow. It must
+/// be refused with a reason. (The fuzzer found it with a section header that put a PLT-like
+/// section at address 0; fuzz/regressions/elf/persistent_address_below_text.bin.)
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_persistent_address_in_the_plt_is_refused() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let built = compile_bin_flags(dir.path(), "plt", PROGRAM, &["-O1", "-no-pie"]);
+    let data = std::fs::read(&built).unwrap();
+    let context = truant::elf::ElfContext::parse(&data).unwrap();
+    let plt = context
+        .plt_ranges
+        .first()
+        .expect("a dynamic program has a PLT");
+
+    for addr in [plt.va, plt.va + 0x10] {
+        let mut config = memory_config(Path::new("/x"));
+        config.persistent_addr = Some(addr);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            truant::rewrite_bytes(data.clone(), &config)
+        }));
+        let err = outcome
+            .unwrap_or_else(|_| panic!("persistent address {addr:#x} in the PLT: rewrite panicked"))
+            .expect_err("a PLT stub is not a function to run in a loop");
+        assert!(
+            format!("{err:#}").contains("not in the .text section"),
+            "{addr:#x}: {err:#}"
+        );
+    }
+}

@@ -1059,6 +1059,15 @@ fn persistent_window(
                 .as_any()
                 .downcast_ref::<ElfBinaryContext>()
                 .ok_or_else(|| anyhow::anyhow!("expected an ELF context"))?;
+            // A PLT stub is an executable address too, but not a function to run in a loop.
+            let text = &elf.inner().text;
+            if addr < text.va || addr - text.va >= text.size {
+                anyhow::bail!(
+                    "address 0x{addr:x} is not in the .text section (0x{:x}..0x{:x})",
+                    text.va,
+                    text.va.saturating_add(text.size)
+                );
+            }
             disasm::extract_displaced_bytes(data, elf.inner(), addr, min)?.1
         }
         BinaryFormat::Pe => {

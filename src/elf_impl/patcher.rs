@@ -711,7 +711,15 @@ pub fn patch(
     // Patch persistent_addr with branch to wrapper.
     if let Some((_, wrapper_va, p_addr, displaced_len)) = persistent_wrapper {
         let text = &ctx.text;
-        let file_offset = (p_addr - text.va) as usize + text.offset as usize;
+        // The entry must be in .text (the checks in `rewrite` say so with a message; this keeps
+        // a direct caller of `patch` from underflowing on a PLT or other address).
+        let file_offset = p_addr
+            .checked_sub(text.va)
+            .and_then(|o| o.checked_add(text.offset))
+            .and_then(|o| usize::try_from(o).ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!("persistent entry at 0x{p_addr:x} is not in the .text section")
+            })?;
 
         if is_aarch64 {
             // ARM64: encode B imm26 (4 bytes)
