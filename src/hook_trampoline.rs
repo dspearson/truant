@@ -36,7 +36,21 @@ pub enum TargetAbi {
 
 /// Size of the x86_64 RegContext struct in bytes.
 /// 16 GPRs (rax..r15) + rip + rflags = 18 * 8 = 144.
-const REG_CONTEXT_SIZE: u64 = 144;
+///
+/// `include/truant_regctx.h` (`TRUANT_X64_SIZE`) describes the same struct for handler
+/// authors; `tests/hook_regctx_header.rs` compiles the header and checks every size and
+/// offset against the constants in this module.
+pub const REG_CONTEXT_SIZE: u64 = 144;
+
+/// Byte offset of the `rip` field of the x86_64 RegContext: the hooked address.
+pub const REG_CONTEXT_RIP: i32 = 128;
+
+/// Byte offset of the `rflags` field of the x86_64 RegContext.
+pub const REG_CONTEXT_RFLAGS: i32 = 136;
+
+/// Size of the PE32 (x86) RegContext struct in bytes: the `pushad` frame (8 registers)
+/// plus eip and eflags.
+pub const REG_CONTEXT_SIZE_PE32: u64 = 40;
 
 /// Size of the XMM save area: 16 registers × 16 bytes = 256 bytes.
 const XMM_SAVE_SIZE: u32 = 256;
@@ -884,22 +898,22 @@ fn emit_save_regs(code: &mut Vec<u8>, target_va: u64, windows_abi: bool) {
     emit_mov_to_rsp_off(code, 0x4C, 0x89, 0x34, 112); // r14 -> +112
     emit_mov_to_rsp_off(code, 0x4C, 0x89, 0x3C, 120); // r15 -> +120
 
-    // Store target_va at [rsp+128] (rip field, immutable info for the hook).
+    // Store target_va in the rip field (information for the hook; never loaded back).
     // mov rax, imm64    ; 48 B8 <imm64>
     code.extend_from_slice(&[0x48, 0xB8]);
     code.extend_from_slice(&target_va.to_le_bytes());
-    // mov [rsp+128], rax ; 48 89 84 24 80 00 00 00
+    // mov [rsp+REG_CONTEXT_RIP], rax ; 48 89 84 24 <disp32>
     code.extend_from_slice(&[0x48, 0x89, 0x84, 0x24]);
-    code.extend_from_slice(&128i32.to_le_bytes());
+    code.extend_from_slice(&REG_CONTEXT_RIP.to_le_bytes());
 
-    // Save rflags via pushfq/pop rax/mov [rsp+136], rax.
+    // Save rflags via pushfq/pop rax/mov [rsp+REG_CONTEXT_RFLAGS], rax.
     // pushfq    ; 9C
     code.push(0x9C);
     // pop rax   ; 58
     code.push(0x58);
-    // mov [rsp+136], rax  ; 48 89 84 24 88 00 00 00
+    // mov [rsp+REG_CONTEXT_RFLAGS], rax  ; 48 89 84 24 <disp32>
     code.extend_from_slice(&[0x48, 0x89, 0x84, 0x24]);
-    code.extend_from_slice(&136i32.to_le_bytes());
+    code.extend_from_slice(&REG_CONTEXT_RFLAGS.to_le_bytes());
 }
 
 /// Emit `mov [rsp+offset], reg` using SIB byte addressing.
@@ -933,9 +947,9 @@ fn emit_mov_to_rsp_off(code: &mut Vec<u8>, rex: u8, opcode: u8, modrm_reg_nibble
 /// Emit the restore-all-registers block from RegContext at [rsp].
 fn emit_restore_regs(code: &mut Vec<u8>) {
     // Restore rflags first (before clobbering rax).
-    // mov rax, [rsp+136]  ; 48 8B 84 24 88 00 00 00
+    // mov rax, [rsp+REG_CONTEXT_RFLAGS]  ; 48 8B 84 24 <disp32>
     code.extend_from_slice(&[0x48, 0x8B, 0x84, 0x24]);
-    code.extend_from_slice(&136i32.to_le_bytes());
+    code.extend_from_slice(&REG_CONTEXT_RFLAGS.to_le_bytes());
     // push rax ; 50
     code.push(0x50);
     // popfq   ; 9D
@@ -1078,7 +1092,10 @@ fn emit_hook_call(
 }
 
 /// Map an x86_64 register name to its byte offset in the RegContext struct.
-fn reg_context_offset_x86_64(reg: &str) -> Result<i32> {
+///
+/// Public so that the test that compiles `include/truant_regctx.h` can compare the C
+/// struct with what the trampolines really use.
+pub fn reg_context_offset_x86_64(reg: &str) -> Result<i32> {
     match reg {
         "rax" => Ok(0),
         "rbx" => Ok(8),
@@ -1741,7 +1758,7 @@ fn relocate_instructions_pe32_then_continue(
 ///   edx=+20, ecx=+24, eax=+28, eip=+32, eflags=+36
 ///
 /// This mirrors the pushad order (eax first pushed = highest offset).
-fn reg_context_offset_pe32(reg: &str) -> Result<i32> {
+pub fn reg_context_offset_pe32(reg: &str) -> Result<i32> {
     match reg {
         "edi" => Ok(0),
         "esi" => Ok(4),
@@ -2702,12 +2719,27 @@ mod tests {
         assert_eq!(code.len(), 8);
     }
 
+    /// The number in `#define NAME <number>` in include/truant_regctx.h.
+    fn header_define(name: &str) -> i64 {
+        const HEADER: &str = include_str!("../include/truant_regctx.h");
+        HEADER
+            .lines()
+            .find_map(|line| {
+                let mut words = line.split_whitespace();
+                if words.next() == Some("#define") && words.next() == Some(name) {
+                    words.next()?.parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| panic!("{name} is not defined as a number in truant_regctx.h"))
+    }
+
     /// Exhaustive verification that Rust reg_context_offset_x86_64 matches
     /// the C header (include/truant_regctx.h) TRUANT_X64_* constants.
     /// If either side changes without the other, this test fails.
     #[test]
     fn test_reg_context_abi_x86_64() {
-        // These constants must match TRUANT_X64_* in truant_regctx.h
         const EXPECTED: &[(&str, i32)] = &[
             ("rax", 0),
             ("rbx", 8),
@@ -2727,15 +2759,26 @@ mod tests {
             ("r15", 120),
         ];
         for &(name, offset) in EXPECTED {
+            let rust = reg_context_offset_x86_64(name).unwrap();
+            let header = header_define(&format!("TRUANT_X64_{}", name.to_uppercase()));
+            assert_eq!(rust, offset, "x86_64 offset of {name}");
             assert_eq!(
-                reg_context_offset_x86_64(name).unwrap(),
-                offset,
-                "x86_64 RegContext offset mismatch for {name}: Rust says {}, header says {offset}",
-                reg_context_offset_x86_64(name).unwrap(),
+                header, rust as i64,
+                "x86_64 RegContext offset mismatch for {name}: Rust says {rust}, header says {header}"
             );
         }
-        // Total size = last offset + 8 = 128 (TRUANT_X64_SIZE)
-        assert_eq!(EXPECTED.last().unwrap().1 + 8, 128);
+        // rip and rflags follow the sixteen registers; the struct is 18 * 8 = 144 bytes
+        // (the header used to describe a 128-byte struct without them).
+        assert_eq!(REG_CONTEXT_RIP, EXPECTED.last().unwrap().1 + 8);
+        assert_eq!(REG_CONTEXT_RFLAGS, REG_CONTEXT_RIP + 8);
+        assert_eq!(REG_CONTEXT_SIZE, REG_CONTEXT_RFLAGS as u64 + 8);
+        assert_eq!(REG_CONTEXT_SIZE, 144);
+        assert_eq!(header_define("TRUANT_X64_RIP"), REG_CONTEXT_RIP as i64);
+        assert_eq!(
+            header_define("TRUANT_X64_RFLAGS"),
+            REG_CONTEXT_RFLAGS as i64
+        );
+        assert_eq!(header_define("TRUANT_X64_SIZE"), REG_CONTEXT_SIZE as i64);
         // Reject unknown registers
         assert!(reg_context_offset_x86_64("x0").is_err());
         assert!(reg_context_offset_x86_64("eax").is_err());
@@ -3466,14 +3509,20 @@ mod tests {
             ("eflags", 36),
         ];
         for &(name, offset) in EXPECTED {
+            let rust = reg_context_offset_pe32(name).unwrap();
+            let header = header_define(&format!("TRUANT_X86_{}", name.to_uppercase()));
+            assert_eq!(rust, offset, "PE32 offset of {name}");
             assert_eq!(
-                reg_context_offset_pe32(name).unwrap(),
-                offset,
-                "PE32 RegContext offset mismatch for {name}",
+                header, rust as i64,
+                "PE32 RegContext offset mismatch for {name}: Rust says {rust}, header says {header}"
             );
         }
         // Total size = last offset + 4 = 40 (TRUANT_X86_SIZE)
-        assert_eq!(EXPECTED.last().unwrap().1 + 4, 40);
+        assert_eq!(EXPECTED.last().unwrap().1 as u64 + 4, REG_CONTEXT_SIZE_PE32);
+        assert_eq!(
+            header_define("TRUANT_X86_SIZE"),
+            REG_CONTEXT_SIZE_PE32 as i64
+        );
         assert!(reg_context_offset_pe32("rax").is_err());
     }
 
