@@ -519,6 +519,18 @@ pub fn patch(
         }
     }
 
+    // --- Where the PT_LOAD entry for the new segment goes ---
+    let phdr_strategy = choose_phdr_strategy(ctx, data.len() as u64);
+    // If the table has to move, its new home is the end of the new segment.
+    let relocated_phdr_va = if phdr_strategy == PhdrStrategy::Relocate {
+        current_va = align_up(current_va, 8);
+        let va = current_va;
+        current_va += (u64::from(ctx.e_phnum) + 1) * ctx.phdr_entry_size;
+        Some(va)
+    } else {
+        None
+    };
+
     let segment_end_va = current_va;
     let segment_size = segment_end_va - segment_va;
 
@@ -769,50 +781,54 @@ pub fn patch(
     data.extend(std::iter::repeat_n(0u8, padding));
     let file_end = data.len() as u64;
 
-    // Add a PT_LOAD program header for our new segment.
-    // Prefer converting an existing PT_NOTE (non-destructive). If none exists,
-    // append a new phdr entry at the end of the program header table.
-    if let Some(ref note) = ctx.note_segment {
-        patch_phdr_note_to_load(
-            &mut data,
-            note.phdr_offset,
-            segment_va,
-            file_end,
-            segment_size,
-        )?;
-    } else {
-        // Append a new program header entry after the existing table.
-        let new_phdr_offset = ctx.e_phoff + (ctx.e_phnum as u64) * ctx.phdr_entry_size;
-        let phdr_end = new_phdr_offset + ctx.phdr_entry_size;
-
-        // Check there's space (must not overlap with section data).
-        if phdr_end as usize > data.len() {
-            bail!(
-                "cannot append program header: offset 0x{:x} extends beyond file (0x{:x} bytes)",
-                phdr_end,
-                data.len(),
+    // Add a PT_LOAD program header for our new segment. See `choose_phdr_strategy`.
+    match phdr_strategy {
+        PhdrStrategy::Convert(ref entry) => {
+            patch_phdr_note_to_load(
+                &mut data,
+                entry.phdr_offset,
+                segment_va,
+                file_end,
+                segment_size,
+            )?;
+        }
+        PhdrStrategy::AppendInPlace => {
+            let new_phdr_offset = ctx.e_phoff + (ctx.e_phnum as u64) * ctx.phdr_entry_size;
+            patch_phdr_note_to_load(
+                &mut data,
+                new_phdr_offset,
+                segment_va,
+                file_end,
+                segment_size,
+            )?;
+            let new_phnum = ctx.e_phnum + 1;
+            // e_phnum is at offset 56 of the ELF64 header.
+            data[56..58].copy_from_slice(&new_phnum.to_le_bytes());
+            // PT_PHDR describes the table, which just grew by one entry.
+            if let Some(off) = ctx.pt_phdr_offset {
+                let off = off as usize;
+                let size = u64::from(new_phnum) * ctx.phdr_entry_size;
+                data[off + 32..off + 40].copy_from_slice(&size.to_le_bytes());
+                data[off + 40..off + 48].copy_from_slice(&size.to_le_bytes());
+            }
+            tracing::info!(
+                "appended a PT_LOAD program header in unused space (e_phnum {} → {})",
+                ctx.e_phnum,
+                new_phnum
             );
         }
-
-        // Write the new PT_LOAD entry.
-        patch_phdr_note_to_load(
-            &mut data,
-            new_phdr_offset,
-            segment_va,
-            file_end,
-            segment_size,
-        )?;
-
-        // Increment e_phnum in the ELF header (offset 56 in ELF64).
-        let phnum_offset = 56usize;
-        let new_phnum = ctx.e_phnum + 1;
-        data[phnum_offset..phnum_offset + 2].copy_from_slice(&new_phnum.to_le_bytes());
-
-        tracing::info!(
-            "appended new PT_LOAD program header (e_phnum {} → {})",
-            ctx.e_phnum,
-            new_phnum,
-        );
+        PhdrStrategy::Relocate => {
+            let table_va = relocated_phdr_va.expect("reserved when relocating");
+            relocate_phdr_table(
+                &mut data,
+                &mut segment_data,
+                ctx,
+                table_va,
+                segment_va,
+                file_end,
+                segment_size,
+            )?;
+        }
     }
 
     // Redirect entry point to our init code (skip in no-coverage mode).
@@ -944,6 +960,109 @@ pub fn patch(
         hook_data_va,
         toggle_data_va,
     })
+}
+
+/// How the program header entry for the new segment is obtained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PhdrStrategy {
+    /// Repurpose an entry that is not needed: `PT_NOTE`, else `PT_GNU_PROPERTY`/`PT_NULL`.
+    Convert(crate::elf::NoteSegment),
+    /// Add an entry after the table, in bytes that nothing else uses.
+    AppendInPlace,
+    /// Copy the table to the end of the new segment, with the new entry, and point the
+    /// ELF header (and `PT_PHDR`) at it.
+    Relocate,
+}
+
+/// Pick the least intrusive way to get a program header entry.
+///
+/// A spare entry costs nothing. Appending in place is only safe when the bytes after the
+/// table are provably unused: in a typical dynamic executable `.interp` starts right after
+/// the table, and growing the table would overwrite it. Otherwise the table moves.
+fn choose_phdr_strategy(ctx: &ElfContext, file_len: u64) -> PhdrStrategy {
+    if let Some(note) = &ctx.note_segment {
+        return PhdrStrategy::Convert(note.clone());
+    }
+    if let Some(spare) = &ctx.spare_phdr {
+        return PhdrStrategy::Convert(spare.clone());
+    }
+    let table_end = ctx
+        .e_phoff
+        .saturating_add(u64::from(ctx.e_phnum) * ctx.phdr_entry_size);
+    let new_end = table_end.saturating_add(ctx.phdr_entry_size);
+    let provably_free = !ctx.occupied_file_ranges.is_empty()
+        && new_end <= file_len
+        && !ctx
+            .occupied_file_ranges
+            .iter()
+            .any(|&(start, end)| start < new_end && table_end < end);
+    if provably_free {
+        PhdrStrategy::AppendInPlace
+    } else {
+        PhdrStrategy::Relocate
+    }
+}
+
+/// Move the program header table into the new segment (at `table_va`, near its end), add
+/// the `PT_LOAD` entry for the segment itself, and update `e_phoff`, `e_phnum` and
+/// `PT_PHDR`. The kernel finds the table through the segment that contains `e_phoff`.
+fn relocate_phdr_table(
+    data: &mut [u8],
+    segment_data: &mut [u8],
+    ctx: &ElfContext,
+    table_va: u64,
+    segment_va: u64,
+    segment_file_offset: u64,
+    segment_size: u64,
+) -> Result<()> {
+    let count = ctx.e_phnum as usize;
+    let entry = ctx.phdr_entry_size as usize;
+    let old_start = ctx.e_phoff as usize;
+    let Some(old_table) = old_start
+        .checked_add(count * entry)
+        .and_then(|end| data.get(old_start..end))
+    else {
+        bail!("the program header table lies outside the file");
+    };
+
+    let in_segment = (table_va - segment_va) as usize;
+    let new_len = (count + 1) * entry;
+    let Some(dest) = segment_data.get_mut(in_segment..in_segment + new_len) else {
+        bail!("no room reserved for the relocated program header table");
+    };
+    dest[..count * entry].copy_from_slice(old_table);
+
+    // The new PT_LOAD entry goes last.
+    patch_phdr_note_to_load(
+        dest,
+        (count * entry) as u64,
+        segment_va,
+        segment_file_offset,
+        segment_size,
+    )?;
+
+    // PT_PHDR must describe the table where it now lives.
+    let table_file_offset = segment_file_offset + in_segment as u64;
+    if let Some(old_off) = ctx.pt_phdr_offset {
+        let off = (old_off - ctx.e_phoff) as usize;
+        let table_size = new_len as u64;
+        dest[off + 8..off + 16].copy_from_slice(&table_file_offset.to_le_bytes());
+        dest[off + 16..off + 24].copy_from_slice(&table_va.to_le_bytes());
+        dest[off + 24..off + 32].copy_from_slice(&table_va.to_le_bytes());
+        dest[off + 32..off + 40].copy_from_slice(&table_size.to_le_bytes());
+        dest[off + 40..off + 48].copy_from_slice(&table_size.to_le_bytes());
+    }
+
+    // ELF header: e_phoff at 0x20, e_phnum at 0x38.
+    data[0x20..0x28].copy_from_slice(&table_file_offset.to_le_bytes());
+    data[0x38..0x3a].copy_from_slice(&((count + 1) as u16).to_le_bytes());
+    tracing::warn!(
+        "no spare program header entry and no free space after the table: moved it to \
+         0x{table_va:x} (e_phnum {} → {}). The output needs Linux 5.18 or later to run.",
+        count,
+        count + 1
+    );
+    Ok(())
 }
 
 /// Clear the BTI bit from any GNU_PROPERTY AArch64 feature note.

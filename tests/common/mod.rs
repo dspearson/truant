@@ -11,9 +11,12 @@ use std::process::Command;
 use truant::{RewriteConfig, rewrite};
 
 mod behaviour;
+mod elf_builder;
 // Not every test crate that includes `common` uses these helpers.
 #[allow(unused_imports)]
 pub use behaviour::*;
+#[allow(unused_imports)]
+pub use elf_builder::*;
 
 /// Create a temporary directory for a test. The directory is automatically
 /// removed when the returned `TempDir` is dropped. Callers must keep the

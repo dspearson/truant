@@ -450,7 +450,7 @@ pub fn rewrite(config: &RewriteConfig) -> error::Result<RewriteResult> {
     if let Some(elf_ctx) = ctx.as_any().downcast_ref::<ElfBinaryContext>()
         && elf_ctx.inner().note_segment.is_none()
     {
-        tracing::info!("no PT_NOTE segment — will append new program header entry");
+        tracing::info!("no PT_NOTE segment — will reuse a spare program header entry or add one");
     }
 
     // Create architecture-specific disassembler

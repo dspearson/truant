@@ -4,6 +4,13 @@ use anyhow::{Context, Result, bail};
 use goblin::elf::reloc::reloc64;
 use goblin::elf::{Elf, program_header, section_header};
 
+/// `PT_GNU_PROPERTY` program header type (not defined by goblin).
+const PT_GNU_PROPERTY: u32 = 0x6474_e553;
+
+/// Size of an ELF64 program header entry. The kernel refuses to run a binary with any
+/// other `e_phentsize`, and the rewrite sizes and moves the table by this value.
+const ELF64_PHDR_SIZE: u16 = 56;
+
 /// Information about the .text section.
 #[derive(Debug, Clone)]
 pub struct TextSection {
@@ -16,7 +23,7 @@ pub struct TextSection {
 }
 
 /// Information about a PT_NOTE segment that can be converted to PT_LOAD.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteSegment {
     /// Index into the program header table
     pub phdr_index: usize,
@@ -111,6 +118,17 @@ pub struct ElfContext {
     pub e_phoff: u64,
     /// Number of program header entries (e_phnum)
     pub e_phnum: u16,
+    /// ELF `e_type` (`ET_EXEC` or `ET_DYN`).
+    pub e_type: u16,
+    /// A program header entry that can be repurposed for the new segment when there is no
+    /// `PT_NOTE`: a `PT_GNU_PROPERTY` or a `PT_NULL` entry.
+    pub spare_phdr: Option<NoteSegment>,
+    /// File offset of the `PT_PHDR` entry, which describes the program header table itself.
+    pub pt_phdr_offset: Option<u64>,
+    /// File ranges `[start, end)` that hold data: the ELF header, the section header table,
+    /// every section with contents and every non-`PT_LOAD` segment. Empty when the file has
+    /// no section headers, in which case unused space cannot be proven.
+    pub occupied_file_ranges: Vec<(u64, u64)>,
 }
 
 impl ElfContext {
@@ -120,6 +138,23 @@ impl ElfContext {
 
         if !elf.is_64 {
             bail!("only 64-bit ELF binaries are supported");
+        }
+        if !matches!(
+            elf.header.e_type,
+            goblin::elf::header::ET_EXEC | goblin::elf::header::ET_DYN
+        ) {
+            bail!(
+                "unsupported ELF type {}: only executables and shared objects can be rewritten \
+                 (not relocatable objects or core files)",
+                elf.header.e_type
+            );
+        }
+        if elf.header.e_phentsize != ELF64_PHDR_SIZE {
+            bail!(
+                "unsupported program header entry size {} (expected {})",
+                elf.header.e_phentsize,
+                ELF64_PHDR_SIZE
+            );
         }
 
         // Find .text section
@@ -199,6 +234,66 @@ impl ElfContext {
         // Program header entry size
         let phdr_entry_size = elf.header.e_phentsize as u64;
 
+        // Spare program header entries and PT_PHDR.
+        let phdr_file_offset =
+            |i: usize| elf.header.e_phoff + (i as u64) * (elf.header.e_phentsize as u64);
+        // The new segment is the highest in the address space, and `PT_LOAD` entries have to
+        // stay in ascending order (the kernel sizes a PIE's mapping from the first and last).
+        // So only an entry after the last `PT_LOAD` can be repurposed.
+        let last_load = elf
+            .program_headers
+            .iter()
+            .rposition(|ph| ph.p_type == program_header::PT_LOAD);
+        let spare_phdr = elf
+            .program_headers
+            .iter()
+            .enumerate()
+            .find(|(i, ph)| {
+                (ph.p_type == PT_GNU_PROPERTY || ph.p_type == program_header::PT_NULL)
+                    && last_load.is_none_or(|last| *i > last)
+            })
+            .map(|(i, _)| NoteSegment {
+                phdr_index: i,
+                phdr_offset: phdr_file_offset(i),
+            });
+        let pt_phdr_offset = elf
+            .program_headers
+            .iter()
+            .position(|ph| ph.p_type == program_header::PT_PHDR)
+            .map(phdr_file_offset);
+
+        // Parts of the file that hold something, for deciding whether a program header
+        // entry can be appended in place.
+        let mut occupied_file_ranges = Vec::new();
+        if !elf.section_headers.is_empty() {
+            occupied_file_ranges.push((0, elf.header.e_ehsize as u64));
+            occupied_file_ranges.push((
+                elf.header.e_shoff,
+                elf.header
+                    .e_shoff
+                    .saturating_add(elf.header.e_shnum as u64 * elf.header.e_shentsize as u64),
+            ));
+            for sh in &elf.section_headers {
+                if sh.sh_type != section_header::SHT_NOBITS
+                    && sh.sh_type != section_header::SHT_NULL
+                {
+                    occupied_file_ranges
+                        .push((sh.sh_offset, sh.sh_offset.saturating_add(sh.sh_size)));
+                }
+            }
+            // Data that segments describe but sections do not (a stripped or hand-made file).
+            // `PT_PHDR` is the table itself, which is what is being extended.
+            for ph in &elf.program_headers {
+                if ph.p_type != program_header::PT_LOAD
+                    && ph.p_type != program_header::PT_PHDR
+                    && ph.p_filesz > 0
+                {
+                    occupied_file_ranges
+                        .push((ph.p_offset, ph.p_offset.saturating_add(ph.p_filesz)));
+                }
+            }
+        }
+
         // e_entry is at offset 24 in ELF64 header
         let e_entry_offset = 24;
 
@@ -224,6 +319,10 @@ impl ElfContext {
             e_machine: elf.header.e_machine,
             e_phoff: elf.header.e_phoff,
             e_phnum: elf.header.e_phnum,
+            e_type: elf.header.e_type,
+            spare_phdr,
+            pt_phdr_offset,
+            occupied_file_ranges,
         })
     }
 
@@ -1694,6 +1793,113 @@ fn is_multi_push_prologue(text_bytes: &[u8], off: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{AllocEntryKind, ElfContext, find_allocator_symbols};
+
+    /// Program header table of an ELF64 file: (offset, entry size, count).
+    #[cfg(target_os = "linux")]
+    fn phdr_table(data: &[u8]) -> (usize, usize, usize) {
+        let off = u64::from_le_bytes(data[0x20..0x28].try_into().unwrap()) as usize;
+        let size = u16::from_le_bytes(data[0x36..0x38].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(data[0x38..0x3a].try_into().unwrap()) as usize;
+        (off, size, count)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn phdr_type(data: &[u8], index: usize) -> u32 {
+        let (off, size, _) = phdr_table(data);
+        let at = off + index * size;
+        u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_phdr_type(data: &mut [u8], index: usize, ty: u32) {
+        let (off, size, _) = phdr_table(data);
+        let at = off + index * size;
+        data[at..at + 4].copy_from_slice(&ty.to_le_bytes());
+    }
+
+    /// Give every spare-able entry another type, so that a test decides which ones exist.
+    #[cfg(target_os = "linux")]
+    fn retire_spares(data: &mut [u8]) {
+        let (_, _, count) = phdr_table(data);
+        for i in 0..count {
+            let ty = phdr_type(data, i);
+            if ty == super::PT_GNU_PROPERTY || ty == 0 || ty == 4 {
+                set_phdr_type(data, i, 0x6fff_0001);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unusual_program_header_entry_size_is_rejected() {
+        let mut data = std::fs::read("/usr/bin/true").expect("cannot read /usr/bin/true");
+        // 65535-byte entries would have the rewrite reserve gigabytes for a moved table.
+        data[0x36..0x38].copy_from_slice(&u16::MAX.to_le_bytes());
+        let err = ElfContext::parse(&data).expect_err("must be refused");
+        assert!(
+            err.to_string().contains("program header entry size"),
+            "{err:#}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_spare_entry_must_come_after_the_last_load() {
+        let mut data = std::fs::read("/usr/bin/true").expect("cannot read /usr/bin/true");
+        retire_spares(&mut data);
+        let (_, _, count) = phdr_table(&data);
+        let last_load = (0..count)
+            .rev()
+            .find(|&i| phdr_type(&data, i) == 1)
+            .expect("a PT_LOAD");
+
+        // A null entry in front of the loads would put the new, highest segment first.
+        set_phdr_type(&mut data, 0, 0);
+        assert!(ElfContext::parse(&data).unwrap().spare_phdr.is_none());
+
+        // One behind them is fine.
+        set_phdr_type(&mut data, last_load + 1, 0);
+        let spare = ElfContext::parse(&data)
+            .unwrap()
+            .spare_phdr
+            .expect("a spare");
+        assert_eq!(spare.phdr_index, last_load + 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn segment_data_without_a_section_still_counts_as_occupied() {
+        let mut data = std::fs::read("/usr/bin/true").expect("cannot read /usr/bin/true");
+        // Find PT_INTERP, then make the section that describes it disappear.
+        let (interp_off, interp_len) = {
+            let elf = goblin::elf::Elf::parse(&data).unwrap();
+            let ph = elf
+                .program_headers
+                .iter()
+                .find(|ph| ph.p_type == goblin::elf::program_header::PT_INTERP)
+                .expect("a dynamic executable");
+            (ph.p_offset, ph.p_filesz)
+        };
+        let shdr_at = {
+            let elf = goblin::elf::Elf::parse(&data).unwrap();
+            let i = elf
+                .section_headers
+                .iter()
+                .position(|sh| sh.sh_offset == interp_off && sh.sh_size == interp_len)
+                .expect("an .interp section");
+            elf.header.e_shoff as usize + i * elf.header.e_shentsize as usize
+        };
+        data[shdr_at + 4..shdr_at + 8].copy_from_slice(&0u32.to_le_bytes()); // SHT_NULL
+
+        let ctx = ElfContext::parse(&data).unwrap();
+        assert!(
+            ctx.occupied_file_ranges
+                .iter()
+                .any(|&(s, e)| s <= interp_off && interp_off + interp_len <= e),
+            "{:x?}",
+            ctx.occupied_file_ranges
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
