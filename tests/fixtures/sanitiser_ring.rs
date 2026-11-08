@@ -186,6 +186,74 @@ pub mod ring {
         assert!(head > RING_SLOTS, "the test did not wrap the ring");
     }
 
+    /// Check what arrived from a run of `sanitiser_fork`: the parent's 100 copies, in order,
+    /// and none of the forked child's.
+    pub fn check_fork(stdout: &str, records: &[Record]) {
+        let (parent, child) = (
+            printed_value(stdout, "PARENT"),
+            printed_value(stdout, "CHILD"),
+        );
+        // Offsets into a buffer of 52 bytes, in the order the records arrived.
+        let copies = |base: u64| -> Vec<u64> {
+            records
+                .iter()
+                .filter(|r| r.func == FUNC_MEMCPY && r.a >= base && r.a < base + 52)
+                .map(|r| r.a - base)
+                .collect()
+        };
+        let expected: Vec<u64> = (0..50).chain(0..50).collect();
+        assert_eq!(copies(parent), expected, "the parent's records");
+        let child_copies = copies(child);
+        assert!(
+            child_copies.is_empty(),
+            "the forked child wrote {} records to its parent's ring",
+            child_copies.len()
+        );
+    }
+
+    /// Check what arrived from a run of `sanitiser_realloc_log`: the realloc that grew a block
+    /// and the one that freed it, with their old and new pointers, and a realloc to NULL as
+    /// the old block's malloc; nothing for the realloc that failed.
+    pub fn check_realloc_log(stdout: &str, records: &[Record]) {
+        let (p, q, s, huge) = (
+            printed_value(stdout, "P"),
+            printed_value(stdout, "Q"),
+            printed_value(stdout, "S"),
+            printed_value(stdout, "HUGE"),
+        );
+        // (old, new size, new) of every realloc record, in the order they arrived.
+        let reallocs: Vec<(u64, u64, u64)> = records
+            .iter()
+            .filter(|r| r.func == FUNC_REALLOC)
+            .map(|r| (r.a, r.b, r.c))
+            .collect();
+        let at = |wanted: (u64, u64, u64)| -> usize {
+            let hits: Vec<usize> = reallocs
+                .iter()
+                .enumerate()
+                .filter(|(_, got)| **got == wanted)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                hits.len(),
+                1,
+                "{wanted:?} should be logged once, got {reallocs:?}"
+            );
+            hits[0]
+        };
+        let grew = at((p, 4096, q));
+        let freed = at((q, 0, 0));
+        let allocated = at((0, 32, s));
+        assert!(
+            grew < freed && freed < allocated,
+            "the records are out of order: {reallocs:?}"
+        );
+        assert!(
+            !reallocs.iter().any(|&(_, size, _)| size == huge),
+            "a realloc that failed was logged: {reallocs:?}"
+        );
+    }
+
     /// Read the ring until `finished` is set and everything that was reserved has been taken.
     /// With `slow` the consumer stops now and then, so that the ring fills up and the
     /// producers have to wait for space.

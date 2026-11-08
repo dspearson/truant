@@ -193,6 +193,23 @@ static void resolve_originals(void) {
     resolving = 0;
 }
 
+/* A forked child shares the mapping of the ring with its parent, but its address space is its
+ * own: what it allocates and copies would be logged next to the parent's records with
+ * addresses that mean something else, and the validator would take them for the parent's
+ * (blocks the parent never made, the same address allocated twice). The child detaches from
+ * the ring and carries on without logging. */
+static void sidecar_atfork_child(void) {
+    volatile struct ring_header *header = g_header;
+    g_header = NULL;
+    g_entries = NULL;
+    if (header) shmdt((const void *)header);
+}
+
+/* pthread_atfork is in libc proper only in recent glibc; a weak reference lets the library load
+ * where it is in libpthread, which a program that does not use threads does not load. */
+extern int pthread_atfork(void (*)(void), void (*)(void), void (*)(void))
+    __attribute__((weak));
+
 __attribute__((constructor))
 static void sidecar_init(void) {
     /* Look the real functions up whether or not a ring buffer is attached: until this has
@@ -211,6 +228,9 @@ static void sidecar_init(void) {
 
     /* Record our PID so sidecar thread can detect re-fork */
     __atomic_store_n(&g_header->target_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
+
+    if (pthread_atfork)
+        pthread_atfork(NULL, NULL, sidecar_atfork_child);
 }
 
 void *malloc(size_t size) {
@@ -288,7 +308,12 @@ void *realloc(void *old, size_t new_size) {
         if (!orig_realloc) return NULL;
     }
     void *ptr = orig_realloc(old, new_size);
-    if (g_header && !in_hook) {
+    /* A record says the block at `old` is gone and the one at `ptr` has taken its place. That is
+     * only so when realloc succeeded: it returns NULL for a size above zero when it could not
+     * (the old block is then untouched and still valid), and for a size of zero when it freed
+     * the block. Logging a failure as a move to NULL made the validator think the block was
+     * freed, and every later use of it a use after free. */
+    if (g_header && !in_hook && (ptr || new_size == 0)) {
         in_hook = 1;
         ring_write(FUNC_REALLOC, (uint64_t)(uintptr_t)old, (uint64_t)new_size,
                    (uint64_t)(uintptr_t)ptr);
@@ -409,9 +434,6 @@ char *strncpy(char *dst, const char *src, size_t n) {
     }
     return orig_strncpy(dst, src, n);
 }
-
-/* getpid wrapper: update target_pid in ring buffer header on fork */
-extern pid_t __real_getpid(void);
 "#;
 
 /// C source for the DYLD_INSERT_LIBRARIES sidecar memory sanitiser (macOS/Mach-O).
@@ -427,6 +449,7 @@ const SIDECAR_SOURCE_MACOS: &str = r#"/* truant sidecar memory sanitiser -- DYLD
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -591,6 +614,18 @@ static void resolve_originals(void) {
     resolving = 0;
 }
 
+/* A forked child shares the mapping of the ring with its parent, but its address space is its
+ * own: what it allocates and copies would be logged next to the parent's records with
+ * addresses that mean something else, and the validator would take them for the parent's
+ * (blocks the parent never made, the same address allocated twice). The child detaches from
+ * the ring and carries on without logging. */
+static void sidecar_atfork_child(void) {
+    volatile struct ring_header *header = g_header;
+    g_header = NULL;
+    g_entries = NULL;
+    if (header) shmdt((const void *)header);
+}
+
 __attribute__((constructor))
 static void sidecar_init(void) {
     /* Look the real functions up whether or not a ring buffer is attached: until this has
@@ -604,6 +639,7 @@ static void sidecar_init(void) {
     g_header = (volatile struct ring_header *)ptr;
     g_entries = (volatile struct ring_entry *)((char *)ptr + RING_HEADER_SIZE);
     __atomic_store_n(&g_header->target_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
+    pthread_atfork(NULL, NULL, sidecar_atfork_child);
 }
 
 /* Wrapper functions with truant_ prefix for interposition */
@@ -659,7 +695,9 @@ void *truant_realloc(void *old, size_t new_size) {
     if (is_boot(old)) return boot_realloc(old, new_size);
     if (!orig_realloc) { resolve_originals(); if (!orig_realloc) return NULL; }
     void *ptr = orig_realloc(old, new_size);
-    if (g_header && !in_hook) { in_hook = 1; ring_write(FUNC_REALLOC, (uint64_t)(uintptr_t)old, (uint64_t)new_size, (uint64_t)(uintptr_t)ptr); in_hook = 0; }
+    /* Only a realloc that succeeded is logged: NULL for a size above zero means the old block is
+     * untouched and still valid; NULL for a size of zero means it was freed. */
+    if (g_header && !in_hook && (ptr || new_size == 0)) { in_hook = 1; ring_write(FUNC_REALLOC, (uint64_t)(uintptr_t)old, (uint64_t)new_size, (uint64_t)(uintptr_t)ptr); in_hook = 0; }
     return ptr;
 }
 
@@ -1342,5 +1380,40 @@ void *truant_memcpy(void *, const void *, size_t);
             String::from_utf8_lossy(&out.stderr)
         );
         ring::check_stress(&stdout, &records, head, threads, calls);
+    }
+
+    /// Run a fixture that prints `DONE` against the macOS library with a ring and a consumer.
+    #[cfg(target_os = "linux")]
+    fn run_macos_logged(fixture: &str) -> Option<(String, Vec<ring::Record>)> {
+        let harness = MacosHarness::build(fixture, "")?;
+        let (out, records, _head) = harness.run_with_ring(&[]);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success() && stdout.ends_with("DONE\n"),
+            "{:?}\nstdout: {stdout}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some((stdout, records))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn macos_variant_child_of_a_fork_stops_logging() {
+        if let Some((stdout, records)) =
+            run_macos_logged(include_str!("../tests/fixtures/sanitiser_fork.c"))
+        {
+            ring::check_fork(&stdout, &records);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn macos_variant_logs_realloc_only_when_it_succeeds() {
+        if let Some((stdout, records)) =
+            run_macos_logged(include_str!("../tests/fixtures/sanitiser_realloc_log.c"))
+        {
+            ring::check_realloc_log(&stdout, &records);
+        }
     }
 }

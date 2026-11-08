@@ -191,3 +191,45 @@ fn producers_wait_for_a_full_ring_without_overwriting_unread_records() {
     }
     ring_stress(8, 30_000, true);
 }
+
+// ---------------------------------------------------------------------------------------
+// C8: a forked child, and what is logged for realloc
+// ---------------------------------------------------------------------------------------
+
+const FORK: &str = include_str!("fixtures/sanitiser_fork.c");
+const REALLOC_LOG: &str = include_str!("fixtures/sanitiser_realloc_log.c");
+
+/// Build `src`, run it under the sidecar library with a ring, and return what it printed and
+/// the records it logged.
+fn run_logged(name: &str, src: &str) -> (String, Vec<Record>) {
+    let dir = test_dir();
+    let lib = sidecar_lib(dir.path());
+    let prog = compile_bin_flags(dir.path(), name, src, &["-O1"]);
+    let (got, records, _ring) = run_with_ring(&prog, &lib, &[], false);
+    assert_eq!(got.code, Some(0), "{}", got.describe());
+    let stdout = String::from_utf8_lossy(&got.stdout).into_owned();
+    assert!(stdout.ends_with("DONE\n"), "{}", got.describe());
+    (stdout, records)
+}
+
+/// A child made by fork shares the ring mapping with its parent. Its records would be taken
+/// for the parent's, so it must not write any.
+#[test]
+fn a_forked_child_stops_logging_to_the_ring() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let (stdout, records) = run_logged("fork", FORK);
+    ring::check_fork(&stdout, &records);
+}
+
+/// A realloc that failed left the old block alone; logging it as a move to NULL made the
+/// validator think the block was freed.
+#[test]
+fn realloc_is_logged_after_it_has_succeeded_with_the_old_and_the_new_pointer() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let (stdout, records) = run_logged("realloc_log", REALLOC_LOG);
+    ring::check_realloc_log(&stdout, &records);
+}
