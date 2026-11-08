@@ -310,6 +310,35 @@ fn remove_load_commands(
     rescan_cached_offsets(data, ctx);
 }
 
+/// Check that every site the patch overwrites can reach the new segment
+/// `segment_va..segment_end` with a 32-bit displacement. The segment goes behind the last
+/// segment of the image, so a large __DATA can put it out of reach of __text; the jumps
+/// would then be silently truncated.
+fn check_patch_reach(
+    ctx: &MachOContext,
+    hooks: &[ResolvedHook],
+    persistent_addr: Option<u64>,
+    segment_va: u64,
+    segment_end: u64,
+) -> Result<()> {
+    let (mut lo, mut hi) = (ctx.text.va, ctx.text.va.saturating_add(ctx.text.size));
+    let mut include = |va: u64, len: u64| {
+        lo = lo.min(va);
+        hi = hi.max(va.saturating_add(len));
+    };
+    if ctx.entry_point != 0 {
+        include(ctx.entry_point, 1);
+    }
+    for hook in hooks {
+        include(hook.target_va, hook.displaced_len as u64);
+    }
+    if let Some(p) = persistent_addr {
+        include(p, 16);
+    }
+    crate::addr::check_reach(lo, hi, segment_va, segment_end)
+        .context("cannot place the rewritten code in reach of the original")
+}
+
 /// Reclaim load command space.
 ///
 /// Always removes `LC_CODE_SIGNATURE`, wherever it sits (the signature is invalid after
@@ -534,7 +563,7 @@ fn setup_hook_infrastructure(
     hooks: &[ResolvedHook],
     layout: &MachoLayout,
     mut current_va: u64,
-) -> HookInfra {
+) -> Result<HookInfra> {
     let num_hook_slots = crate::hooks::count_library_hooks(hooks);
     let hook_data_size = (num_hook_slots * 8) as u64;
     let toggle_area_size = if hooks.is_empty() {
@@ -555,12 +584,13 @@ fn setup_hook_infrastructure(
         data_cursor += toggle_area_size;
         return_slot_va = data_cursor;
         data_cursor += return_slot_area_size;
-        assert!(
-            data_cursor <= layout.data_va + layout.page_sz,
-            "hook metadata ({} bytes) exceeds data page size ({})",
-            data_cursor - layout.data_va,
-            layout.page_sz,
-        );
+        if data_cursor > layout.data_va + layout.page_sz {
+            bail!(
+                "hook metadata ({} bytes) exceeds data page size ({}); use fewer hooks",
+                data_cursor - layout.data_va,
+                layout.page_sz,
+            );
+        }
     } else {
         hook_data_va = current_va;
         current_va += hook_data_size;
@@ -609,12 +639,10 @@ fn setup_hook_infrastructure(
                 let entry_va = current_va;
                 let estimated_entry_size = 256u64;
                 let ret_tramp_va = align_up(entry_va + estimated_entry_size, 8);
-                let slot_va = return_slot_va
-                    + hook
-                        .return_slot_index
-                        .expect("return hook must have return_slot_index")
-                        as u64
-                        * 8;
+                let slot_index = hook
+                    .return_slot_index
+                    .context("return hook has no return slot")?;
+                let slot_va = return_slot_va + slot_index as u64 * 8;
 
                 match crate::hook_trampoline::generate_return_hook_trampolines(
                     &crate::hook_trampoline::ReturnHookContext {
@@ -629,23 +657,26 @@ fn setup_hook_infrastructure(
                     layout.hook_abi,
                 ) {
                     Ok((entry_tramp, ret_tramp)) => {
-                        assert!(
-                            (entry_tramp.code.len() as u64) <= estimated_entry_size,
-                            "return hook entry trampoline ({} bytes) exceeded estimate ({})",
-                            entry_tramp.code.len(),
-                            estimated_entry_size,
-                        );
+                        if entry_tramp.code.len() as u64 > estimated_entry_size {
+                            bail!(
+                                "return hook at 0x{:x}: entry trampoline ({} bytes) exceeded its estimate ({})",
+                                hook.target_va,
+                                entry_tramp.code.len(),
+                                estimated_entry_size,
+                            );
+                        }
                         hook_trampolines.push((i, entry_tramp));
                         current_va = ret_tramp.va + ret_tramp.code.len() as u64;
                         current_va = align_up(current_va, 8);
                         return_trampolines.push(ret_tramp);
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            "return hook at 0x{:x}: trampoline generation failed: {}",
-                            hook.target_va,
-                            e,
-                        );
+                        return Err(e).with_context(|| {
+                            format!(
+                                "return hook at 0x{:x}: trampoline generation failed",
+                                hook.target_va
+                            )
+                        });
                     }
                 }
             } else {
@@ -663,11 +694,12 @@ fn setup_hook_infrastructure(
                         hook_trampolines.push((i, tramp));
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            "hook at 0x{:x}: trampoline generation failed: {}",
-                            hook.target_va,
-                            e,
-                        );
+                        return Err(e).with_context(|| {
+                            format!(
+                                "hook at 0x{:x}: trampoline generation failed",
+                                hook.target_va
+                            )
+                        });
                     }
                 }
             }
@@ -693,17 +725,18 @@ fn setup_hook_infrastructure(
                     hook_trampolines.push((indices[0], tramp));
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        "chained hook at 0x{:x}: trampoline generation failed: {}",
-                        hooks[indices[0]].target_va,
-                        e,
-                    );
+                    return Err(e).with_context(|| {
+                        format!(
+                            "chained hook at 0x{:x}: trampoline generation failed",
+                            hooks[indices[0]].target_va
+                        )
+                    });
                 }
             }
         }
     }
 
-    (
+    Ok((
         hook_data_va,
         toggle_data_va,
         current_va,
@@ -711,7 +744,7 @@ fn setup_hook_infrastructure(
         hook_trampolines,
         shellcode_blobs,
         return_trampolines,
-    )
+    ))
 }
 
 /// Generate persistent mode wrapper and data area.
@@ -1019,26 +1052,35 @@ fn patch_code_sites(
     persistent_addr: Option<u64>,
     heap_san_code: &Option<(crate::elf::AllocatorSymbols, crate::trampoline::HeapSanCode)>,
     tramp_gen: &dyn TrampolineGenerator,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, usize)> {
     let branch_size = tramp_gen.branch_instruction_size();
 
-    // Patch basic blocks with branch to trampoline.
+    // Patch basic blocks with branch to trampoline. A block whose trampoline cannot be
+    // reached is left as it was (coverage is best effort) and not counted as patched.
+    let mut blocks_patched = 0;
     for (block, tramp) in trampolines {
         let file_offset = block.file_offset as usize;
         match tramp_gen.encode_branch(block.va, tramp.va) {
             Ok(branch_bytes) => {
+                blocks_patched += 1;
                 data[file_offset..file_offset + branch_bytes.len()].copy_from_slice(&branch_bytes);
                 for i in branch_size..block.displaced_len {
                     data[file_offset + i] = 0x90;
                 }
             }
             Err(e) => {
-                tracing::warn!("block at 0x{:x}: branch encoding failed: {}", block.va, e);
+                tracing::warn!(
+                    "block at 0x{:x}: branch encoding failed: {}, skipping",
+                    block.va,
+                    e
+                );
             }
         }
     }
 
-    // Patch hook target sites.
+    // Patch hook target sites. A hook that cannot be applied is an error: the user asked
+    // for it, so reporting success without it would be a lie. Hooks that share a target
+    // are served by one trampoline and all count.
     let mut hooks_applied = 0;
     for (hook_idx, tramp) in hook_trampolines {
         let hook = &hooks[*hook_idx];
@@ -1050,14 +1092,18 @@ fn patch_code_sites(
                 for i in branch_size..hook.displaced_len {
                     data[file_offset + i] = 0x90;
                 }
-                hooks_applied += 1;
+                hooks_applied += hooks
+                    .iter()
+                    .filter(|h| h.target_va == hook.target_va)
+                    .count();
             }
             Err(e) => {
-                tracing::warn!(
-                    "hook at 0x{:x}: branch encoding failed: {}",
-                    hook.target_va,
-                    e
-                );
+                return Err(e).with_context(|| {
+                    format!(
+                        "hook at 0x{:x}: cannot branch to its trampoline",
+                        hook.target_va
+                    )
+                });
             }
         }
     }
@@ -1091,11 +1137,9 @@ fn patch_code_sites(
                 );
             }
             Err(e) => {
-                tracing::warn!(
-                    "persistent addr 0x{:x}: branch encoding failed: {}",
-                    p_addr,
-                    e
-                );
+                return Err(e).with_context(|| {
+                    format!("persistent entry at 0x{p_addr:x}: cannot branch to its wrapper")
+                });
             }
         }
     }
@@ -1124,7 +1168,7 @@ fn patch_code_sites(
         }
     }
 
-    Ok((hooks_applied, heap_san_intercepted))
+    Ok((blocks_patched, hooks_applied, heap_san_intercepted))
 }
 
 /// Build chained fixups blob if needed (must happen before file layout restructuring).
@@ -1467,6 +1511,17 @@ fn patch_macho(
 
     // Step 3: Compute layout parameters.
     let layout = compute_layout(ctx, &data, hooks, no_coverage, page_sz)?;
+    // The new segment starts where __LINKEDIT starts; if that is already out of reach of the
+    // code it patches there is no point in generating anything.
+    if !no_coverage || !hooks.is_empty() {
+        check_patch_reach(
+            ctx,
+            hooks,
+            persistent_addr,
+            layout.segment_va,
+            layout.segment_va,
+        )?;
+    }
 
     // Step 4: Generate init code + coverage trampolines.
     let (init_code, trampolines, blocks_skipped, mut current_va) = generate_init_and_trampolines(
@@ -1487,7 +1542,7 @@ fn patch_macho(
         hook_trampolines,
         shellcode_blobs,
         return_trampolines,
-    ) = setup_hook_infrastructure(hooks, &layout, current_va);
+    ) = setup_hook_infrastructure(hooks, &layout, current_va)?;
     current_va = new_current_va;
 
     // Step 6: Generate persistent wrapper.
@@ -1501,6 +1556,20 @@ fn patch_macho(
     current_va = new_current_va;
 
     let segment_end_va = current_va;
+
+    // Every patched site must reach the new segment with a 32-bit displacement (on arm64 a
+    // branch reaches less, which the encoder checks site by site). The segment goes behind
+    // the last segment of the image, so a large __DATA can put it out of reach of __text.
+    // Check before assembling anything, so that the error is clear and not a truncated jump.
+    if !no_coverage || !hooks.is_empty() {
+        check_patch_reach(
+            ctx,
+            hooks,
+            persistent_addr,
+            layout.segment_va,
+            segment_end_va,
+        )?;
+    }
 
     // Step 8: Compute segment sizes.
     let sizes = compute_segment_sizes(ctx, &layout, segment_end_va, no_coverage);
@@ -1522,7 +1591,7 @@ fn patch_macho(
     );
 
     // Step 10: Patch code sites (basic blocks, hooks, persistent, heap san).
-    let (hooks_applied, heap_san_intercepted) = patch_code_sites(
+    let (blocks_patched, hooks_applied, heap_san_intercepted) = patch_code_sites(
         &mut data,
         ctx,
         &layout,
@@ -1575,7 +1644,10 @@ fn patch_macho(
         no_coverage,
     )?;
 
-    let blocks_instrumented = trampolines.len();
+    // Only the blocks whose branch was written count. The others (a trampoline out of the
+    // branch's reach) are skipped, as are those that never got a trampoline.
+    let blocks_instrumented = blocks_patched;
+    let blocks_skipped = blocks_skipped + (trampolines.len() - blocks_patched);
 
     tracing::info!(
         "Mach-O: patched {} blocks, new segment __TR_COV at VA 0x{:x} ({} bytes)",

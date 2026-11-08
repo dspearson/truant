@@ -70,7 +70,8 @@ pub fn generate_macho_exec_init_x86_64(
     let lea_r12_pos = code.len();
     code.extend_from_slice(&[0x4C, 0x8D, 0x25, 0x00, 0x00, 0x00, 0x00]);
     let lea_r12_rip = init_va + code.len() as u64;
-    let delta = (data_va as i64 - lea_r12_rip as i64) as i32;
+    let delta = crate::addr::rel32(lea_r12_rip, data_va)
+        .context("the init code cannot reach its data area")?;
     code[lea_r12_pos + 3..lea_r12_pos + 7].copy_from_slice(&delta.to_le_bytes());
 
     // envp is in rdx (from dyld). Move to rbx for scanning.
@@ -333,7 +334,8 @@ pub fn generate_macho_exec_init_x86_64(
     let jmp_pos = code.len();
     code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
     let jmp_rip = init_va + code.len() as u64;
-    let rel = (original_entry as i64 - jmp_rip as i64) as i32;
+    let rel = crate::addr::rel32(jmp_rip, original_entry)
+        .context("the init code cannot reach the original entry point")?;
     code[jmp_pos + 1..jmp_pos + 5].copy_from_slice(&rel.to_le_bytes());
 
     Ok(InitCode {
@@ -378,7 +380,8 @@ pub fn generate_macho_dylib_init_x86_64(
     let lea_r12_pos = code.len();
     code.extend_from_slice(&[0x4C, 0x8D, 0x25, 0x00, 0x00, 0x00, 0x00]);
     let lea_r12_rip = init_va + code.len() as u64;
-    let delta = (data_va as i64 - lea_r12_rip as i64) as i32;
+    let delta = crate::addr::rel32(lea_r12_rip, data_va)
+        .context("the init code cannot reach its data area")?;
     code[lea_r12_pos + 3..lea_r12_pos + 7].copy_from_slice(&delta.to_le_bytes());
 
     // Step 1: getpid
@@ -681,7 +684,8 @@ pub fn generate_macho_dylib_init_x86_64(
         let jmp_pos = code.len();
         code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
         let jmp_rip = init_va + code.len() as u64;
-        let rel = (orig_init as i64 - jmp_rip as i64) as i32;
+        let rel = crate::addr::rel32(jmp_rip, orig_init)
+            .context("the init code cannot reach the original initialiser")?;
         code[jmp_pos + 1..jmp_pos + 5].copy_from_slice(&rel.to_le_bytes());
     } else {
         code.push(0xC3); // ret
@@ -727,7 +731,8 @@ pub fn generate_macho_unixthread_init_x86_64(
     let lea_r12_pos = code.len();
     code.extend_from_slice(&[0x4C, 0x8D, 0x25, 0x00, 0x00, 0x00, 0x00]);
     let lea_r12_rip = init_va + code.len() as u64;
-    let delta = (data_va as i64 - lea_r12_rip as i64) as i32;
+    let delta = crate::addr::rel32(lea_r12_rip, data_va)
+        .context("the init code cannot reach its data area")?;
     code[lea_r12_pos + 3..lea_r12_pos + 7].copy_from_slice(&delta.to_le_bytes());
 
     // Walk stack: [rsp + STACK_OFFSET] = argc, then argv[], then envp[]
@@ -858,7 +863,8 @@ pub fn generate_macho_unixthread_init_x86_64(
     let jmp_pos = code.len();
     code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
     let jmp_rip = init_va + code.len() as u64;
-    let rel = (original_entry as i64 - jmp_rip as i64) as i32;
+    let rel = crate::addr::rel32(jmp_rip, original_entry)
+        .context("the init code cannot reach the original entry point")?;
     code[jmp_pos + 1..jmp_pos + 5].copy_from_slice(&rel.to_le_bytes());
 
     Ok(InitCode {
@@ -2755,7 +2761,8 @@ pub fn generate_macho_persistent_wrapper_x86_64(
 
     // jmp return_va
     let jmp_ip = wrapper_va + code.len() as u64 + 5;
-    let jmp_rel = (return_va as i64 - jmp_ip as i64) as i32;
+    let jmp_rel = crate::addr::rel32(jmp_ip, return_va)
+        .context("the persistent wrapper cannot reach the function it wraps")?;
     code.push(0xE9);
     code.extend_from_slice(&jmp_rel.to_le_bytes());
 
