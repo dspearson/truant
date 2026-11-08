@@ -36,8 +36,26 @@ const PRELOAD_SOURCE: &str = r#"/* truant heap sanitiser -- LD_PRELOAD guard-pag
 #include <unistd.h>
 #include <sys/syscall.h>
 
-#define PAGE_SIZE 4096
 #define MAGIC 0x545255414E544853ULL /* "TRUANTHS" */
+
+/* Alignments above this fail (the inline wrappers of the static-binary mode have the same
+ * limit): a mapping that big is not what a program that asks for it can really want. */
+#define MAX_ALIGN ((size_t)1 << 30)
+
+/* The page size of the machine: 4 KiB on x86, but 16 KiB or 64 KiB on some arm64 systems. The
+ * guard page and the rounding of the mappings have to follow it, or mprotect rejects the
+ * address of the guard page and the block would get none. */
+static size_t page_size_cache;
+static size_t page_size(void) {
+    size_t p = page_size_cache;
+    if (!p) {
+        long v = sysconf(_SC_PAGESIZE);
+        p = v > 0 ? (size_t)v : 4096;
+        page_size_cache = p;
+    }
+    return p;
+}
+#define PAGE_SIZE page_size()
 
 struct heap_meta {
     uint64_t magic;
@@ -114,6 +132,22 @@ static void report_overflow(const char *op, void *ptr, size_t size, size_t bad, 
     __builtin_trap(); /* only reached if a SIGSEGV handler returned */
 }
 
+/* The guard page of a new block could not be protected. Going on would hand out a block that
+ * nothing guards, and an overflow of it would pass unnoticed, so say why and stop. The usual
+ * reason is the limit on the number of memory mappings: every block is two of them (the
+ * data and the guard page), and mprotect needs one more to split the new mapping. */
+static void fatal_no_guard(int err) __attribute__((noreturn));
+static void fatal_no_guard(int err) {
+    char msg[256];
+    size_t cap = sizeof msg - 1, n = 0;
+    n = put_str(msg, n, cap, "truant heap-san: cannot protect the guard page of a new block: ");
+    n = put_str(msg, n, cap, "mprotect failed with errno ");
+    n = put_num(msg, n, cap, (uint64_t)err, 10);
+    n = put_str(msg, n, cap, " (too many memory mappings? see vm.max_map_count)\n");
+    syscall(SYS_write, 2, msg, n);
+    abort();
+}
+
 /* The bytes between the end of the user region and the guard page. */
 static void check_canary(const struct heap_meta *m, void *ptr, const char *op) {
     unsigned char *end = (unsigned char *)ptr + m->requested_size;
@@ -147,7 +181,8 @@ static void *guard_alloc(size_t size, size_t alignment) {
         return (void *)0;
     }
 
-    raw_mprotect((char *)base + data_pages, PAGE_SIZE, 0 /* PROT_NONE */);
+    if (raw_mprotect((char *)base + data_pages, PAGE_SIZE, 0 /* PROT_NONE */) != 0)
+        fatal_no_guard(errno);
 
     uintptr_t raw_ptr = (uintptr_t)base + data_pages - size;
     uintptr_t user_ptr = raw_ptr & ~(alignment - 1);
@@ -413,17 +448,36 @@ void *pvalloc(size_t size) {
     return guard_alloc(rounded, PAGE_SIZE);
 }
 
+/* An alignment that is a power of two. guard_alloc masks the address with alignment - 1,
+ * which for any other number puts the pointer, and the header in front of it, outside the
+ * mapping. */
+static int is_power_of_two(size_t a) {
+    return a != 0 && (a & (a - 1)) == 0;
+}
+
+/* Like glibc, memalign takes any alignment: one that is not a power of two is rounded up. */
 void *memalign(size_t alignment, size_t size) {
-    return guard_alloc(size, alignment);
+    if (alignment > MAX_ALIGN) { errno = ENOMEM; return (void *)0; }
+    size_t a = 16;
+    while (a < alignment) a <<= 1;
+    return guard_alloc(size, a);
 }
 
 void *aligned_alloc(size_t alignment, size_t size) {
+    if (!is_power_of_two(alignment)) { errno = EINVAL; return (void *)0; }
+    if (alignment > MAX_ALIGN) { errno = ENOMEM; return (void *)0; }
     return guard_alloc(size, alignment);
 }
 
+/* Returns the error number and leaves errno and *memptr alone: EINVAL for an alignment that
+ * is not a power of two or is smaller than a pointer (nothing is allocated), ENOMEM when the
+ * block cannot be had. */
 int posix_memalign(void **memptr, size_t alignment, size_t size) {
+    if (!is_power_of_two(alignment) || alignment < sizeof(void *)) return EINVAL;
+    if (alignment > MAX_ALIGN) return ENOMEM;
+    int saved_errno = errno;
     void *p = guard_alloc(size, alignment);
-    if (!p) return 12; /* ENOMEM */
+    if (!p) { errno = saved_errno; return ENOMEM; }
     *memptr = p;
     return 0;
 }
@@ -453,8 +507,26 @@ const PRELOAD_SOURCE_MACOS: &str = r#"/* truant heap sanitiser -- DYLD_INSERT_LI
 #include <sys/mman.h>
 #include <dlfcn.h>
 
-#define PAGE_SIZE 4096
 #define MAGIC 0x545255414E544853ULL /* "TRUANTHS" */
+
+/* Alignments above this fail (the inline wrappers of the static-binary mode have the same
+ * limit): a mapping that big is not what a program that asks for it can really want. */
+#define MAX_ALIGN ((size_t)1 << 30)
+
+/* The page size of the machine: 4 KiB on Intel, 16 KiB on Apple silicon. The guard page and
+ * the rounding of the mappings have to follow it, or mprotect rejects the address of the
+ * guard page and the block would get none. */
+static size_t page_size_cache;
+static size_t page_size(void) {
+    size_t p = page_size_cache;
+    if (!p) {
+        long v = sysconf(_SC_PAGESIZE);
+        p = v > 0 ? (size_t)v : 4096;
+        page_size_cache = p;
+    }
+    return p;
+}
+#define PAGE_SIZE page_size()
 
 struct heap_meta {
     uint64_t magic;
@@ -522,6 +594,23 @@ static void report_overflow(const char *op, void *ptr, size_t size, size_t bad, 
     __builtin_trap(); /* only reached if a SIGSEGV handler returned */
 }
 
+/* The guard page of a new block could not be protected. Going on would hand out a block that
+ * nothing guards, and an overflow of it would pass unnoticed, so say why and stop. The usual
+ * reason is a limit on the number of memory mappings: every block is two of them (the data
+ * and the guard page), and mprotect needs one more to split the new mapping. */
+static void fatal_no_guard(int err) __attribute__((noreturn));
+static void fatal_no_guard(int err) {
+    char msg[256];
+    size_t cap = sizeof msg - 1, n = 0;
+    n = put_str(msg, n, cap, "truant heap-san: cannot protect the guard page of a new block: ");
+    n = put_str(msg, n, cap, "mprotect failed with errno ");
+    n = put_num(msg, n, cap, (uint64_t)err, 10);
+    n = put_str(msg, n, cap, " (too many memory mappings?)\n");
+    ssize_t written = write(2, msg, n);
+    (void)written;
+    abort();
+}
+
 /* The bytes between the end of the user region and the guard page. */
 static void check_canary(const struct heap_meta *m, void *ptr, const char *op) {
     unsigned char *end = (unsigned char *)ptr + m->requested_size;
@@ -555,7 +644,8 @@ static void *guard_alloc(size_t size, size_t alignment) {
         return (void *)0;
     }
 
-    mprotect((char *)base + data_pages, PAGE_SIZE, PROT_NONE);
+    if (mprotect((char *)base + data_pages, PAGE_SIZE, PROT_NONE) != 0)
+        fatal_no_guard(errno);
 
     uintptr_t raw_ptr = (uintptr_t)base + data_pages - size;
     uintptr_t user_ptr = raw_ptr & ~(alignment - 1);
@@ -760,9 +850,22 @@ void *truant_memalign(size_t alignment, size_t size) {
     return guard_alloc(size, alignment);
 }
 
+/* An alignment that is a power of two. guard_alloc masks the address with alignment - 1,
+ * which for any other number puts the pointer, and the header in front of it, outside the
+ * mapping. */
+static int is_power_of_two(size_t a) {
+    return a != 0 && (a & (a - 1)) == 0;
+}
+
+/* Returns the error number and leaves errno and *memptr alone: EINVAL for an alignment that
+ * is not a power of two or is smaller than a pointer (nothing is allocated), ENOMEM when the
+ * block cannot be had. */
 int truant_posix_memalign(void **memptr, size_t alignment, size_t size) {
+    if (!is_power_of_two(alignment) || alignment < sizeof(void *)) return EINVAL;
+    if (alignment > MAX_ALIGN) return ENOMEM;
+    int saved_errno = errno;
     void *p = guard_alloc(size, alignment);
-    if (!p) return 12; /* ENOMEM */
+    if (!p) { errno = saved_errno; return ENOMEM; }
     *memptr = p;
     return 0;
 }
@@ -965,6 +1068,23 @@ static void report_overflow(const char *op, void *ptr, size_t size, size_t bad, 
     __builtin_trap(); /* only reached if an exception handler resumed execution */
 }
 
+/* The guard page of a new block could not be protected. Going on would hand out a block that
+ * nothing guards, and an overflow of it would pass unnoticed, so say why and stop (exit code
+ * 134, what a SIGABRT death shows as elsewhere). */
+static void fatal_no_guard(DWORD err) __attribute__((noreturn));
+static void fatal_no_guard(DWORD err) {
+    char msg[256];
+    size_t cap = sizeof msg - 1, n = 0;
+    n = put_str(msg, n, cap, "truant heap-san: cannot protect the guard page of a new block: ");
+    n = put_str(msg, n, cap, "VirtualProtect failed with error ");
+    n = put_num(msg, n, cap, err, 10);
+    n = put_str(msg, n, cap, "\n");
+    DWORD written;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)n, &written, NULL);
+    TerminateProcess(GetCurrentProcess(), 134);
+    __builtin_trap(); /* only reached if TerminateProcess returned */
+}
+
 /* The bytes between the end of the user region and the guard page. */
 static void check_canary(const struct heap_meta *m, void *ptr, const char *op) {
     unsigned char *end = (unsigned char *)ptr + m->requested_size;
@@ -1000,7 +1120,8 @@ static void *guard_alloc(size_t size, size_t alignment) {
 
     /* Guard page at the end */
     DWORD old_prot;
-    VirtualProtect((char *)base + data_pages, PAGE_SIZE, PAGE_NOACCESS, &old_prot);
+    if (!VirtualProtect((char *)base + data_pages, PAGE_SIZE, PAGE_NOACCESS, &old_prot))
+        fatal_no_guard(GetLastError());
 
     uintptr_t raw_ptr = (uintptr_t)base + data_pages - size;
     uintptr_t user_ptr = raw_ptr & ~(alignment - 1);
@@ -1737,6 +1858,105 @@ int truant_posix_memalign(void **, size_t, size_t);
                 out
             );
         }
+    }
+
+    /// posix_memalign is the macOS variant's only aligned entry point (memalign does not
+    /// exist there, aligned_alloc is not interposed).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn macos_variant_validates_posix_memalign_and_guards_aligned_blocks() {
+        let Some(harness) = MacosHarness::build(
+            include_str!("../tests/fixtures/sanitiser_aligned.c"),
+            &MACOS_NO_ALIGNED,
+        ) else {
+            return;
+        };
+        let out = harness.run(&[]);
+        assert!(
+            out.status.success() && out.stdout == b"OK\n",
+            "macOS variant failed: {:?}\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for alignment in ["16", "64", "4096", "65536"] {
+            for size in ["1", "16", "100", "5000"] {
+                let out = harness.run(&["posix_memalign", alignment, size, "1"]);
+                assert_eq!(
+                    out.status.code(),
+                    Some(CRASHED),
+                    "an overflow of posix_memalign({alignment}, {size}) went unnoticed: {:?}",
+                    out
+                );
+                let out = harness.run(&["posix_memalign", alignment, size, "0"]);
+                assert!(
+                    out.status.success() && out.stdout == b"SURVIVED\n",
+                    "a correct use of posix_memalign({alignment}, {size}) was disturbed: {:?}",
+                    out
+                );
+            }
+        }
+    }
+
+    /// The macOS variant asks the system for the page size (16 KiB on Apple silicon).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn macos_variant_takes_the_page_size_from_the_system() {
+        let Some(harness) = MacosHarness::build(
+            include_str!("../tests/fixtures/sanitiser_aligned.c"),
+            &[
+                "-DFAKE_PAGE_SIZE=16384",
+                "-DNO_MEMALIGN",
+                "-DNO_ALIGNED_ALLOC",
+            ],
+        ) else {
+            return;
+        };
+        let out = harness.run(&[]);
+        assert!(
+            out.status.success() && out.stdout == b"OK\n",
+            "valloc is not aligned to the pretended page size: {:?}\nstdout: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        );
+        for (function, alignment, size) in [
+            ("posix_memalign", "64", "100"),
+            ("posix_memalign", "16", "16384"),
+        ] {
+            let out = harness.run(&[function, alignment, size, "1"]);
+            assert_eq!(
+                out.status.code(),
+                Some(CRASHED),
+                "an overflow of {function}({alignment}, {size}) went unnoticed: {:?}",
+                out
+            );
+        }
+    }
+
+    /// When mprotect fails the variant says so and aborts instead of handing out a block
+    /// without a guard page.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn macos_variant_aborts_when_the_guard_page_cannot_be_protected() {
+        use std::os::unix::process::ExitStatusExt;
+        let Some(harness) = MacosHarness::build(
+            include_str!("../tests/fixtures/sanitiser_noguard.c"),
+            &MACOS_NO_ALIGNED,
+        ) else {
+            return;
+        };
+        let out = harness.run(&[]);
+        if out.status.code() == Some(77) {
+            eprintln!("SKIP: this system does not allow a seccomp filter");
+            return;
+        }
+        assert_eq!(out.status.signal(), Some(6), "{:?}", out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cannot protect the guard page") && stderr.contains("mprotect failed"),
+            "no explanation: {stderr}"
+        );
+        assert_eq!(out.stdout, b"before\n");
     }
 
     #[cfg(target_os = "linux")]

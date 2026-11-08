@@ -442,3 +442,123 @@ fn overflowing_a_valloc_pvalloc_or_reallocarray_block_is_reported() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// C5: aligned allocation (posix_memalign, aligned_alloc, memalign), and a guard page that
+// cannot be protected
+// ---------------------------------------------------------------------------------------
+
+const ALIGNED: &str = include_str!("fixtures/sanitiser_aligned.c");
+const NOGUARD: &str = include_str!("fixtures/sanitiser_noguard.c");
+
+#[test]
+fn aligned_allocation_validates_its_arguments_and_returns_what_posix_says() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let got = build_and_run("aligned", ALIGNED, &[]);
+    assert_eq!(got.code, Some(0), "{}", got.describe());
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        "OK\n",
+        "{}",
+        got.describe()
+    );
+}
+
+/// Overflowing an aligned block by one byte is reported, whatever the alignment; writing
+/// exactly the requested size is not.
+#[test]
+fn aligned_blocks_are_guarded_like_the_others() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let bin = compile_bin_flags(dir.path(), "aligned", ALIGNED, &["-O0"]);
+    let lib = preload_lib(dir.path());
+    for function in ["posix_memalign", "aligned_alloc", "memalign"] {
+        for alignment in [16usize, 32, 64, 256, 4096, 65536] {
+            for size in [1usize, 15, 16, 17, 100, 4095, 4096, 5000] {
+                let (a, s) = (alignment.to_string(), size.to_string());
+                let got = run_preloaded(&bin, &lib, &[function, &a, &s, "1"]);
+                assert_eq!(
+                    got.code,
+                    Some(CRASHED),
+                    "an overflow of {function}({alignment}, {size}) went unnoticed: {}",
+                    got.describe()
+                );
+                let got = run_preloaded(&bin, &lib, &[function, &a, &s, "0"]);
+                assert!(
+                    got.code == Some(0) && got.stdout == b"SURVIVED\n" && got.stderr.is_empty(),
+                    "a correct use of {function}({alignment}, {size}) was disturbed: {}",
+                    got.describe()
+                );
+            }
+        }
+    }
+}
+
+/// The library asks the system for the page size. A program that says its pages are 16 KiB
+/// (as on some arm64 kernels) must get valloc blocks aligned to 16 KiB, and the guard page
+/// that ends a block has to follow that size too. (The kernel here still has 4 KiB pages,
+/// so this only shows that the number is not hard-coded.)
+#[test]
+fn the_page_size_comes_from_the_system() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let bin = compile_bin_flags(
+        dir.path(),
+        "aligned16k",
+        ALIGNED,
+        &["-O0", "-rdynamic", "-DFAKE_PAGE_SIZE=16384"],
+    );
+    let lib = preload_lib(dir.path());
+    let got = run_preloaded(&bin, &lib, &[]);
+    assert_eq!(got.code, Some(0), "{}", got.describe());
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        "OK\n",
+        "{}",
+        got.describe()
+    );
+    for (function, alignment, size) in [
+        ("posix_memalign", "64", "100"),
+        ("posix_memalign", "16", "16384"),
+        ("memalign", "16", "16"),
+    ] {
+        let got = run_preloaded(&bin, &lib, &[function, alignment, size, "1"]);
+        assert_eq!(
+            got.code,
+            Some(CRASHED),
+            "an overflow of {function}({alignment}, {size}) went unnoticed: {}",
+            got.describe()
+        );
+    }
+}
+
+/// Exit status of the no-guard program when the system does not let it install a seccomp
+/// filter.
+const NO_SECCOMP: i32 = 77;
+
+#[test]
+fn a_guard_page_that_cannot_be_protected_aborts_with_a_message() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let got = build_and_run("noguard", NOGUARD, &[]);
+    if got.code == Some(NO_SECCOMP) {
+        eprintln!("SKIP: this system does not allow a seccomp filter");
+        return;
+    }
+    assert_eq!(got.signal, Some(6), "{}", got.describe());
+    let stderr = String::from_utf8_lossy(&got.stderr);
+    assert!(
+        stderr.contains("cannot protect the guard page") && stderr.contains("mprotect failed"),
+        "no explanation: {}",
+        got.describe()
+    );
+    // The block before the failure was fine; the program did not carry on.
+    assert_eq!(got.stdout, b"before\n", "{}", got.describe());
+}

@@ -21,6 +21,7 @@ const HUGE: &str = include_str!("fixtures/sanitiser_huge.c");
 const CANARY: &str = include_str!("fixtures/sanitiser_canary.c");
 const QUARANTINE: &str = include_str!("fixtures/sanitiser_win_quarantine.c");
 const FOREIGN: &str = include_str!("fixtures/sanitiser_win_foreign.c");
+const NOGUARD: &str = include_str!("fixtures/sanitiser_win_noguard.c");
 
 /// Calls the Windows DLL does not have.
 const NO_ALIGNED: [&str; 3] = ["-DNO_MEMALIGN", "-DNO_ALIGNED_ALLOC", "-DNO_POSIX_MEMALIGN"];
@@ -194,6 +195,30 @@ fn windows_blocks_of_the_c_runtime_keep_their_data_in_realloc() {
     if let Some(fixture) = WindowsFixture::build(FOREIGN, &[]) {
         assert_ok(&fixture.run());
     }
+}
+
+/// When VirtualProtect fails for the guard page the DLL says so and ends the process (exit
+/// code 134), instead of handing out a block without a guard.
+#[test]
+fn windows_aborts_when_the_guard_page_cannot_be_protected() {
+    let Some(fixture) = WindowsFixture::build(NOGUARD, &[]) else {
+        return;
+    };
+    let got = fixture.run();
+    assert_eq!(got.code, Some(134), "{}", got.describe());
+    let stderr = String::from_utf8_lossy(&got.stderr);
+    assert!(
+        stderr.contains("cannot protect the guard page") && stderr.contains("VirtualProtect"),
+        "no explanation: {}",
+        got.describe()
+    );
+    // The block before the failure was fine; the program did not carry on.
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout).trim_end(),
+        "before",
+        "{}",
+        got.describe()
+    );
 }
 
 #[test]
