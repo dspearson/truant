@@ -752,6 +752,12 @@ pub fn generate_init_code(
     })
 }
 
+/// A forward distance for a short (rel8) jump. The generators are deterministic, so a
+/// distance that does not fit is a bug in the generator, caught by its tests.
+fn short_jump(distance: usize) -> u8 {
+    u8::try_from(distance).expect("short jump out of range")
+}
+
 /// Generate the SHM init code for shared objects (.so files).
 ///
 /// Unlike `generate_init_code` which walks the ELF entry stack for envp,
@@ -829,43 +835,60 @@ pub fn generate_so_init_code(
     code.extend_from_slice(&[0x48, 0xBD]); // mov rbp, imm64
     code.extend_from_slice(&needle_q.to_le_bytes());
 
+    // r15 = bytes carried over from the previous read. The variable can start in one read
+    // and end in the next, so the tail that cannot be decided yet is kept.
+    code.extend_from_slice(&[0x45, 0x31, 0xFF]); // xor r15d, r15d
+
     // ============================================================
     // Read + scan loop
     // ============================================================
     // .read_loop:
     let read_loop = code.len();
 
-    // SYS_read(r13d, rsp, BUF_SIZE)
+    // SYS_read(r13d, rsp + r15, BUF_SIZE - r15)
     code.extend_from_slice(&[0xB8]); // mov eax, 0 (SYS_read)
     code.extend_from_slice(&0u32.to_le_bytes());
     code.extend_from_slice(&[0x44, 0x89, 0xEF]); // mov edi, r13d (fd)
-    code.extend_from_slice(&[0x48, 0x8D, 0x34, 0x24]); // lea rsi, [rsp] (buffer)
+    code.extend_from_slice(&[0x4A, 0x8D, 0x34, 0x3C]); // lea rsi, [rsp + r15]
     code.extend_from_slice(&[0xBA]); // mov edx, BUF_SIZE
     code.extend_from_slice(&BUF_SIZE.to_le_bytes());
+    code.extend_from_slice(&[0x44, 0x29, 0xFA]); // sub edx, r15d
     code.extend_from_slice(&[0x0F, 0x05]); // syscall
 
     // test rax, rax
     code.extend_from_slice(&[0x48, 0x85, 0xC0]);
-    // jle .close_fd  ; EOF (0) or error (<0)
-    let jle_close_pos = code.len();
-    code.extend_from_slice(&[0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // jle rel32 placeholder
+    // js .close_fd  ; read error
+    let js_close_pos = code.len();
+    code.extend_from_slice(&[0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // js rel32 placeholder
 
-    // Set up scan pointers: rbx = scan start, r14 = scan end
-    // lea rbx, [rsp]
-    code.extend_from_slice(&[0x48, 0x8D, 0x1C, 0x24]);
-    // lea r14, [rsp + rax]  ; rsp + bytes_read
-    code.extend_from_slice(&[0x4C, 0x8D, 0x34, 0x04]); // lea r14, [rsp + rax]
+    // r10d = bytes needed from a position to decide about it: the 13-byte prefix, up to
+    // 10 digits and a terminator. mov leaves the flags of the test alone.
+    code.extend_from_slice(&[0x41, 0xBA]); // mov r10d, 24
+    code.extend_from_slice(&24u32.to_le_bytes());
+    code.extend_from_slice(&[0x75, 0x06]); // jnz .have_data (rax > 0: skip the next mov)
+    // End of file: nothing more will come, so the prefix is enough and the digits end at
+    // the sentinel written below.
+    code.extend_from_slice(&[0x41, 0xBA]); // mov r10d, 13
+    code.extend_from_slice(&13u32.to_le_bytes());
+
+    // .have_data: r14 = end of the valid data (carried bytes + the ones just read)
+    code.extend_from_slice(&[0x4E, 0x8D, 0x34, 0x3C]); // lea r14, [rsp + r15]
+    code.extend_from_slice(&[0x49, 0x01, 0xC6]); // add r14, rax
+    // A zero byte after the data stops the digit parse there instead of at stale buffer
+    // contents (the buffer has 16 spare bytes).
+    code.extend_from_slice(&[0x41, 0xC6, 0x06, 0x00]); // mov byte [r14], 0
+    code.extend_from_slice(&[0x48, 0x89, 0xE3]); // mov rbx, rsp
 
     // .scan_loop:
     let scan_loop = code.len();
 
-    // lea rcx, [rbx + 13]  ; need 13 bytes for "__AFL_SHM_ID="
-    code.extend_from_slice(&[0x48, 0x8D, 0x4B, 0x0D]);
-    // cmp rcx, r14  ; 0x3B = CMP r64, r/m64 (rcx - r14)
+    // lea rcx, [rbx + r10]  ; the end of what a match here would need
+    code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0x13]);
+    // cmp rcx, r14
     code.extend_from_slice(&[0x49, 0x3B, 0xCE]);
-    // ja .read_more  ; not enough data left in this chunk
-    let ja_read_more_pos = code.len();
-    code.extend_from_slice(&[0x77, 0x00]); // ja rel8 placeholder
+    // ja .tail  ; not enough data left to decide
+    let ja_tail_pos = code.len();
+    code.extend_from_slice(&[0x0F, 0x87, 0x00, 0x00, 0x00, 0x00]); // ja rel32 placeholder
 
     // cmp qword [rbx], rbp  ; "__AFL_SH"?
     code.extend_from_slice(&[0x48, 0x39, 0x2B]);
@@ -890,7 +913,7 @@ pub fn generate_so_init_code(
     // ===== FOUND! Parse decimal SHM ID at rbx + 13 =====
     // lea rbx, [rbx + 13]
     code.extend_from_slice(&[0x48, 0x8D, 0x5B, 0x0D]);
-    // xor r15, r15  ; shmid accumulator = 0
+    // xor r15, r15  ; shmid accumulator = 0 (the carry is no longer needed)
     code.extend_from_slice(&[0x4D, 0x31, 0xFF]);
 
     // .parse_loop:
@@ -918,7 +941,7 @@ pub fn generate_so_init_code(
 
     // .parse_done:
     let parse_done = code.len();
-    code[ja_parse_done_pos + 1] = (parse_done - (ja_parse_done_pos + 2)) as u8;
+    code[ja_parse_done_pos + 1] = short_jump(parse_done - (ja_parse_done_pos + 2));
 
     // Close fd before shmat
     // SYS_close(r13d)
@@ -951,18 +974,33 @@ pub fn generate_so_init_code(
 
     // .advance: (no match, try next byte)
     let advance = code.len();
-    code[jne_advance1_pos + 1] = (advance - (jne_advance1_pos + 2)) as u8;
-    code[jne_advance2_pos + 1] = (advance - (jne_advance2_pos + 2)) as u8;
-    code[jne_advance3_pos + 1] = (advance - (jne_advance3_pos + 2)) as u8;
+    code[jne_advance1_pos + 1] = short_jump(advance - (jne_advance1_pos + 2));
+    code[jne_advance2_pos + 1] = short_jump(advance - (jne_advance2_pos + 2));
+    code[jne_advance3_pos + 1] = short_jump(advance - (jne_advance3_pos + 2));
     // inc rbx
     code.extend_from_slice(&[0x48, 0xFF, 0xC3]);
     // jmp .scan_loop
     let jmp_scan_rel = (scan_loop as isize - (code.len() as isize + 2)) as i8;
     code.extend_from_slice(&[0xEB, jmp_scan_rel as u8]);
 
-    // .read_more: (not enough data in chunk, read another)
-    let read_more = code.len();
-    code[ja_read_more_pos + 1] = (read_more - (ja_read_more_pos + 2)) as u8;
+    // .tail: fewer than r10 bytes left from rbx on.
+    let tail = code.len();
+    let rel = (tail as i32) - (ja_tail_pos as i32 + 6);
+    code[ja_tail_pos + 2..ja_tail_pos + 6].copy_from_slice(&rel.to_le_bytes());
+    // At end of file (r10d == 13) nothing more can match.
+    code.extend_from_slice(&[0x41, 0x83, 0xFA, 0x0D]); // cmp r10d, 13
+    let je_close_pos = code.len();
+    code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // je .close_fd
+    // Otherwise keep the undecided tail: move [rbx, r14) to the start of the buffer and
+    // read the next chunk after it. The regions may overlap but the copy runs forwards
+    // and the source is the higher one.
+    code.extend_from_slice(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+    code.extend_from_slice(&[0x48, 0x29, 0xD9]); // sub rcx, rbx
+    code.extend_from_slice(&[0x49, 0x89, 0xCF]); // mov r15, rcx
+    code.extend_from_slice(&[0x48, 0x89, 0xDE]); // mov rsi, rbx
+    code.extend_from_slice(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
+    code.push(0xFC); // cld
+    code.extend_from_slice(&[0xF3, 0xA4]); // rep movsb
     // jmp .read_loop
     let jmp_read_rel = (read_loop as i32) - (code.len() as i32 + 5);
     code.push(0xE9);
@@ -970,8 +1008,10 @@ pub fn generate_so_init_code(
 
     // .close_fd: (EOF or error)
     let close_fd = code.len();
-    let rel = (close_fd as i32) - (jle_close_pos as i32 + 6);
-    code[jle_close_pos + 2..jle_close_pos + 6].copy_from_slice(&rel.to_le_bytes());
+    for pos in [js_close_pos, je_close_pos] {
+        let rel = (close_fd as i32) - (pos as i32 + 6);
+        code[pos + 2..pos + 6].copy_from_slice(&rel.to_le_bytes());
+    }
     // SYS_close(r13d)
     code.extend_from_slice(&[0xB8]); // mov eax, 3
     code.extend_from_slice(&3u32.to_le_bytes());
