@@ -57,7 +57,9 @@ fn default_enabled() -> bool {
 ///
 /// The hook only fires when the specified register value satisfies the
 /// comparison against the given value. Checked at runtime inside the
-/// trampoline after saving registers into the RegContext.
+/// trampoline after saving registers into the RegContext. On x86 and x86-64 a `return`
+/// hook checks it when the function is entered, against the registers as the function
+/// received them.
 ///
 /// TOML example:
 /// ```toml
@@ -108,6 +110,12 @@ pub enum HookMode {
     /// Replace the original: handler receives pointer to original stub.
     Replace,
     /// Call handler when the hooked function returns (fires at RET, not entry).
+    ///
+    /// On x86 and x86-64 the hook's `condition` and toggle are evaluated when the function
+    /// is ENTERED, where the arguments are still in their registers; the handler sees the
+    /// registers as the function left them. At most 32 activations of the function are
+    /// hooked at the same time (recursion depth plus concurrent threads): one more runs
+    /// without the hook.
     Return,
 }
 
@@ -147,6 +155,8 @@ pub struct ResolvedHook {
     pub initial_enabled: bool,
     /// Index into the return-address slot area (only set for Return mode hooks).
     /// Each Return hook gets an 8-byte slot to save/restore the original return address.
+    /// Only the AArch64 generator uses it; the x86 generators keep a pool of slots inside
+    /// the return trampoline blob so that recursion and threads do not share one slot.
     pub return_slot_index: Option<usize>,
 }
 

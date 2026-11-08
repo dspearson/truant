@@ -1,6 +1,6 @@
 //! x86_64 and x86 (PE32) hook trampoline generation.
 //!
-//! Generates trampolines for pre-hook, post-hook, and replace-hook modes.
+//! Generates trampolines for pre-hook, post-hook, replace-hook and return-hook modes.
 //! x86_64 trampolines save/restore a RegContext (144 bytes) and manage the
 //! red zone, stack alignment, and displaced instruction relocation.
 //! PE32 (32-bit x86) trampolines use a smaller RegContext (40 bytes), cdecl
@@ -294,15 +294,19 @@ pub fn generate_hook_trampoline(
 /// Generate a pair of trampolines for a Return mode hook.
 ///
 /// Return hooks require two trampolines:
-/// 1. **Entry trampoline** (placed at `entry_va`): saves the original return address
-///    to a data slot, replaces it with the return trampoline VA, then runs the
-///    displaced instructions and jumps into the function body.
-/// 2. **Return trampoline** (placed at `ret_tramp_va`): when the function hits RET,
-///    saves registers, calls the handler, restores registers, then jumps back to the
-///    original caller via the saved return address.
+/// 1. **Entry trampoline** (placed at `entry_va`, at most [`RETURN_ENTRY_MAX_SIZE`] bytes):
+///    evaluates the hook's toggle and condition (the condition sees the function's
+///    arguments, not its result), claims a free slot of the hook's pool for the original
+///    return address, replaces the return address with the stub of that slot, then runs
+///    the displaced instructions and jumps into the function body. When the pool of
+///    [`RETURN_POOL_SLOTS`] slots is full the activation runs without the hook.
+/// 2. **Return blob** (placed at `ret_tramp_va`, 8-byte aligned): the stubs, the common
+///    return code and the slot pool. When the function hits RET, its stub enters the
+///    common code, which saves the registers, calls the handler, restores them, frees the
+///    slot and returns to the original caller.
 ///
-/// The `return_slot_va` is the VA of an 8-byte data slot used to store the
-/// original return address between entry and return.
+/// The x86 generators ignore `return_slot_va` (the pool lives in the return blob); only the
+/// AArch64 generator uses that 8-byte data slot.
 pub fn generate_return_hook_trampolines(
     rctx: &ReturnHookContext,
     hook: &ResolvedHook,
@@ -863,6 +867,13 @@ fn fixup_toggle_skip(code: &mut [u8], fixup_pos: usize, skip_target_offset: usiz
 ///
 /// Returns the number of bytes emitted.
 fn emit_save_regs(code: &mut Vec<u8>, target_va: u64, windows_abi: bool) {
+    emit_save_regs_biased(code, target_va, windows_abi, 0);
+}
+
+/// As [`emit_save_regs`], for a trampoline that pushed `rsp_bias` bytes of its own
+/// before skipping the red zone: the saved `rsp` is what the hooked code had, so the
+/// bias is added back.
+fn emit_save_regs_biased(code: &mut Vec<u8>, target_va: u64, windows_abi: bool, rsp_bias: i32) {
     // Store GPRs into RegContext at [rsp].
     // Layout: rax=+0, rbx=+8, rcx=+16, rdx=+24, rsi=+32, rdi=+40,
     //         rbp=+48, rsp=+56, r8=+64, r9=+72, r10=+80, r11=+88,
@@ -878,10 +889,10 @@ fn emit_save_regs(code: &mut Vec<u8>, target_va: u64, windows_abi: bool) {
     emit_mov_to_rsp_off(code, 0x48, 0x89, 0x2C, 48); // rbp -> +48
 
     // For RSP, we need to compute the original RSP value:
-    // original_rsp = current_rsp + REG_CONTEXT_SIZE + red_zone
+    // original_rsp = current_rsp + REG_CONTEXT_SIZE + red_zone (+ the caller's own pushes)
     // lea rax, [rsp + delta]
     // mov [rsp+56], rax
-    let orig_rsp_delta = (REG_CONTEXT_SIZE as i32) + red_zone_size(windows_abi);
+    let orig_rsp_delta = (REG_CONTEXT_SIZE as i32) + red_zone_size(windows_abi) + rsp_bias;
     // lea rax, [rsp + delta]   ; 48 8D 84 24 <disp32>
     code.extend_from_slice(&[0x48, 0x8D, 0x84, 0x24]);
     code.extend_from_slice(&orig_rsp_delta.to_le_bytes());
@@ -1547,71 +1558,306 @@ fn generate_replace_hook_trampoline(
     })
 }
 
-/// Generate an x86_64 return hook: entry trampoline + return trampoline.
+// ===========================================================================
+// Return hooks (x86-64 and PE32)
+// ===========================================================================
+//
+// A return hook calls its handler when the hooked function returns. The entry trampoline
+// therefore replaces the function's return address with the address of a stub of its own
+// and has to remember the real one until then.
+//
+// One memory slot per hook is not enough: a recursive call, or a second thread inside the
+// function, overwrites the slot and the first `ret` goes to the wrong place. So every hook
+// owns a pool of `RETURN_POOL_SLOTS` slots. An activation claims a free slot with
+// `lock cmpxchg` (slot 0 -> return address) and gets the stub that belongs to that slot as
+// its return address; when the pool is full the activation runs without the hook. The stub
+// pushes its slot number and enters the common return code, which calls the handler, frees
+// the slot and returns to the real caller.
+//
+// The blob at `ret_tramp_va` is laid out as
+//
+//   stubs   RETURN_POOL_SLOTS * 8 bytes   push imm8 (slot); jmp common; nop
+//   common  the register save, handler call, restore and release
+//   pool    RETURN_POOL_SLOTS * 8 bytes   zero = free, else the saved return address
+//
+// The pool is writable because the new segment is RWX in every format the x86 generators
+// serve (ELF, PE, Mach-O x86-64). The data slot that the patchers still reserve per return
+// hook (`ReturnHookContext::return_slot_va`) is only used by the AArch64 generator.
+
+/// How many activations of one return hook can be in flight at the same time (recursion
+/// depth plus concurrent threads). One more activation runs without the hook.
+pub const RETURN_POOL_SLOTS: usize = 32;
+
+/// Space in bytes that the patchers reserve for the entry trampoline of a return hook,
+/// in front of the return blob.
+pub const RETURN_ENTRY_MAX_SIZE: usize = 256;
+
+/// Bytes per pool slot; naturally aligned, which the atomic claim needs.
+const RETURN_SLOT_SIZE: u64 = 8;
+
+/// Bytes per return stub: `push imm8` (2) + `jmp rel32` (5) + `nop` (1).
+const RETURN_STUB_SIZE: u64 = 8;
+
+/// Size of the stub table at the start of the return blob.
+const RETURN_STUB_TABLE: u64 = RETURN_POOL_SLOTS as u64 * RETURN_STUB_SIZE;
+
+/// Size of the slot pool at the end of the return blob.
+const RETURN_POOL_BYTES: usize = RETURN_POOL_SLOTS * RETURN_SLOT_SIZE as usize;
+
+/// Emit a short conditional jump with a placeholder displacement and return the offset of
+/// its rel8 operand, for [`patch_rel8`].
+fn emit_jcc_rel8(code: &mut Vec<u8>, opcode: u8) -> usize {
+    code.extend_from_slice(&[opcode, 0]);
+    code.len() - 1
+}
+
+/// Point the short jump whose rel8 operand is at `operand` to the code offset `target`.
+fn patch_rel8(code: &mut [u8], operand: usize, target: usize) -> Result<()> {
+    let rel = i8::try_from(target as i64 - (operand as i64 + 1))
+        .context("a short jump in a return trampoline is out of range")?;
+    code[operand] = rel as u8;
+    Ok(())
+}
+
+/// The address of the slot pool: right after the common code, 8-byte aligned.
+fn return_pool_va(common_va: u64, common_len: usize) -> u64 {
+    (common_va + common_len as u64 + RETURN_SLOT_SIZE - 1) & !(RETURN_SLOT_SIZE - 1)
+}
+
+/// Put the return blob together: the stub table, the common code, padding and the zeroed
+/// slot pool at `pool_va`.
+fn assemble_return_blob(
+    stubs_va: u64,
+    common_va: u64,
+    common: &[u8],
+    pool_va: u64,
+) -> Result<Vec<u8>> {
+    let pool_offset = (pool_va - stubs_va) as usize;
+    let mut blob = Vec::with_capacity(pool_offset + RETURN_POOL_BYTES);
+    for slot in 0..RETURN_POOL_SLOTS {
+        let stub_va = stubs_va + slot as u64 * RETURN_STUB_SIZE;
+        // push slot (imm8, sign-extended; the slot number is below 128); jmp common; nop
+        blob.extend_from_slice(&[0x6A, slot as u8, 0xE9]);
+        blob.extend_from_slice(&crate::addr::rel32(stub_va + 7, common_va)?.to_le_bytes());
+        blob.push(0x90);
+    }
+    blob.extend_from_slice(common);
+    blob.resize(pool_offset, 0xCC);
+    blob.resize(pool_offset + RETURN_POOL_BYTES, 0);
+    Ok(blob)
+}
+
+/// Refuse an entry trampoline that does not fit the space reserved in front of the
+/// return blob (the patchers place the blob `RETURN_ENTRY_MAX_SIZE` bytes after it).
+fn check_return_entry_size(
+    entry: &[u8],
+    entry_va: u64,
+    stubs_va: u64,
+    target_va: u64,
+) -> Result<()> {
+    let room = stubs_va
+        .saturating_sub(entry_va)
+        .min(RETURN_ENTRY_MAX_SIZE as u64);
+    anyhow::ensure!(
+        entry.len() as u64 <= room,
+        "return hook at 0x{target_va:x}: the entry trampoline is {} bytes but only {room} are \
+         reserved for it",
+        entry.len(),
+    );
+    Ok(())
+}
+
+/// Map an x86-64 register name to its number in an instruction encoding.
+fn x86_64_register_number(reg: &str) -> Result<u8> {
+    Ok(match reg {
+        "rax" => 0,
+        "rcx" => 1,
+        "rdx" => 2,
+        "rbx" => 3,
+        "rsp" => 4,
+        "rbp" => 5,
+        "rsi" => 6,
+        "rdi" => 7,
+        "r8" => 8,
+        "r9" => 9,
+        "r10" => 10,
+        "r11" => 11,
+        "r12" => 12,
+        "r13" => 13,
+        "r14" => 14,
+        "r15" => 15,
+        _ => anyhow::bail!("unknown x86_64 register '{}'", reg),
+    })
+}
+
+/// The condition check of a return hook's entry trampoline: compare a register as the
+/// function sees it on entry, and emit a Jcc rel32 that skips the hook when the condition
+/// is FALSE. Returns the offset of the Jcc's displacement, for [`fixup_condition_skip`].
 ///
-/// **Entry trampoline** (placed at the hook site):
-///   1. Save rax (scratch)
-///   2. Load original return address from [rsp+8] (the RA pushed by the CALL)
-///   3. Store it to the return-address data slot (RIP-relative)
-///   4. Load return trampoline VA into rax
-///   5. Overwrite [rsp+8] with return trampoline VA
-///   6. Restore rax
-///   7. Execute relocated displaced instructions
-///   8. JMP to function body (target_va + displaced_len)
+/// A return hook's condition is evaluated here and not at the `ret`: that is where the
+/// arguments are still in their registers. The entry trampoline has pushed `r11`, `rdx`,
+/// `rcx` and `rax` (in that order, so `[rsp]` is r11) after `rflags`, with the return
+/// address above them; every other register is untouched. The subject goes into r11 and
+/// the mask or the wide constant through rax, which are free to use.
+fn emit_entry_condition_check_x86_64(
+    code: &mut Vec<u8>,
+    condition: &HookCondition,
+    return_address_offset: u8,
+) -> Result<usize> {
+    match x86_64_register_number(&condition.register)? {
+        // mov r11, [rsp + saved offset]
+        0 => code.extend_from_slice(&[0x4C, 0x8B, 0x5C, 0x24, 24]), // rax
+        1 => code.extend_from_slice(&[0x4C, 0x8B, 0x5C, 0x24, 16]), // rcx
+        2 => code.extend_from_slice(&[0x4C, 0x8B, 0x5C, 0x24, 8]),  // rdx
+        11 => code.extend_from_slice(&[0x4C, 0x8B, 0x1C, 0x24]),    // r11
+        // rsp at the hook site is the address of the return address.
+        // lea r11, [rsp + return_address_offset]
+        4 => code.extend_from_slice(&[0x4C, 0x8D, 0x5C, 0x24, return_address_offset]),
+        // mov r11, reg
+        n => code.extend_from_slice(&[0x49 | ((n >> 3) << 2), 0x89, 0xC3 | ((n & 7) << 3)]),
+    }
+
+    match condition.op {
+        CondOp::BitSet | CondOp::BitClear => {
+            // mov rax, imm64
+            code.extend_from_slice(&[0x48, 0xB8]);
+            code.extend_from_slice(&condition.value.to_le_bytes());
+            if condition.op == CondOp::BitSet {
+                // All mask bits set: (reg & mask) == mask.
+                code.extend_from_slice(&[0x49, 0x21, 0xC3]); // and r11, rax
+                code.extend_from_slice(&[0x49, 0x39, 0xC3]); // cmp r11, rax
+            } else {
+                // All mask bits clear: (reg & mask) == 0.
+                code.extend_from_slice(&[0x49, 0x85, 0xC3]); // test r11, rax
+            }
+        }
+        _ => {
+            if condition.value <= i32::MAX as u64 {
+                // cmp r11, imm32 (sign-extended)
+                code.extend_from_slice(&[0x49, 0x81, 0xFB]);
+                code.extend_from_slice(&(condition.value as u32).to_le_bytes());
+            } else {
+                // mov rax, imm64; cmp r11, rax
+                code.extend_from_slice(&[0x48, 0xB8]);
+                code.extend_from_slice(&condition.value.to_le_bytes());
+                code.extend_from_slice(&[0x49, 0x39, 0xC3]);
+            }
+        }
+    }
+
+    code.extend_from_slice(&[0x0F, jcc_skip_opcode(condition.op)]);
+    let fixup_pos = code.len();
+    code.extend_from_slice(&0i32.to_le_bytes()); // placeholder displacement
+    Ok(fixup_pos)
+}
+
+/// Build the entry trampoline of an x86-64 return hook (see [`generate_return_hook_trampolines`]).
 ///
-/// **Return trampoline** (jumped to when the function returns):
-///   1. Skip red zone + allocate RegContext + save regs
-///   2. [Toggle check if toggle_va present]
-///   3. [Condition check if condition present]
-///   4. mov rdi, rsp (arg1 = &RegContext)
-///   5. Call handler
-///   6. Restore regs + deallocate + restore red zone
-///   7. Load saved original RA from data slot
-///   8. Push it and RET (return to original caller)
-fn generate_return_hook_trampolines_x86_64(
+/// ```text
+///   pushfq; push rax; push rcx; push rdx; push r11   ; scratch, below the return address
+///   [toggle off          -> .skip]
+///   [condition is false  -> .skip]                   ; the arguments are still live here
+///   mov  rdx, [rsp+40]                               ; the real return address
+///   lea  r11, [rip+pool]
+///   mov  ecx, 32
+/// .try:
+///   cmp  qword [r11], 0
+///   jne  .next
+///   xor  eax, eax
+///   lock cmpxchg [r11], rdx                          ; claim: slot = 0 -> return address
+///   je   .claimed
+/// .next:
+///   add  r11, 8
+///   dec  ecx
+///   jnz  .try
+///   jmp  .skip                                       ; pool full: this activation is not hooked
+/// .claimed:
+///   lea  rax, [r11 + (stubs - pool)]                 ; the stub of the claimed slot
+///   mov  [rsp+40], rax                               ; becomes the return address
+/// .skip:
+///   pop r11; pop rdx; pop rcx; pop rax; popfq
+///   <displaced instructions>
+///   jmp  function body
+/// ```
+fn build_return_entry_x86_64(
     rctx: &ReturnHookContext,
     hook: &ResolvedHook,
-    windows_abi: bool,
-) -> Result<(Trampoline, Trampoline)> {
+    pool_va: u64,
+    stubs_va: u64,
+) -> Result<Vec<u8>> {
+    // After the five pushes: [rsp] r11, [rsp+8] rdx, [rsp+16] rcx, [rsp+24] rax,
+    // [rsp+32] rflags, [rsp+40] the return address.
+    const RETURN_ADDRESS: u8 = 40;
     let entry_va = rctx.entry_va;
-    let ret_tramp_va = rctx.ret_tramp_va;
-    let hook_data_va = rctx.hook_data_va;
-    let shellcode_va = rctx.shellcode_va;
-    let toggle_va = rctx.toggle_va;
-    let return_slot_va = rctx.return_slot_va;
     let return_va = hook.target_va + hook.displaced_len as u64;
+    let mut code = Vec::with_capacity(192);
 
-    // === Entry trampoline ===
-    let mut entry = Vec::with_capacity(128);
+    code.push(0x9C); // pushfq
+    code.push(0x50); // push rax
+    code.push(0x51); // push rcx
+    code.push(0x52); // push rdx
+    code.extend_from_slice(&[0x41, 0x53]); // push r11
 
-    // push rax (save scratch)
-    entry.push(0x50);
+    // A disabled hook or a false condition leaves the return address alone.
+    let mut skips = Vec::new();
+    if let Some(toggle_va) = rctx.toggle_va {
+        skips.push(emit_toggle_check_x86_64(&mut code, entry_va, toggle_va));
+    }
+    if let Some(ref condition) = hook.condition {
+        skips.push(emit_entry_condition_check_x86_64(
+            &mut code,
+            condition,
+            RETURN_ADDRESS,
+        )?);
+    }
 
-    // mov rax, [rsp+8] — load original return address
-    // The stack at this point: [rax_saved] [original_RA] ...
-    // rsp+0 = saved rax, rsp+8 = original RA
-    entry.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x08]);
+    // mov rdx, [rsp+40]
+    code.extend_from_slice(&[0x48, 0x8B, 0x54, 0x24, RETURN_ADDRESS]);
+    // lea r11, [rip+pool]
+    code.extend_from_slice(&[0x4C, 0x8D, 0x1D]);
+    let next_ip = entry_va + code.len() as u64 + 4;
+    code.extend_from_slice(&crate::addr::rel32(next_ip, pool_va)?.to_le_bytes());
+    // mov ecx, RETURN_POOL_SLOTS
+    code.push(0xB9);
+    code.extend_from_slice(&(RETURN_POOL_SLOTS as u32).to_le_bytes());
 
-    // mov [rip+disp], rax — store original RA to data slot
-    let rip_after_store = entry_va + entry.len() as u64 + 7;
-    let store_disp = (return_slot_va as i64 - rip_after_store as i64) as i32;
-    entry.extend_from_slice(&[0x48, 0x89, 0x05]); // mov [rip+disp32], rax
-    entry.extend_from_slice(&store_disp.to_le_bytes());
+    let try_slot = code.len();
+    code.extend_from_slice(&[0x49, 0x83, 0x3B, 0x00]); // cmp qword [r11], 0
+    let jne_next = emit_jcc_rel8(&mut code, 0x75); // jne .next: do not lock a taken slot
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    code.extend_from_slice(&[0xF0, 0x49, 0x0F, 0xB1, 0x13]); // lock cmpxchg [r11], rdx
+    let je_claimed = emit_jcc_rel8(&mut code, 0x74); // je .claimed
+    let next_slot = code.len(); // .next:
+    patch_rel8(&mut code, jne_next, next_slot)?;
+    code.extend_from_slice(&[0x49, 0x83, 0xC3, RETURN_SLOT_SIZE as u8]); // add r11, 8
+    code.extend_from_slice(&[0xFF, 0xC9]); // dec ecx
+    let jnz_try = emit_jcc_rel8(&mut code, 0x75); // jnz .try
+    patch_rel8(&mut code, jnz_try, try_slot)?;
+    code.push(0xE9); // jmp .skip: every slot is taken
+    skips.push(code.len());
+    code.extend_from_slice(&0i32.to_le_bytes());
+    let claimed = code.len(); // .claimed:
+    patch_rel8(&mut code, je_claimed, claimed)?;
 
-    // lea rax, [rip+disp] — load return trampoline VA
-    let rip_after_lea = entry_va + entry.len() as u64 + 7;
-    let lea_disp = (ret_tramp_va as i64 - rip_after_lea as i64) as i32;
-    entry.extend_from_slice(&[0x48, 0x8D, 0x05]); // lea rax, [rip+disp32]
-    entry.extend_from_slice(&lea_disp.to_le_bytes());
+    // lea rax, [r11 + (stubs - pool)]
+    code.extend_from_slice(&[0x49, 0x8D, 0x83]);
+    code.extend_from_slice(&crate::addr::rel32(pool_va, stubs_va)?.to_le_bytes());
+    // mov [rsp+40], rax
+    code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, RETURN_ADDRESS]);
 
-    // mov [rsp+8], rax — overwrite return address with return trampoline VA
-    entry.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x08]);
+    // .skip:
+    let skip_target = code.len();
+    for fixup in skips {
+        fixup_condition_skip(&mut code, fixup, skip_target);
+    }
+    code.extend_from_slice(&[0x41, 0x5B]); // pop r11
+    code.push(0x5A); // pop rdx
+    code.push(0x59); // pop rcx
+    code.push(0x58); // pop rax
+    code.push(0x9D); // popfq
 
-    // pop rax (restore scratch)
-    entry.push(0x58);
-
-    // Relocated displaced instructions
-    let displaced_va = entry_va + entry.len() as u64;
+    // The displaced instructions, then back into the function body.
+    let displaced_va = entry_va + code.len() as u64;
     let relocated = relocate_instructions(&hook.displaced_bytes, hook.target_va, displaced_va)
         .with_context(|| {
             format!(
@@ -1619,106 +1865,131 @@ fn generate_return_hook_trampolines_x86_64(
                 hook.target_va,
             )
         })?;
-    entry.extend_from_slice(&relocated);
+    code.extend_from_slice(&relocated);
+    code.push(0xE9); // jmp return_va
+    let next_ip = entry_va + code.len() as u64 + 4;
+    code.extend_from_slice(&crate::addr::rel32(next_ip, return_va)?.to_le_bytes());
+    Ok(code)
+}
 
-    // JMP return_va (continue function body)
-    let jmp_ip = entry_va + entry.len() as u64 + 5;
-    let jmp_rel = (return_va as i64 - jmp_ip as i64) as i32;
-    entry.push(0xE9);
-    entry.extend_from_slice(&jmp_rel.to_le_bytes());
+/// Build the common return code of an x86-64 return hook: what every stub jumps to,
+/// entered with the stub's slot number on top of the stack.
+///
+/// ```text
+///   slot number -> slot address (without disturbing r10/r11)
+///   <red zone skip> <RegContext + XMM save, rsp biased by the slot address on the stack>
+///   [toggle off -> skip the call]
+///   call handler (aligned)
+///   <restore>
+///   pop  r11                      ; the slot address
+///   push qword [r11]              ; the real return address ...
+///   mov  qword [r11], 0           ; ... then free the slot
+///   ret
+/// ```
+///
+/// Only r10 and r11 are clobbered after the final restore, and both are caller-saved in
+/// the System V and Windows x64 ABIs.
+fn build_return_common_x86_64(
+    common_va: u64,
+    pool_va: u64,
+    hook: &ResolvedHook,
+    rctx: &ReturnHookContext,
+    windows_abi: bool,
+) -> Result<Vec<u8>> {
+    let mut code = Vec::with_capacity(768);
 
-    let entry_tramp = Trampoline {
-        va: entry_va,
-        code: entry,
-    };
+    // [rsp] = the slot number pushed by the stub. Replace it with the slot's address.
+    code.extend_from_slice(&[0x41, 0x52]); // push r10
+    code.extend_from_slice(&[0x41, 0x53]); // push r11
+    code.extend_from_slice(&[0x4C, 0x8B, 0x5C, 0x24, 0x10]); // mov r11, [rsp+16]
+    code.extend_from_slice(&[0x4C, 0x8D, 0x15]); // lea r10, [rip+pool]
+    let next_ip = common_va + code.len() as u64 + 4;
+    code.extend_from_slice(&crate::addr::rel32(next_ip, pool_va)?.to_le_bytes());
+    code.extend_from_slice(&[0x4F, 0x8D, 0x1C, 0xDA]); // lea r11, [r10 + r11*8]
+    code.extend_from_slice(&[0x4C, 0x89, 0x5C, 0x24, 0x10]); // mov [rsp+16], r11
+    code.extend_from_slice(&[0x41, 0x5B]); // pop r11
+    code.extend_from_slice(&[0x41, 0x5A]); // pop r10
 
-    // === Return trampoline ===
-    let mut ret_code = Vec::with_capacity(512);
+    // The register context. The slot address pushed above is 8 bytes the hooked code did
+    // not have on its stack.
+    emit_red_zone_skip(&mut code, windows_abi);
+    emit_lea_rsp_sub(&mut code, REG_CONTEXT_SIZE as u32);
+    emit_save_regs_biased(&mut code, hook.target_va, windows_abi, 8);
+    emit_save_xmm(&mut code);
 
-    // 1. Skip red zone
-    emit_red_zone_skip(&mut ret_code, windows_abi);
+    // The hook may have been switched off since the function was entered.
+    let toggle_fixup = rctx
+        .toggle_va
+        .map(|toggle_va| emit_toggle_check_x86_64(&mut code, common_va, toggle_va));
 
-    // 2. Allocate RegContext (lea to avoid clobbering flags)
-    ret_code.extend_from_slice(&[0x48, 0x8D, 0xA4, 0x24]);
-    ret_code.extend_from_slice(&((-(REG_CONTEXT_SIZE as i32)) as u32).to_le_bytes());
-
-    // 3. Save all registers
-    emit_save_regs(&mut ret_code, hook.target_va, windows_abi);
-    emit_save_xmm(&mut ret_code);
-
-    // 3a. Toggle check (if present).
-    let toggle_fixup =
-        toggle_va.map(|tva| emit_toggle_check_x86_64(&mut ret_code, ret_tramp_va, tva));
-
-    // 3b. Condition check (if present).
-    let cond_fixup = if let Some(ref cond) = hook.condition {
-        Some(emit_condition_check_x86_64(&mut ret_code, cond)?)
-    } else {
-        None
-    };
-
-    // 4. arg1 = &RegContext
-    emit_arg1_from_rsp(&mut ret_code, windows_abi);
-
-    // 5. Call hook handler. The return trampoline is entered by a `ret`, so `rsp` is
-    // right when the caller followed the ABI, but do not depend on that: align
-    // dynamically like every other site.
+    emit_arg1_from_rsp(&mut code, windows_abi);
     emit_aligned_hook_call(
-        &mut ret_code,
-        ret_tramp_va,
+        &mut code,
+        common_va,
         &hook.source,
-        hook_data_va,
-        shellcode_va,
+        rctx.hook_data_va,
+        rctx.shellcode_va,
         windows_abi,
     );
 
-    // 7b. Fixup condition skip target.
-    if let Some(fixup_pos) = cond_fixup {
-        let target = ret_code.len();
-        fixup_condition_skip(&mut ret_code, fixup_pos, target);
-    }
-
-    // 7c. Fixup toggle skip target.
     if let Some(fixup_pos) = toggle_fixup {
-        let target = ret_code.len();
-        fixup_toggle_skip(&mut ret_code, fixup_pos, target);
+        let target = code.len();
+        fixup_toggle_skip(&mut code, fixup_pos, target);
     }
 
-    // 8. Restore all registers
-    emit_restore_xmm(&mut ret_code);
-    emit_restore_regs(&mut ret_code);
+    emit_restore_xmm(&mut code);
+    emit_restore_regs(&mut code);
+    emit_lea_rsp_add(&mut code, REG_CONTEXT_SIZE as u32);
+    emit_red_zone_restore(&mut code, windows_abi);
 
-    // 9. Deallocate RegContext (lea to avoid clobbering flags)
-    // LEA RSP, [RSP + 144]
-    ret_code.extend_from_slice(&[0x48, 0x8D, 0xA4, 0x24]);
-    ret_code.extend_from_slice(&(REG_CONTEXT_SIZE as u32).to_le_bytes());
+    code.extend_from_slice(&[0x41, 0x5B]); // pop r11
+    code.extend_from_slice(&[0x41, 0xFF, 0x33]); // push qword [r11]
+    code.extend_from_slice(&[0x49, 0xC7, 0x03, 0x00, 0x00, 0x00, 0x00]); // mov qword [r11], 0
+    code.push(0xC3); // ret
+    Ok(code)
+}
 
-    // 10. Restore red zone
-    emit_red_zone_restore(&mut ret_code, windows_abi);
+/// Generate an x86_64 return hook: the entry trampoline (placed at the hook site) and the
+/// return blob. See the comment above for the design; the entry trampoline is described at
+/// [`build_return_entry_x86_64`] and the common return code at [`build_return_common_x86_64`].
+fn generate_return_hook_trampolines_x86_64(
+    rctx: &ReturnHookContext,
+    hook: &ResolvedHook,
+    windows_abi: bool,
+) -> Result<(Trampoline, Trampoline)> {
+    let stubs_va = rctx.ret_tramp_va;
+    anyhow::ensure!(
+        stubs_va.is_multiple_of(RETURN_SLOT_SIZE),
+        "return hook at 0x{:x}: the return trampoline address 0x{stubs_va:x} is not 8-byte aligned",
+        hook.target_va,
+    );
+    let common_va = stubs_va + RETURN_STUB_TABLE;
 
-    // 11. Load saved original RA from data slot into rax, push, restore rax, ret
-    // push rax (save rax)
-    ret_code.push(0x50);
+    // The common code has the same length whatever the pool address is, so generate it once
+    // to find where the pool goes and once more with that address.
+    let probe = build_return_common_x86_64(common_va, common_va, hook, rctx, windows_abi)?;
+    let pool_va = return_pool_va(common_va, probe.len());
+    let common = build_return_common_x86_64(common_va, pool_va, hook, rctx, windows_abi)?;
+    anyhow::ensure!(
+        common.len() == probe.len(),
+        "return hook at 0x{:x}: the length of the return code depends on the pool address",
+        hook.target_va,
+    );
 
-    // mov rax, [rip+disp] — load saved original RA from data slot
-    let rip_after_load = ret_tramp_va + ret_code.len() as u64 + 7;
-    let load_disp = (return_slot_va as i64 - rip_after_load as i64) as i32;
-    ret_code.extend_from_slice(&[0x48, 0x8B, 0x05]); // mov rax, [rip+disp32]
-    ret_code.extend_from_slice(&load_disp.to_le_bytes());
+    let entry = build_return_entry_x86_64(rctx, hook, pool_va, stubs_va)?;
+    check_return_entry_size(&entry, rctx.entry_va, stubs_va, hook.target_va)?;
 
-    // xchg rax, [rsp] — push RA, restore rax
-    // xchg rax, [rsp]: 48 87 04 24
-    ret_code.extend_from_slice(&[0x48, 0x87, 0x04, 0x24]);
-
-    // ret — return to original caller
-    ret_code.push(0xC3);
-
-    let ret_tramp = Trampoline {
-        va: ret_tramp_va,
-        code: ret_code,
-    };
-
-    Ok((entry_tramp, ret_tramp))
+    let blob = assemble_return_blob(stubs_va, common_va, &common, pool_va)?;
+    Ok((
+        Trampoline {
+            va: rctx.entry_va,
+            code: entry,
+        },
+        Trampoline {
+            va: stubs_va,
+            code: blob,
+        },
+    ))
 }
 
 // ===========================================================================
@@ -2332,52 +2603,166 @@ fn generate_pe32_chained_hook_trampoline(
     })
 }
 
-/// Generate PE32 return hook trampolines (entry + return).
+/// A virtual address as the 32-bit operand of a PE32 instruction.
+fn va32(va: u64) -> Result<u32> {
+    u32::try_from(va)
+        .map_err(|_| anyhow::anyhow!("address 0x{va:x} does not fit a 32-bit PE image"))
+}
+
+/// The PE32 counterpart of [`emit_entry_condition_check_x86_64`]: the subject goes into
+/// edx, the mask or constant through eax. The entry trampoline has pushed `eax`, `ecx` and
+/// `edx` (in that order, so `[esp]` is edx) after `eflags`, with the return address above.
+fn emit_entry_condition_check_pe32(
+    code: &mut Vec<u8>,
+    condition: &HookCondition,
+    target_va: u64,
+    return_address_offset: u8,
+) -> Result<usize> {
+    match condition.register.as_str() {
+        // mov edx, [esp + saved offset]
+        "eax" => code.extend_from_slice(&[0x8B, 0x54, 0x24, 8]),
+        "ecx" => code.extend_from_slice(&[0x8B, 0x54, 0x24, 4]),
+        "edx" => code.extend_from_slice(&[0x8B, 0x14, 0x24]),
+        "eflags" => code.extend_from_slice(&[0x8B, 0x54, 0x24, 12]),
+        // esp at the hook site is the address of the return address.
+        // lea edx, [esp + return_address_offset]
+        "esp" => code.extend_from_slice(&[0x8D, 0x54, 0x24, return_address_offset]),
+        "eip" => {
+            code.push(0xBA); // mov edx, imm32
+            code.extend_from_slice(&va32(target_va)?.to_le_bytes());
+        }
+        // mov edx, reg
+        "ebx" => code.extend_from_slice(&[0x89, 0xDA]),
+        "ebp" => code.extend_from_slice(&[0x89, 0xEA]),
+        "esi" => code.extend_from_slice(&[0x89, 0xF2]),
+        "edi" => code.extend_from_slice(&[0x89, 0xFA]),
+        other => anyhow::bail!("unknown x86 (PE32) register '{}' — use eax-edi", other),
+    }
+
+    // A 32-bit register cannot be compared against a wider value.
+    let value = u32::try_from(condition.value).map_err(|_| {
+        anyhow::anyhow!(
+            "condition value {:#x} does not fit the 32-bit register '{}'",
+            condition.value,
+            condition.register
+        )
+    })?;
+    match condition.op {
+        CondOp::BitSet => {
+            code.push(0xB8); // mov eax, imm32
+            code.extend_from_slice(&value.to_le_bytes());
+            code.extend_from_slice(&[0x21, 0xC2]); // and edx, eax
+            code.extend_from_slice(&[0x39, 0xC2]); // cmp edx, eax
+        }
+        CondOp::BitClear => {
+            code.extend_from_slice(&[0xF7, 0xC2]); // test edx, imm32
+            code.extend_from_slice(&value.to_le_bytes());
+        }
+        _ => {
+            code.extend_from_slice(&[0x81, 0xFA]); // cmp edx, imm32
+            code.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    code.extend_from_slice(&[0x0F, jcc_skip_opcode(condition.op)]);
+    let fixup_pos = code.len();
+    code.extend_from_slice(&0i32.to_le_bytes()); // placeholder displacement
+    Ok(fixup_pos)
+}
+
+/// Build the entry trampoline of a PE32 return hook: the 32-bit counterpart of
+/// [`build_return_entry_x86_64`], with absolute addresses and an 8-byte slot stride
+/// (the same as the stubs', so a slot maps to its stub by a constant offset).
 ///
-/// **Entry trampoline**: save eax, load original RA from [esp+4], store to data slot,
-/// overwrite [esp+4] with return trampoline VA, restore eax, displaced, JMP into body.
-///
-/// **Return trampoline**: save regs, call handler, restore, load saved RA, push+ret.
-///
-/// The `return_slot_va` is the VA of a 4-byte data slot for the original return address.
-fn generate_return_hook_trampolines_pe32(
+/// ```text
+///   pushfd; push eax; push ecx; push edx
+///   [toggle off -> .skip] [condition is false -> .skip]
+///   mov  edx, [esp+16]                               ; the real return address
+///   mov  ecx, pool
+/// .try:
+///   cmp  dword [ecx], 0 ; jne .next
+///   xor  eax, eax ; lock cmpxchg [ecx], edx ; je .claimed
+/// .next:
+///   add  ecx, 8 ; cmp ecx, pool_end ; jne .try
+///   jmp  .skip
+/// .claimed:
+///   lea  eax, [ecx + (stubs - pool)] ; mov [esp+16], eax
+/// .skip:
+///   pop edx; pop ecx; pop eax; popfd
+///   <displaced instructions>
+///   jmp  function body
+/// ```
+fn build_return_entry_pe32(
     rctx: &ReturnHookContext,
     hook: &ResolvedHook,
-) -> Result<(Trampoline, Trampoline)> {
+    pool_va: u64,
+    stubs_va: u64,
+) -> Result<Vec<u8>> {
+    // After the four pushes: [esp] edx, [esp+4] ecx, [esp+8] eax, [esp+12] eflags,
+    // [esp+16] the return address.
+    const RETURN_ADDRESS: u8 = 16;
     let entry_va = rctx.entry_va;
-    let ret_tramp_va = rctx.ret_tramp_va;
-    let hook_data_va = rctx.hook_data_va;
-    let shellcode_va = rctx.shellcode_va;
-    let toggle_va = rctx.toggle_va;
-    let return_slot_va = rctx.return_slot_va;
     let return_va = hook.target_va + hook.displaced_len as u64;
+    let pool_end = va32(pool_va + RETURN_POOL_BYTES as u64)?;
+    let mut code = Vec::with_capacity(160);
 
-    // === Entry trampoline ===
-    let mut entry = Vec::with_capacity(64);
+    code.push(0x9C); // pushfd
+    code.push(0x50); // push eax
+    code.push(0x51); // push ecx
+    code.push(0x52); // push edx
 
-    // push eax (save scratch)
-    entry.push(0x50);
+    let mut skips = Vec::new();
+    if let Some(toggle_va) = rctx.toggle_va {
+        skips.push(emit_toggle_check_pe32(&mut code, toggle_va));
+    }
+    if let Some(ref condition) = hook.condition {
+        skips.push(emit_entry_condition_check_pe32(
+            &mut code,
+            condition,
+            hook.target_va,
+            RETURN_ADDRESS,
+        )?);
+    }
 
-    // mov eax, [esp+4] — load original return address
-    // Stack: [saved_eax] [original_RA] ...
-    entry.extend_from_slice(&[0x8B, 0x44, 0x24, 0x04]);
+    code.extend_from_slice(&[0x8B, 0x54, 0x24, RETURN_ADDRESS]); // mov edx, [esp+16]
+    code.push(0xB9); // mov ecx, pool
+    code.extend_from_slice(&va32(pool_va)?.to_le_bytes());
 
-    // mov [return_slot_va], eax — store original RA to data slot (absolute address)
-    entry.push(0xA3); // mov [moffs32], eax
-    entry.extend_from_slice(&(return_slot_va as u32).to_le_bytes());
+    let try_slot = code.len();
+    code.extend_from_slice(&[0x83, 0x39, 0x00]); // cmp dword [ecx], 0
+    let jne_next = emit_jcc_rel8(&mut code, 0x75); // jne .next: do not lock a taken slot
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    code.extend_from_slice(&[0xF0, 0x0F, 0xB1, 0x11]); // lock cmpxchg [ecx], edx
+    let je_claimed = emit_jcc_rel8(&mut code, 0x74); // je .claimed
+    let next_slot = code.len(); // .next:
+    patch_rel8(&mut code, jne_next, next_slot)?;
+    code.extend_from_slice(&[0x83, 0xC1, RETURN_SLOT_SIZE as u8]); // add ecx, 8
+    code.extend_from_slice(&[0x81, 0xF9]); // cmp ecx, pool_end
+    code.extend_from_slice(&pool_end.to_le_bytes());
+    let jne_try = emit_jcc_rel8(&mut code, 0x75); // jne .try
+    patch_rel8(&mut code, jne_try, try_slot)?;
+    code.push(0xE9); // jmp .skip: every slot is taken
+    skips.push(code.len());
+    code.extend_from_slice(&0i32.to_le_bytes());
+    let claimed = code.len(); // .claimed:
+    patch_rel8(&mut code, je_claimed, claimed)?;
 
-    // mov eax, ret_tramp_va — load return trampoline VA
-    entry.push(0xB8); // mov eax, imm32
-    entry.extend_from_slice(&(ret_tramp_va as u32).to_le_bytes());
+    // lea eax, [ecx + (stubs - pool)]
+    code.extend_from_slice(&[0x8D, 0x81]);
+    code.extend_from_slice(&crate::addr::rel32(pool_va, stubs_va)?.to_le_bytes());
+    code.extend_from_slice(&[0x89, 0x44, 0x24, RETURN_ADDRESS]); // mov [esp+16], eax
 
-    // mov [esp+4], eax — overwrite return address
-    entry.extend_from_slice(&[0x89, 0x44, 0x24, 0x04]);
+    // .skip:
+    let skip_target = code.len();
+    for fixup in skips {
+        fixup_condition_skip(&mut code, fixup, skip_target);
+    }
+    code.push(0x5A); // pop edx
+    code.push(0x59); // pop ecx
+    code.push(0x58); // pop eax
+    code.push(0x9D); // popfd
 
-    // pop eax (restore scratch)
-    entry.push(0x58);
-
-    // Relocated displaced instructions
-    let displaced_va = entry_va + entry.len() as u64;
+    let displaced_va = entry_va + code.len() as u64;
     let relocated = relocate_instructions_pe32(&hook.displaced_bytes, hook.target_va, displaced_va)
         .with_context(|| {
             format!(
@@ -2385,71 +2770,101 @@ fn generate_return_hook_trampolines_pe32(
                 hook.target_va,
             )
         })?;
-    entry.extend_from_slice(&relocated);
+    code.extend_from_slice(&relocated);
+    code.push(0xE9); // jmp return_va
+    let next_ip = entry_va + code.len() as u64 + 4;
+    code.extend_from_slice(&crate::addr::rel32(next_ip, return_va)?.to_le_bytes());
+    Ok(code)
+}
 
-    // JMP return_va (continue function body)
-    let jmp_ip = entry_va + entry.len() as u64 + 5;
-    let jmp_rel = (return_va as i64 - jmp_ip as i64) as i32;
-    entry.push(0xE9);
-    entry.extend_from_slice(&jmp_rel.to_le_bytes());
+/// Build the common return code of a PE32 return hook, entered with the stub's slot number
+/// on top of the stack: slot address, register save, [toggle], handler call, restore, then
+/// `pop ecx; push dword [ecx]; mov dword [ecx], 0; ret`. Only ecx is clobbered after the
+/// final restore, and every i386 Windows calling convention treats it as caller-saved.
+fn build_return_common_pe32(
+    pool_va: u64,
+    hook: &ResolvedHook,
+    rctx: &ReturnHookContext,
+) -> Result<Vec<u8>> {
+    let mut code = Vec::with_capacity(160);
 
-    let entry_tramp = Trampoline {
-        va: entry_va,
-        code: entry,
-    };
+    // [esp] = the slot number pushed by the stub. Replace it with the slot's address.
+    code.push(0x51); // push ecx
+    code.extend_from_slice(&[0x8B, 0x4C, 0x24, 0x04]); // mov ecx, [esp+4]
+    code.extend_from_slice(&[0x8D, 0x0C, 0xCD]); // lea ecx, [ecx*8 + pool]
+    code.extend_from_slice(&va32(pool_va)?.to_le_bytes());
+    code.extend_from_slice(&[0x89, 0x4C, 0x24, 0x04]); // mov [esp+4], ecx
+    code.push(0x59); // pop ecx
 
-    // === Return trampoline ===
-    let mut ret_code = Vec::with_capacity(256);
+    emit_save_regs_pe32(&mut code, hook.target_va);
+    // The slot address on the stack is 4 bytes the hooked code did not have there.
+    code.extend_from_slice(&[0x83, 0x44, 0x24, 0x0C, 0x04]); // add dword [esp+12], 4
 
-    // 1. Save registers
-    emit_save_regs_pe32(&mut ret_code, hook.target_va);
+    // The hook may have been switched off since the function was entered.
+    let toggle_fixup = rctx
+        .toggle_va
+        .map(|toggle_va| emit_toggle_check_pe32(&mut code, toggle_va));
 
-    // 2. Toggle check
-    let toggle_fixup = toggle_va.map(|tva| emit_toggle_check_pe32(&mut ret_code, tva));
+    emit_hook_call_pe32(
+        &mut code,
+        &hook.source,
+        rctx.hook_data_va,
+        rctx.shellcode_va,
+        &[],
+    );
 
-    // 3. Condition check
-    let cond_fixup = if let Some(ref cond) = hook.condition {
-        Some(emit_condition_check_pe32(&mut ret_code, cond)?)
-    } else {
-        None
-    };
-
-    // 4. Call handler
-    emit_hook_call_pe32(&mut ret_code, &hook.source, hook_data_va, shellcode_va, &[]);
-
-    // 5. Fixup skips
-    if let Some(fixup_pos) = cond_fixup {
-        let target = ret_code.len();
-        fixup_condition_skip(&mut ret_code, fixup_pos, target);
-    }
     if let Some(fixup_pos) = toggle_fixup {
-        let target = ret_code.len();
-        fixup_toggle_skip(&mut ret_code, fixup_pos, target);
+        let target = code.len();
+        fixup_toggle_skip(&mut code, fixup_pos, target);
     }
 
-    // 6. Restore registers
-    emit_restore_regs_pe32(&mut ret_code);
+    emit_restore_regs_pe32(&mut code);
 
-    // 7. Load saved original RA from data slot, push, ret
-    // push eax (save eax)
-    ret_code.push(0x50);
+    code.push(0x59); // pop ecx
+    code.extend_from_slice(&[0xFF, 0x31]); // push dword [ecx]
+    code.extend_from_slice(&[0xC7, 0x01, 0x00, 0x00, 0x00, 0x00]); // mov dword [ecx], 0
+    code.push(0xC3); // ret
+    Ok(code)
+}
 
-    // mov eax, [return_slot_va] — load saved RA
-    ret_code.push(0xA1); // mov eax, [moffs32]
-    ret_code.extend_from_slice(&(return_slot_va as u32).to_le_bytes());
+/// Generate PE32 return hook trampolines (entry + return blob): the 32-bit counterpart of
+/// [`generate_return_hook_trampolines_x86_64`], see the comment above the return hook
+/// helpers for the design.
+fn generate_return_hook_trampolines_pe32(
+    rctx: &ReturnHookContext,
+    hook: &ResolvedHook,
+) -> Result<(Trampoline, Trampoline)> {
+    let stubs_va = rctx.ret_tramp_va;
+    anyhow::ensure!(
+        stubs_va.is_multiple_of(RETURN_SLOT_SIZE),
+        "return hook at 0x{:x}: the return trampoline address 0x{stubs_va:x} is not 8-byte aligned",
+        hook.target_va,
+    );
+    let common_va = stubs_va + RETURN_STUB_TABLE;
 
-    // xchg eax, [esp] — swap: eax gets restored, saved RA goes to [esp] (for RET)
-    ret_code.extend_from_slice(&[0x87, 0x04, 0x24]);
+    let probe = build_return_common_pe32(common_va, hook, rctx)?;
+    let pool_va = return_pool_va(common_va, probe.len());
+    let common = build_return_common_pe32(pool_va, hook, rctx)?;
+    anyhow::ensure!(
+        common.len() == probe.len(),
+        "return hook at 0x{:x}: the length of the return code depends on the pool address",
+        hook.target_va,
+    );
 
-    // ret
-    ret_code.push(0xC3);
+    let entry = build_return_entry_pe32(rctx, hook, pool_va, stubs_va)?;
+    check_return_entry_size(&entry, rctx.entry_va, stubs_va, hook.target_va)?;
 
-    let ret_tramp = Trampoline {
-        va: ret_tramp_va,
-        code: ret_code,
-    };
-
-    Ok((entry_tramp, ret_tramp))
+    let blob = assemble_return_blob(stubs_va, common_va, &common, pool_va)?;
+    Ok((
+        Trampoline {
+            va: rctx.entry_va,
+            code: entry,
+        },
+        Trampoline {
+            va: stubs_va,
+            code: blob,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -2667,8 +3082,8 @@ mod tests {
             .expect("return hook");
             check(
                 &format!("return/win={windows_abi}"),
-                &ret_tramp.code,
-                ret_tramp.va,
+                common_code(&ret_tramp),
+                ret_tramp.va + RETURN_STUB_TABLE,
             );
         }
     }
@@ -2698,6 +3113,19 @@ mod tests {
                 "PE32 {mode:?} hook must restore esp after the call"
             );
         }
+        // The return hook's common code builds the same frame.
+        let hook = make_test_hook_pe32(HookMode::Return);
+        let (_, blob) =
+            generate_return_hook_trampolines(&return_ctx(None), &hook, TargetAbi::Win32)
+                .expect("PE32 return hook");
+        assert!(
+            blob.code.windows(8).any(|w| w == aligned_frame),
+            "PE32 return hook must align esp before the call"
+        );
+        assert!(
+            blob.code.windows(4).any(|w| w == [0x8B, 0x64, 0x24, 0x0C]),
+            "PE32 return hook must restore esp after the call"
+        );
     }
 
     #[test]
@@ -3166,81 +3594,445 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_return_hook_entry_trampoline_structure() {
-        let hook = make_test_hook(HookMode::Return);
-        let entry_va = 0x600000u64;
-        let ret_tramp_va = 0x600100u64;
-        let return_slot_va = 0x580000u64;
-        let (entry, _) = generate_return_hook_trampolines(
-            &ReturnHookContext {
-                entry_va,
-                ret_tramp_va,
-                hook_data_va: 0x500000,
-                shellcode_va: Some(0x500000),
-                toggle_va: None,
-                return_slot_va,
-            },
-            &hook,
-            TargetAbi::SysV64,
-        )
-        .expect("return hook entry trampoline generation should succeed");
-        // Entry trampoline should start with push rax (0x50)
-        assert_eq!(entry.code[0], 0x50, "entry should start with push rax");
-        // Entry trampoline should end with JMP rel32 (E9)
-        assert_eq!(
-            entry.code[entry.code.len() - 5],
-            0xE9,
-            "entry should end with JMP rel32"
-        );
-        // Should contain pop rax (0x58) before the displaced instructions
-        assert!(entry.code.contains(&0x58), "entry should contain pop rax");
+    // -----------------------------------------------------------------------
+    // Return hooks: slot pool (B3)
+    // -----------------------------------------------------------------------
+
+    const RET_ENTRY_VA: u64 = 0x600000;
+    const RET_BLOB_VA: u64 = 0x600100;
+
+    fn return_ctx(toggle_va: Option<u64>) -> ReturnHookContext {
+        ReturnHookContext {
+            entry_va: RET_ENTRY_VA,
+            ret_tramp_va: RET_BLOB_VA,
+            hook_data_va: 0x500000,
+            shellcode_va: Some(0x500000),
+            toggle_va,
+            return_slot_va: 0x580000,
+        }
+    }
+
+    /// Decode `code`, placed at `va`, into instructions; an undecodable byte is a failure.
+    fn decode(bits: u32, code: &[u8], va: u64) -> Vec<iced_x86::Instruction> {
+        use iced_x86::{Decoder, DecoderOptions};
+        let mut decoder = Decoder::with_ip(bits, code, va, DecoderOptions::NONE);
+        let mut out = Vec::new();
+        while decoder.can_decode() {
+            let insn = decoder.decode();
+            assert!(!insn.is_invalid(), "undecodable byte at {:#x}", insn.ip());
+            out.push(insn);
+        }
+        out
+    }
+
+    /// Where the pool starts in a return blob (it is the last RETURN_POOL_BYTES bytes).
+    fn pool_va_of(blob: &Trampoline) -> u64 {
+        blob.va + (blob.code.len() - RETURN_POOL_BYTES) as u64
+    }
+
+    /// The code of a return blob without the pool.
+    fn blob_code(blob: &Trampoline) -> &[u8] {
+        &blob.code[..blob.code.len() - RETURN_POOL_BYTES]
+    }
+
+    /// The common return code of a blob: after the stubs, up to the final `ret` (before the
+    /// int3 padding that aligns the pool).
+    fn common_code(blob: &Trampoline) -> &[u8] {
+        let code = blob_code(blob);
+        let end = code
+            .iter()
+            .rposition(|&b| b != 0xCC)
+            .expect("the blob has code")
+            + 1;
+        &code[RETURN_STUB_TABLE as usize..end]
     }
 
     #[test]
-    fn test_return_hook_return_trampoline_structure() {
+    fn test_return_hook_blob_layout() {
+        for abi in [TargetAbi::SysV64, TargetAbi::Win64, TargetAbi::Win32] {
+            let hook = if abi == TargetAbi::Win32 {
+                make_test_hook_pe32(HookMode::Return)
+            } else {
+                make_test_hook(HookMode::Return)
+            };
+            let (entry, blob) = generate_return_hook_trampolines(&return_ctx(None), &hook, abi)
+                .expect("return hook");
+            assert_eq!(entry.va, RET_ENTRY_VA);
+            assert_eq!(blob.va, RET_BLOB_VA);
+            assert!(entry.code.len() <= RETURN_ENTRY_MAX_SIZE, "{abi:?}");
+
+            // The pool is the zeroed, 8-byte aligned tail of the blob.
+            let pool_va = pool_va_of(&blob);
+            assert_eq!(pool_va % 8, 0, "{abi:?}: slots must be naturally aligned");
+            assert!(
+                blob.code[blob.code.len() - RETURN_POOL_BYTES..]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            assert_eq!(RETURN_POOL_BYTES, RETURN_POOL_SLOTS * 8);
+
+            // Stub i is `push i; jmp common; nop`, 8 bytes each, all to the same code.
+            let common_va = RET_BLOB_VA + RETURN_STUB_TABLE;
+            for slot in 0..RETURN_POOL_SLOTS {
+                let at = slot * 8;
+                let insns = decode(64, &blob.code[at..at + 8], RET_BLOB_VA + at as u64);
+                assert_eq!(insns.len(), 3, "{abi:?} stub {slot}");
+                assert_eq!(insns[0].mnemonic(), iced_x86::Mnemonic::Push);
+                assert_eq!(insns[0].immediate8to64(), slot as i64);
+                assert_eq!(insns[1].mnemonic(), iced_x86::Mnemonic::Jmp);
+                assert_eq!(
+                    insns[1].near_branch_target(),
+                    common_va,
+                    "{abi:?} stub {slot}"
+                );
+                assert_eq!(insns[2].mnemonic(), iced_x86::Mnemonic::Nop);
+            }
+
+            // The common code ends with `ret`, then padding up to the pool.
+            let code = blob_code(&blob);
+            let padding = code.iter().rev().take_while(|&&b| b == 0xCC).count();
+            assert!(padding < 8, "{abi:?}: more than alignment padding");
+            assert_eq!(
+                code[code.len() - padding - 1],
+                0xC3,
+                "{abi:?}: ends with ret"
+            );
+        }
+    }
+
+    #[test]
+    fn test_return_hook_entry_claims_a_slot_with_cmpxchg() {
+        use iced_x86::{Code, Mnemonic, Register};
         let hook = make_test_hook(HookMode::Return);
-        let entry_va = 0x600000u64;
-        let ret_tramp_va = 0x600100u64;
-        let return_slot_va = 0x580000u64;
-        let (_, ret_tramp) = generate_return_hook_trampolines(
-            &ReturnHookContext {
-                entry_va,
-                ret_tramp_va,
-                hook_data_va: 0x500000,
-                shellcode_va: Some(0x500000),
-                toggle_va: None,
-                return_slot_va,
-            },
-            &hook,
-            TargetAbi::SysV64,
-        )
-        .expect("return hook return trampoline generation should succeed");
-        // Return trampoline should end with RET (0xC3)
+        let (entry, blob) =
+            generate_return_hook_trampolines(&return_ctx(None), &hook, TargetAbi::SysV64)
+                .expect("return hook");
+        let pool_va = pool_va_of(&blob);
+        let insns = decode(64, &entry.code, entry.va);
+        let find = |pred: &dyn Fn(&iced_x86::Instruction) -> bool, what: &str| {
+            insns
+                .iter()
+                .position(pred)
+                .unwrap_or_else(|| panic!("no {what} in the entry trampoline"))
+        };
+
+        // The scratch registers and the flags are saved and restored around the claim.
+        let pushes: Vec<_> = insns[..5].iter().map(|i| i.mnemonic()).collect();
         assert_eq!(
-            *ret_tramp
-                .code
-                .last()
-                .expect("return trampoline code should not be empty"),
-            0xC3,
-            "return trampoline should end with RET"
+            pushes,
+            [
+                Mnemonic::Pushfq,
+                Mnemonic::Push,
+                Mnemonic::Push,
+                Mnemonic::Push,
+                Mnemonic::Push
+            ]
         );
-        // Should contain xchg rax, [rsp] (48 87 04 24)
+        let regs: Vec<_> = insns[1..5].iter().map(|i| i.op0_register()).collect();
+        assert_eq!(
+            regs,
+            [Register::RAX, Register::RCX, Register::RDX, Register::R11]
+        );
+
+        // lea r11, [pool]; mov ecx, 32
+        let lea_pool = find(
+            &|i| i.mnemonic() == Mnemonic::Lea && i.op0_register() == Register::R11,
+            "lea r11, [pool]",
+        );
+        assert_eq!(insns[lea_pool].ip_rel_memory_address(), pool_va);
+        assert_eq!(insns[lea_pool + 1].mnemonic(), Mnemonic::Mov);
+        assert_eq!(insns[lea_pool + 1].op0_register(), Register::ECX);
+        assert_eq!(insns[lea_pool + 1].immediate32(), RETURN_POOL_SLOTS as u32);
+
+        // The loop: cmp [r11], 0; jne .next; xor eax, eax; lock cmpxchg [r11], rdx;
+        // je .claimed; .next: add r11, 8; dec ecx; jnz .try; jmp .skip; .claimed: ...
+        let cmp = lea_pool + 2;
+        assert_eq!(insns[cmp].code(), Code::Cmp_rm64_imm8);
+        assert_eq!(insns[cmp].memory_base(), Register::R11);
+        assert_eq!(insns[cmp].immediate8to64(), 0);
+        let lock = find(
+            &|i| i.mnemonic() == Mnemonic::Cmpxchg && i.has_lock_prefix(),
+            "lock cmpxchg",
+        );
+        assert_eq!(insns[lock].memory_base(), Register::R11);
+        assert_eq!(insns[lock].op1_register(), Register::RDX);
+        assert_eq!(insns[lock - 1].code(), Code::Xor_rm32_r32);
+        assert_eq!(insns[lock - 1].op0_register(), Register::EAX);
+
+        let add = lock + 2;
+        assert_eq!(insns[add].mnemonic(), Mnemonic::Add);
+        assert_eq!(insns[add].op0_register(), Register::R11);
+        assert_eq!(insns[add].immediate8to64(), 8);
+        assert_eq!(insns[add + 1].mnemonic(), Mnemonic::Dec);
+        assert_eq!(insns[add + 1].op0_register(), Register::ECX);
+        let claimed = add + 4;
+        assert_eq!(insns[claimed].mnemonic(), Mnemonic::Lea);
+        let skip = claimed + 2;
+        assert_eq!(insns[skip].mnemonic(), Mnemonic::Pop);
+
+        assert_eq!(insns[cmp + 1].mnemonic(), Mnemonic::Jne);
+        assert_eq!(
+            insns[cmp + 1].near_branch_target(),
+            insns[add].ip(),
+            "jne .next"
+        );
+        assert_eq!(insns[lock + 1].mnemonic(), Mnemonic::Je);
+        assert_eq!(
+            insns[lock + 1].near_branch_target(),
+            insns[claimed].ip(),
+            "je .claimed"
+        );
+        assert_eq!(insns[add + 2].mnemonic(), Mnemonic::Jne);
+        assert_eq!(
+            insns[add + 2].near_branch_target(),
+            insns[cmp].ip(),
+            "jnz .try"
+        );
+        assert_eq!(insns[add + 3].mnemonic(), Mnemonic::Jmp);
+        assert_eq!(
+            insns[add + 3].near_branch_target(),
+            insns[skip].ip(),
+            "pool full -> .skip"
+        );
+
+        // .claimed: the stub of slot i sits at the same offset from the stubs as slot i
+        // from the pool, so one constant maps the claimed slot to its stub.
+        assert_eq!(insns[claimed].op0_register(), Register::RAX);
+        assert_eq!(insns[claimed].memory_base(), Register::R11);
+        assert_eq!(
+            insns[claimed].memory_displacement64() as i64,
+            RET_BLOB_VA as i64 - pool_va as i64
+        );
+        // mov [rsp+40], rax: the stub becomes the return address (rsp+40 = after 5 pushes)
+        assert_eq!(insns[claimed + 1].mnemonic(), Mnemonic::Mov);
+        assert_eq!(insns[claimed + 1].memory_base(), Register::RSP);
+        assert_eq!(insns[claimed + 1].memory_displacement64(), 40);
+        // ... and the original return address was read from the same place.
+        let load = find(
+            &|i| {
+                i.mnemonic() == Mnemonic::Mov
+                    && i.op0_register() == Register::RDX
+                    && i.memory_base() == Register::RSP
+            },
+            "mov rdx, [rsp+40]",
+        );
+        assert_eq!(insns[load].memory_displacement64(), 40);
+
+        // Everything the claim clobbered is back before the displaced instructions.
+        let tail: Vec<_> = insns[skip..skip + 5].iter().map(|i| i.mnemonic()).collect();
+        assert_eq!(
+            tail,
+            [
+                Mnemonic::Pop,
+                Mnemonic::Pop,
+                Mnemonic::Pop,
+                Mnemonic::Pop,
+                Mnemonic::Popfq
+            ]
+        );
+        // The displaced NOPs, then the jump back into the function body.
+        let last = insns.last().expect("entry has instructions");
+        assert_eq!(last.mnemonic(), Mnemonic::Jmp);
+        assert_eq!(
+            last.near_branch_target(),
+            hook.target_va + hook.displaced_len as u64
+        );
         assert!(
-            ret_tramp
-                .code
-                .windows(4)
-                .any(|w| w == [0x48, 0x87, 0x04, 0x24]),
-            "return trampoline should contain xchg rax, [rsp]"
+            insns[skip + 5..insns.len() - 1]
+                .iter()
+                .all(|i| i.mnemonic() == Mnemonic::Nop)
         );
-        // Should contain the red zone skip pattern
+    }
+
+    #[test]
+    fn test_return_hook_common_code_frees_the_slot_after_reading_it() {
+        use iced_x86::{Mnemonic, Register};
+        for windows_abi in [false, true] {
+            let hook = make_test_hook(HookMode::Return);
+            let abi = if windows_abi {
+                TargetAbi::Win64
+            } else {
+                TargetAbi::SysV64
+            };
+            let (_, blob) = generate_return_hook_trampolines(&return_ctx(None), &hook, abi)
+                .expect("return hook");
+            let pool_va = pool_va_of(&blob);
+            let common_va = RET_BLOB_VA + RETURN_STUB_TABLE;
+            let insns = decode(64, common_code(&blob), common_va);
+
+            // slot number -> slot address, keeping r10 and r11 as the function left them
+            let head: Vec<_> = insns[..9].iter().map(|i| i.mnemonic()).collect();
+            assert_eq!(
+                head,
+                [
+                    Mnemonic::Push,
+                    Mnemonic::Push,
+                    Mnemonic::Mov,
+                    Mnemonic::Lea,
+                    Mnemonic::Lea,
+                    Mnemonic::Mov,
+                    Mnemonic::Pop,
+                    Mnemonic::Pop,
+                    // the red zone skip (System V) or the RegContext allocation
+                    Mnemonic::Lea
+                ]
+            );
+            assert_eq!(insns[3].op0_register(), Register::R10);
+            assert_eq!(insns[3].ip_rel_memory_address(), pool_va, "lea r10, [pool]");
+            assert_eq!(insns[4].memory_base(), Register::R10);
+            assert_eq!(insns[4].memory_index(), Register::R11);
+            assert_eq!(insns[4].memory_index_scale(), 8);
+
+            // The saved rsp is the one the hooked code had: the 144-byte RegContext, the
+            // red zone (System V only) and the slot address pushed by this code.
+            let bias = if windows_abi { 144 + 8 } else { 144 + 128 + 8 };
+            assert!(
+                insns.iter().any(|i| i.mnemonic() == Mnemonic::Lea
+                    && i.op0_register() == Register::RAX
+                    && i.memory_base() == Register::RSP
+                    && i.memory_displacement64() == bias),
+                "win={windows_abi}: saved rsp must be rsp + {bias}"
+            );
+
+            // The end: read the return address, THEN free the slot, then return.
+            let n = insns.len();
+            assert_eq!(insns[n - 4].mnemonic(), Mnemonic::Pop);
+            assert_eq!(insns[n - 4].op0_register(), Register::R11);
+            assert_eq!(insns[n - 3].mnemonic(), Mnemonic::Push);
+            assert_eq!(insns[n - 3].memory_base(), Register::R11);
+            assert_eq!(insns[n - 2].mnemonic(), Mnemonic::Mov);
+            assert_eq!(insns[n - 2].memory_base(), Register::R11);
+            assert_eq!(insns[n - 2].immediate32(), 0);
+            assert_eq!(insns[n - 1].mnemonic(), Mnemonic::Ret);
+        }
+    }
+
+    #[test]
+    fn test_return_hook_toggle_and_condition_skip_to_the_same_place() {
+        use iced_x86::{Mnemonic, Register};
+        let mut hook = make_test_hook(HookMode::Return);
+        hook.condition = Some(condition("rdi", CondOp::Eq, 7));
+        let ctx = return_ctx(Some(0x580100));
+        let (entry, blob) =
+            generate_return_hook_trampolines(&ctx, &hook, TargetAbi::SysV64).expect("return hook");
+        let insns = decode(64, &entry.code, entry.va);
+        let skip = insns
+            .iter()
+            .position(|i| i.mnemonic() == Mnemonic::Pop && i.op0_register() == Register::R11)
+            .expect("the .skip label pops r11");
+
+        // movzx eax, byte [toggle]; test al, al; jz .skip; <condition>; jne .skip
+        assert_eq!(insns[5].mnemonic(), Mnemonic::Movzx);
+        assert_eq!(insns[5].ip_rel_memory_address(), 0x580100);
+        assert_eq!(insns[7].mnemonic(), Mnemonic::Je);
+        assert_eq!(
+            insns[7].near_branch_target(),
+            insns[skip].ip(),
+            "toggle off"
+        );
+        // The subject is rdi as the function was entered with it, compared with 7.
+        assert_eq!(insns[8].mnemonic(), Mnemonic::Mov);
+        assert_eq!(insns[8].op0_register(), Register::R11);
+        assert_eq!(insns[8].op1_register(), Register::RDI);
+        assert_eq!(insns[9].mnemonic(), Mnemonic::Cmp);
+        assert_eq!(insns[9].immediate32to64(), 7);
+        assert_eq!(insns[10].mnemonic(), Mnemonic::Jne);
+        assert_eq!(
+            insns[10].near_branch_target(),
+            insns[skip].ip(),
+            "condition false"
+        );
+
+        // The common code checks the toggle again (it may have been cleared meanwhile),
+        // but not the condition: the arguments are long gone.
+        let common = decode(64, common_code(&blob), RET_BLOB_VA + RETURN_STUB_TABLE);
         assert!(
-            ret_tramp
-                .code
-                .windows(4)
-                .any(|w| w == [0x80, 0xFF, 0xFF, 0xFF]),
-            "return trampoline should contain red zone skip"
+            common
+                .iter()
+                .any(|i| i.mnemonic() == Mnemonic::Movzx && i.ip_rel_memory_address() == 0x580100)
         );
+        assert!(
+            !common
+                .iter()
+                .any(|i| i.mnemonic() == Mnemonic::Cmp && i.op0_register() == Register::R11)
+        );
+    }
+
+    #[test]
+    fn test_return_hook_entry_condition_reads_the_registers_as_entered() {
+        // The entry trampoline has pushed r11, rdx, rcx, rax (so they are read from the
+        // stack) and left every other register alone.
+        let cases = [
+            ("rax", "mov r11,[rsp+0x18]"),
+            ("rcx", "mov r11,[rsp+0x10]"),
+            ("rdx", "mov r11,[rsp+8]"),
+            ("r11", "mov r11,[rsp]"),
+            ("rsp", "lea r11,[rsp+0x28]"),
+            ("rdi", "mov r11,rdi"),
+            ("rbx", "mov r11,rbx"),
+            ("r8", "mov r11,r8"),
+            ("r15", "mov r11,r15"),
+        ];
+        for (register, load) in cases {
+            let mut hook = make_test_hook(HookMode::Return);
+            hook.condition = Some(condition(register, CondOp::Gt, 5));
+            let (entry, _) =
+                generate_return_hook_trampolines(&return_ctx(None), &hook, TargetAbi::SysV64)
+                    .expect("return hook");
+            let asm = disassemble(64, &entry.code);
+            assert_eq!(asm[5], load, "subject {register}");
+            assert_eq!(asm[6], "cmp r11,5", "subject {register}");
+        }
+
+        // The compare forms: wide constants and the bit tests go through rax.
+        for (op, value, expected) in [
+            (
+                CondOp::Eq,
+                0x1_0000_0000u64,
+                ["mov rax,0x100000000", "cmp r11,rax"],
+            ),
+            (
+                CondOp::BitSet,
+                0x8000_0000,
+                ["mov rax,0x80000000", "and r11,rax"],
+            ),
+            (CondOp::BitClear, 0xF0, ["mov rax,0xf0", "test r11,rax"]),
+        ] {
+            let mut hook = make_test_hook(HookMode::Return);
+            hook.condition = Some(condition("rsi", op, value));
+            let (entry, _) =
+                generate_return_hook_trampolines(&return_ctx(None), &hook, TargetAbi::SysV64)
+                    .expect("return hook");
+            let asm = disassemble(64, &entry.code);
+            assert_eq!(asm[5], "mov r11,rsi");
+            assert_eq!(asm[6..8], expected, "{op:?} {value:#x}");
+            if op == CondOp::BitSet {
+                assert_eq!(asm[8], "cmp r11,rax");
+            }
+        }
+
+        // An unknown register is an error, not a silently different register.
+        let mut hook = make_test_hook(HookMode::Return);
+        hook.condition = Some(condition("xmm0", CondOp::Eq, 1));
+        assert!(
+            generate_return_hook_trampolines(&return_ctx(None), &hook, TargetAbi::SysV64).is_err()
+        );
+    }
+
+    #[test]
+    fn test_return_hook_entry_that_does_not_fit_is_an_error() {
+        let hook = make_test_hook(HookMode::Return);
+        let mut ctx = return_ctx(None);
+        ctx.ret_tramp_va = ctx.entry_va + 0x40; // far less than the entry trampoline needs
+        for abi in [TargetAbi::SysV64, TargetAbi::Win32] {
+            let err = generate_return_hook_trampolines(&ctx, &hook, abi)
+                .err()
+                .unwrap_or_else(|| panic!("{abi:?}: entry larger than its room must fail"));
+            assert!(err.to_string().contains("reserved"), "{err}");
+        }
+        // The return blob has to be 8-byte aligned for the atomic claim.
+        ctx.ret_tramp_va = ctx.entry_va + 0x104;
+        assert!(generate_return_hook_trampolines(&ctx, &hook, TargetAbi::SysV64).is_err());
     }
 
     #[test]
@@ -3479,16 +4271,170 @@ mod tests {
             result.expect("PE32 return hook trampoline generation should succeed");
         assert!(!entry.code.is_empty());
         assert!(!ret_tramp.code.is_empty());
-        // Entry starts with push eax (0x50)
-        assert_eq!(entry.code[0], 0x50, "PE32 entry should start with push eax");
-        // Return trampoline ends with RET (0xC3)
+        // Entry starts with pushfd (0x9C): flags and scratch registers are saved first
+        assert_eq!(entry.code[0], 0x9C, "PE32 entry should start with pushfd");
+        // The common return code ends with RET (0xC3); the pool follows it
         assert_eq!(
-            *ret_tramp
-                .code
-                .last()
-                .expect("PE32 return trampoline code should not be empty"),
-            0xC3,
+            common_code(&ret_tramp).last().copied(),
+            Some(0xC3),
             "PE32 return trampoline should end with RET"
+        );
+    }
+
+    #[test]
+    fn test_pe32_return_hook_claims_a_slot_and_frees_it() {
+        use iced_x86::{Code, Mnemonic, Register};
+        let mut hook = make_test_hook_pe32(HookMode::Return);
+        hook.condition = Some(condition("ecx", CondOp::Eq, 7));
+        let ctx = return_ctx(Some(0x580100));
+        let (entry, blob) =
+            generate_return_hook_trampolines(&ctx, &hook, TargetAbi::Win32).expect("return hook");
+        let pool_va = pool_va_of(&blob);
+        let insns = decode(32, &entry.code, entry.va);
+
+        let head: Vec<_> = insns[..4].iter().map(|i| i.mnemonic()).collect();
+        assert_eq!(
+            head,
+            [
+                Mnemonic::Pushfd,
+                Mnemonic::Push,
+                Mnemonic::Push,
+                Mnemonic::Push
+            ]
+        );
+        let skip = insns
+            .iter()
+            .position(|i| i.mnemonic() == Mnemonic::Pop && i.op0_register() == Register::EDX)
+            .expect("the .skip label pops edx");
+
+        // mov al, [toggle]; test al, al; jz .skip
+        assert_eq!(insns[4].mnemonic(), Mnemonic::Mov);
+        assert_eq!(insns[4].memory_displacement64(), 0x580100);
+        assert_eq!(
+            insns[6].near_branch_target(),
+            insns[skip].ip(),
+            "toggle off"
+        );
+        // ecx as the function was entered with it (saved at [esp+4]), compared with 7
+        assert_eq!(insns[7].mnemonic(), Mnemonic::Mov);
+        assert_eq!(insns[7].op0_register(), Register::EDX);
+        assert_eq!(insns[7].memory_displacement64(), 4);
+        assert_eq!(insns[8].mnemonic(), Mnemonic::Cmp);
+        assert_eq!(insns[8].immediate32(), 7);
+        assert_eq!(
+            insns[9].near_branch_target(),
+            insns[skip].ip(),
+            "condition false"
+        );
+
+        // mov edx, [esp+16]; mov ecx, pool; the loop over the pool in 8-byte steps
+        assert_eq!(insns[10].memory_displacement64(), 16);
+        assert_eq!(insns[11].mnemonic(), Mnemonic::Mov);
+        assert_eq!(insns[11].immediate32(), pool_va as u32);
+        let cmp = 12;
+        assert_eq!(insns[cmp].code(), Code::Cmp_rm32_imm8);
+        assert_eq!(insns[cmp].memory_base(), Register::ECX);
+        let lock = cmp + 3;
+        assert_eq!(insns[lock].mnemonic(), Mnemonic::Cmpxchg);
+        assert!(insns[lock].has_lock_prefix());
+        assert_eq!(insns[lock].memory_base(), Register::ECX);
+        assert_eq!(insns[lock].op1_register(), Register::EDX);
+        let add = lock + 2;
+        assert_eq!(insns[add].mnemonic(), Mnemonic::Add);
+        assert_eq!(insns[add].immediate8to32(), 8);
+        assert_eq!(insns[add + 1].mnemonic(), Mnemonic::Cmp);
+        assert_eq!(
+            insns[add + 1].immediate32(),
+            (pool_va + RETURN_POOL_BYTES as u64) as u32
+        );
+        let claimed = add + 4;
+        assert_eq!(
+            insns[cmp + 1].near_branch_target(),
+            insns[add].ip(),
+            "jne .next"
+        );
+        assert_eq!(
+            insns[lock + 1].near_branch_target(),
+            insns[claimed].ip(),
+            "je .claimed"
+        );
+        assert_eq!(
+            insns[add + 2].near_branch_target(),
+            insns[cmp].ip(),
+            "jne .try"
+        );
+        assert_eq!(
+            insns[add + 3].near_branch_target(),
+            insns[skip].ip(),
+            "pool full"
+        );
+        assert_eq!(insns[claimed].mnemonic(), Mnemonic::Lea);
+        assert_eq!(
+            insns[claimed].memory_displacement64() as u32,
+            (RET_BLOB_VA as u32).wrapping_sub(pool_va as u32)
+        );
+        assert_eq!(insns[claimed + 1].memory_displacement64(), 16);
+        assert_eq!(insns[skip + 3].mnemonic(), Mnemonic::Popfd);
+
+        // The common code: slot number -> slot address, the frame, and the release.
+        let common = decode(32, common_code(&blob), RET_BLOB_VA + RETURN_STUB_TABLE);
+        let lea = common
+            .iter()
+            .find(|i| i.mnemonic() == Mnemonic::Lea)
+            .expect("lea ecx, [ecx*8 + pool]");
+        assert_eq!(lea.memory_index(), Register::ECX);
+        assert_eq!(lea.memory_index_scale(), 8);
+        assert_eq!(lea.memory_displacement64(), pool_va);
+        // add dword [esp+12], 4: the slot address on the stack is not the hooked code's
+        assert!(common.iter().any(|i| i.mnemonic() == Mnemonic::Add
+            && i.memory_base() == Register::ESP
+            && i.memory_displacement64() == 12
+            && i.immediate8to32() == 4));
+        let n = common.len();
+        assert_eq!(common[n - 4].mnemonic(), Mnemonic::Pop);
+        assert_eq!(common[n - 4].op0_register(), Register::ECX);
+        assert_eq!(common[n - 3].mnemonic(), Mnemonic::Push);
+        assert_eq!(common[n - 3].memory_base(), Register::ECX);
+        assert_eq!(common[n - 2].mnemonic(), Mnemonic::Mov);
+        assert_eq!(common[n - 2].memory_base(), Register::ECX);
+        assert_eq!(common[n - 2].immediate32(), 0);
+        assert_eq!(common[n - 1].mnemonic(), Mnemonic::Ret);
+        // The toggle is checked again before the handler runs.
+        assert!(
+            common
+                .iter()
+                .any(|i| i.mnemonic() == Mnemonic::Mov && i.memory_displacement64() == 0x580100)
+        );
+    }
+
+    #[test]
+    fn test_pe32_return_hook_entry_condition_reads_the_registers_as_entered() {
+        let cases = [
+            ("eax", "mov edx,[esp+8]"),
+            ("ecx", "mov edx,[esp+4]"),
+            ("edx", "mov edx,[esp]"),
+            ("eflags", "mov edx,[esp+0xc]"),
+            ("esp", "lea edx,[esp+0x10]"),
+            ("ebx", "mov edx,ebx"),
+            ("ebp", "mov edx,ebp"),
+            ("esi", "mov edx,esi"),
+            ("edi", "mov edx,edi"),
+        ];
+        for (register, load) in cases {
+            let mut hook = make_test_hook_pe32(HookMode::Return);
+            hook.condition = Some(condition(register, CondOp::Gt, 0x20));
+            let (entry, _) =
+                generate_return_hook_trampolines(&return_ctx(None), &hook, TargetAbi::Win32)
+                    .expect("return hook");
+            let asm = disassemble(32, &entry.code);
+            assert_eq!(asm[4], load, "subject {register}");
+            assert_eq!(asm[5], "cmp edx,0x20", "subject {register}");
+        }
+        // A value wider than the register is an error, as for the other PE32 hooks.
+        let mut hook = make_test_hook_pe32(HookMode::Return);
+        hook.condition = Some(condition("eax", CondOp::Eq, 0x1_0000_0000));
+        assert!(
+            generate_return_hook_trampolines(&return_ctx(None), &hook, TargetAbi::Win32).is_err()
         );
     }
 
