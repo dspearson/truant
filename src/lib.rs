@@ -638,26 +638,9 @@ pub fn rewrite(config: &RewriteConfig) -> error::Result<RewriteResult> {
         .patch(&*ctx, &blocks, data, &instrumentation_opts, &resolved_hooks)
         .context("patching failed")?;
 
-    // Write output
-    std::fs::write(&config.output, &patch_result.data)
-        .with_context(|| format!("failed to write {}", config.output.display()))?;
-
-    // Structural validation: re-parse the output to catch header corruption early.
-    let validation_err = match binary_format {
-        BinaryFormat::Pe => pe::PeContext::parse(&patch_result.data).err(),
-        BinaryFormat::Elf => elf::ElfContext::parse(&patch_result.data).err(),
-        BinaryFormat::MachO => macho::MachOContext::parse(&patch_result.data).err(),
-        _ => None,
-    };
-    if let Some(e) = validation_err {
-        return Err(TruantError::CorruptInput {
-            offset: None,
-            message: format!("structural validation failed: rewritten binary is corrupt: {e}"),
-        });
-    }
-
-    // Set executable permission
-    set_executable(&config.output)?;
+    // Validate the patched image, and only then put it in place (atomically), so that a
+    // failed rewrite never leaves a corrupt file behind or destroys a previous output.
+    finish_output(&config.output, binary_format, &patch_result.data)?;
 
     // Ad-hoc codesign Mach-O binaries (required for Apple Silicon, helpful for x86_64)
     if binary_format == BinaryFormat::MachO {
@@ -691,8 +674,7 @@ pub fn rewrite(config: &RewriteConfig) -> error::Result<RewriteResult> {
         let dll_filename = dll_path.file_name().unwrap_or_default().to_string_lossy();
         let injected = pe::inject_import(pe_data, &pe_ctx, &dll_filename, "truant_heap_san_init")
             .context("failed to inject heap sanitiser import")?;
-        std::fs::write(&config.output, &injected)
-            .context("failed to write PE with injected import")?;
+        finish_output(&config.output, binary_format, &injected)?;
         tracing::info!(
             "injected heap sanitiser import into {}",
             config.output.display()
@@ -728,8 +710,7 @@ pub fn rewrite(config: &RewriteConfig) -> error::Result<RewriteResult> {
         let injected =
             pe::inject_import(pe_data, &pe_ctx, &dll_filename, "truant_sidecar_san_init")
                 .context("failed to inject sidecar sanitiser import")?;
-        std::fs::write(&config.output, &injected)
-            .context("failed to write PE with injected sidecar import")?;
+        finish_output(&config.output, binary_format, &injected)?;
         tracing::info!(
             "injected sidecar sanitiser import into {}",
             config.output.display()
@@ -850,18 +831,68 @@ fn persistent_window(
     Ok(plan::PersistentWindow { va: addr, len })
 }
 
-#[cfg(unix)]
-fn set_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = std::fs::metadata(path)?.permissions();
-    let mode = perms.mode() | 0o111; // +x
-    perms.set_mode(mode);
-    std::fs::set_permissions(path, perms)?;
+/// Parse `data` the way a loader would, to catch header corruption introduced by patching.
+fn validate_image(format: BinaryFormat, data: &[u8]) -> std::result::Result<(), String> {
+    let error = match format {
+        BinaryFormat::Pe => pe::PeContext::parse(data).err(),
+        BinaryFormat::Elf => elf::ElfContext::parse(data).err(),
+        BinaryFormat::MachO => macho::MachOContext::parse(data).err(),
+        BinaryFormat::Fat => None,
+    };
+    match error {
+        Some(e) => Err(format!("{e:#}")),
+        None => Ok(()),
+    }
+}
+
+/// Validate `data` and, only if it is sound, store it at `path`.
+fn finish_output(path: &Path, format: BinaryFormat, data: &[u8]) -> error::Result<()> {
+    validate_image(format, data).map_err(TruantError::InvalidOutput)?;
+    write_output(path, data)?;
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn set_executable(_path: &Path) -> Result<()> {
+/// Write an executable to `path` atomically: the bytes go to a temporary file in the same
+/// directory, which then replaces `path`. A previous file at `path` stays intact until the
+/// new one is complete, and an interrupted write leaves no partial output.
+fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    // Special files (/dev/null, NUL) cannot be replaced by renaming over them.
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return std::fs::write(path, bytes)
+            .with_context(|| format!("failed to write {}", path.display()));
+    }
+
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".truant-")
+        .tempfile_in(dir)
+        .with_context(|| format!("failed to create a temporary file in {}", dir.display()))?;
+    tmp.write_all(bytes)
+        .and_then(|()| tmp.flush())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Keep the permissions of a file being replaced, and make the result executable.
+        let mode = std::fs::metadata(path)
+            .map(|m| m.permissions().mode())
+            .unwrap_or(0o644);
+        std::fs::set_permissions(
+            tmp.path(),
+            std::fs::Permissions::from_mode((mode | 0o111) & 0o7777),
+        )
+        .with_context(|| format!("failed to make {} executable", path.display()))?;
+    }
+
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
 }
 
@@ -895,6 +926,67 @@ fn codesign_if_available(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mark a file executable (the rewrite does this itself for the output it writes).
+    #[cfg(unix)]
+    fn set_executable(path: &Path) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path)?.permissions();
+        perms.set_mode(perms.mode() | 0o111);
+        std::fs::set_permissions(path, perms)?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn set_executable(_path: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    fn dir_listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn write_output_replaces_atomically_and_leaves_no_temporary_file() {
+        let td = tempfile::tempdir().unwrap();
+        let out = td.path().join("out");
+        std::fs::write(&out, b"old").unwrap();
+        write_output(&out, b"new contents").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"new contents");
+        assert_eq!(dir_listing(td.path()), vec!["out".to_string()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o111,
+                0o111,
+                "output must be executable, mode {mode:o}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_output_can_target_a_special_file() {
+        write_output(Path::new("/dev/null"), b"discarded").unwrap();
+    }
+
+    #[test]
+    fn finish_output_rejects_an_invalid_image_without_touching_the_destination() {
+        let td = tempfile::tempdir().unwrap();
+        let out = td.path().join("out");
+        std::fs::write(&out, b"previous").unwrap();
+        let err = finish_output(&out, BinaryFormat::Elf, b"not an elf at all").unwrap_err();
+        assert!(matches!(err, TruantError::InvalidOutput(_)), "{err:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous");
+        assert_eq!(dir_listing(td.path()), vec!["out".to_string()]);
+    }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]

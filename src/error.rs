@@ -15,6 +15,11 @@ pub enum TruantError {
         message: String,
     },
 
+    /// The patched image failed the structural checks that a loader would apply. The
+    /// input was accepted; the rewrite produced something that would not load.
+    #[error("the rewritten binary failed validation and was not written: {0}")]
+    InvalidOutput(String),
+
     #[error("no basic blocks found to instrument")]
     NoBasicBlocks,
 

@@ -358,7 +358,8 @@ pub fn patch(
     };
 
     // --- Hook trampolines + shellcode blobs ---
-    let mut hook_trampolines: Vec<(usize, trampoline::Trampoline)> = Vec::new(); // (hook_index, tramp)
+    // (index of a representative hook, number of hooks sharing the trampoline, trampoline)
+    let mut hook_trampolines: Vec<(usize, usize, trampoline::Trampoline)> = Vec::new();
     let mut shellcode_blobs: Vec<(u64, Vec<u8>)> = Vec::new(); // (va, bytes)
     let mut return_trampolines: Vec<trampoline::Trampoline> = Vec::new(); // return-hook-only
     let mut hooks_applied = 0usize;
@@ -432,26 +433,29 @@ pub fn patch(
                     ) {
                         Ok((entry_tramp, ret_tramp)) => {
                             // Verify entry trampoline fits within estimate.
-                            assert!(
-                                (entry_tramp.code.len() as u64) <= estimated_entry_size,
-                                "return hook entry trampoline ({} bytes) exceeded estimate ({})",
-                                entry_tramp.code.len(),
-                                estimated_entry_size,
-                            );
+                            if entry_tramp.code.len() as u64 > estimated_entry_size {
+                                bail!(
+                                    "return hook at 0x{:x}: entry trampoline ({} bytes) exceeds the \
+                                     reserved {} bytes",
+                                    hook.target_va,
+                                    entry_tramp.code.len(),
+                                    estimated_entry_size,
+                                );
+                            }
                             // Entry trampoline used for site patching.
-                            hook_trampolines.push((i, entry_tramp));
+                            hook_trampolines.push((i, 1, entry_tramp));
                             // Return trampoline only written to segment data (not site-patched).
                             current_va = ret_tramp.va + ret_tramp.code.len() as u64;
                             current_va = align_up(current_va, 8);
                             return_trampolines.push(ret_tramp);
-                            hooks_applied += 1;
                         }
                         Err(e) => {
-                            tracing::warn!(
-                                "return hook at 0x{:x}: trampoline generation failed: {:#}",
-                                hook.target_va,
-                                e,
-                            );
+                            return Err(e).with_context(|| {
+                                format!(
+                                    "return hook at 0x{:x}: trampoline generation failed",
+                                    hook.target_va
+                                )
+                            });
                         }
                     }
                 } else {
@@ -466,15 +470,15 @@ pub fn patch(
                         Ok(tramp) => {
                             current_va += tramp.code.len() as u64;
                             current_va = align_up(current_va, 8);
-                            hook_trampolines.push((i, tramp));
-                            hooks_applied += 1;
+                            hook_trampolines.push((i, 1, tramp));
                         }
                         Err(e) => {
-                            tracing::warn!(
-                                "hook at 0x{:x}: trampoline generation failed: {:#}",
-                                hook.target_va,
-                                e,
-                            );
+                            return Err(e).with_context(|| {
+                                format!(
+                                    "hook at 0x{:x}: trampoline generation failed",
+                                    hook.target_va
+                                )
+                            });
                         }
                     }
                 }
@@ -500,15 +504,15 @@ pub fn patch(
                         current_va += tramp.code.len() as u64;
                         current_va = align_up(current_va, 8);
                         // Use first index as representative for site patching.
-                        hook_trampolines.push((indices[0], tramp));
-                        hooks_applied += indices.len();
+                        hook_trampolines.push((indices[0], indices.len(), tramp));
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            "chained hook at 0x{:x}: trampoline generation failed: {:#}",
-                            resolved_hooks[indices[0]].target_va,
-                            e,
-                        );
+                        return Err(e).with_context(|| {
+                            format!(
+                                "chained hooks at 0x{:x}: trampoline generation failed",
+                                resolved_hooks[indices[0]].target_va
+                            )
+                        });
                     }
                 }
             }
@@ -601,7 +605,7 @@ pub fn patch(
     }
 
     // Hook trampolines
-    for (_, tramp) in &hook_trampolines {
+    for (_, _, tramp) in &hook_trampolines {
         let offset = (tramp.va - segment_va) as usize;
         segment_data[offset..offset + tramp.code.len()].copy_from_slice(&tramp.code);
     }
@@ -614,6 +618,7 @@ pub fn patch(
 
     // Patch basic blocks in the original binary with a branch to the trampoline.
     let branch_size = tramp_gen.branch_instruction_size();
+    let mut blocks_patched = 0usize;
     for (block, tramp) in &trampolines {
         let file_offset = block.file_offset as usize;
 
@@ -626,6 +631,7 @@ pub fn patch(
                 for i in branch_size..block.displaced_len {
                     data[file_offset + i] = 0x90;
                 }
+                blocks_patched += 1;
             }
             Err(e) => {
                 tracing::warn!(
@@ -633,12 +639,13 @@ pub fn patch(
                     block.va,
                     e
                 );
+                blocks_skipped += 1;
             }
         }
     }
 
     // Patch hook target sites with branch to hook trampolines.
-    for (hook_idx, tramp) in &hook_trampolines {
+    for (hook_idx, group_size, tramp) in &hook_trampolines {
         let hook = &resolved_hooks[*hook_idx];
         let file_offset = hook.file_offset as usize;
 
@@ -649,6 +656,7 @@ pub fn patch(
                 for i in branch_size..hook.displaced_len {
                     data[file_offset + i] = 0x90;
                 }
+                hooks_applied += group_size;
                 tracing::info!(
                     "hook: patched 0x{:x} → branch 0x{:x} (mode={:?})",
                     hook.target_va,
@@ -657,11 +665,12 @@ pub fn patch(
                 );
             }
             Err(e) => {
-                tracing::warn!(
-                    "hook at 0x{:x}: branch encoding failed: {}, skipping",
-                    hook.target_va,
-                    e,
-                );
+                return Err(e).with_context(|| {
+                    format!(
+                        "hook at 0x{:x}: cannot branch to its trampoline",
+                        hook.target_va
+                    )
+                });
             }
         }
     }
@@ -684,11 +693,9 @@ pub fn patch(
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        "persistent entry at 0x{:x}: branch encoding failed: {}",
-                        p_addr,
-                        e,
-                    );
+                    return Err(e).with_context(|| {
+                        format!("persistent entry at 0x{p_addr:x}: cannot branch to its wrapper")
+                    });
                 }
             }
         } else {
@@ -909,7 +916,8 @@ pub fn patch(
         strip_x86_cet_property(&mut data);
     }
 
-    let blocks_instrumented = trampolines.len();
+    // Only blocks whose site was actually patched count as instrumented.
+    let blocks_instrumented = blocks_patched;
 
     tracing::info!(
         "patched {} blocks, new segment at 0x{:x} ({} bytes){}",
