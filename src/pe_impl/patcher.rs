@@ -93,6 +93,35 @@ const PE_PERSISTENT_DATA_SIZE: u64 = 200;
 ///   +60:  padding (4 bytes)
 const PE32_PERSISTENT_DATA_SIZE: u64 = 64;
 
+// The frame of the init code, the code that runs in front of the original entry point.
+//
+// x64: `push rbp; mov rbp, rsp`, seven more callee-saved pushes (rbx, rsi, rdi, r12-r15),
+// then `sub rsp, X64_LOCALS`, so rsp is `rbp - X64_SAVED_REGS_BYTES - X64_LOCALS` once the
+// prologue has run. The shared-memory name "afl_shm_<id>" is built at `[rsp + X64_NAME_RSP]`
+// in that state, and the OpenFileMappingA call addresses it from rbp. Both numbers come from
+// the same constants: they once disagreed by 8 (the call counted `push rbp` twice), so the
+// call looked for a name that began 8 bytes before the real one, and PE64 coverage never
+// attached to the shared memory.
+const X64_SAVED_REGS_BYTES: i32 = 7 * 8;
+const X64_LOCALS: u32 = 568;
+const X64_NAME_RSP: i32 = 32;
+const X64_NAME_RBP: i32 = X64_NAME_RSP - X64_SAVED_REGS_BYTES - X64_LOCALS as i32;
+// x86: `push ebp; mov ebp, esp; push ebx; push esi; push edi; sub esp, X86_LOCALS`. The name
+// buffer is at `[ebp + X86_NAME_EBP]`, inside the locals.
+const X86_SAVED_REGS_BYTES: i32 = 3 * 4;
+const X86_LOCALS: u32 = 128;
+const X86_NAME_EBP: i32 = -128;
+// The name is "afl_shm_" and a decimal u64 id, and a terminator: 8 + 20 + 1 bytes.
+const SHM_NAME_MAX: i32 = 8 + 20 + 1;
+// The name buffer has to fit in the locals, and the displacement in a `disp8`.
+const _: () = {
+    assert!(X64_NAME_RSP >= 0 && X64_NAME_RSP <= 127);
+    assert!(X64_NAME_RSP + SHM_NAME_MAX <= X64_LOCALS as i32);
+    assert!(X64_NAME_RBP >= -(X64_SAVED_REGS_BYTES + X64_LOCALS as i32));
+    assert!(X86_NAME_EBP >= -(X86_SAVED_REGS_BYTES + X86_LOCALS as i32));
+    assert!(X86_NAME_EBP + SHM_NAME_MAX <= -X86_SAVED_REGS_BYTES);
+};
+
 /// The x86 page size: the smallest SectionAlignment of an image the loader maps section by section.
 const PAGE_SIZE: u64 = 0x1000;
 
@@ -1107,20 +1136,18 @@ fn generate_pe_init_code_impl(
         cb.raw(&[0x41, 0x55]); // push r13
         cb.raw(&[0x41, 0x56]); // push r14
         cb.raw(&[0x41, 0x57]); // push r15
-        // sub rsp, 568
-        const LOCAL_SIZE_64: u32 = 568;
+        // sub rsp, X64_LOCALS
         cb.raw(&[0x48, 0x81, 0xEC]);
-        cb.dword(LOCAL_SIZE_64);
+        cb.dword(X64_LOCALS);
     } else {
         cb.byte(0x55); // push ebp
         cb.raw(&[0x89, 0xE5]); // mov ebp, esp
         cb.byte(0x53); // push ebx
         cb.byte(0x56); // push esi
         cb.byte(0x57); // push edi
-        // sub esp, 128
-        const LOCAL_SIZE_32: u32 = 128;
+        // sub esp, X86_LOCALS
         cb.raw(&[0x81, 0xEC]);
-        cb.dword(LOCAL_SIZE_32);
+        cb.dword(X86_LOCALS);
     }
 
     // ================================================================
@@ -1305,8 +1332,8 @@ fn generate_pe_init_code_impl(
     // Step 6: Call OpenFileMappingA(FILE_MAP_WRITE, FALSE, name)
     // ================================================================
     if is64 {
-        const LOCAL_SIZE_64: u32 = 568;
-        let name_rbp_offset: i32 = -(8 + 56 + LOCAL_SIZE_64 as i32) + 32;
+        // The name buffer, as an offset from rbp (see X64_NAME_RBP).
+        let name_rbp_offset = X64_NAME_RBP;
 
         // Save r8, r9
         cb.raw(&[0x41, 0x50]); // push r8
@@ -1362,10 +1389,9 @@ fn generate_pe_init_code_impl(
         cb.raw(&[0x49, 0x89, 0x04, 0x24]);
     } else {
         // x86: stdcall OpenFileMappingA
-        let name_ebp_offset: i32 = -128;
-        // lea eax, [ebp + name_offset]
+        // lea eax, [ebp + X86_NAME_EBP]
         cb.raw(&[0x8D, 0x85]);
-        cb.dword(name_ebp_offset as u32);
+        cb.dword(X86_NAME_EBP as u32);
         cb.byte(0x50); // push eax (lpName)
         cb.raw(&[0x6A, 0x00]); // push 0 (bInheritHandle)
         cb.raw(&[0x6A, 0x02]); // push 2 (FILE_MAP_WRITE)
@@ -1454,9 +1480,8 @@ fn generate_pe_init_code_impl(
     cb.bind(real_epilogue);
 
     if is64 {
-        const LOCAL_SIZE_64: u32 = 568;
-        cb.raw(&[0x48, 0x81, 0xC4]); // add rsp, LOCAL_SIZE
-        cb.dword(LOCAL_SIZE_64);
+        cb.raw(&[0x48, 0x81, 0xC4]); // add rsp, X64_LOCALS
+        cb.dword(X64_LOCALS);
         cb.raw(&[0x41, 0x5F]); // pop r15
         cb.raw(&[0x41, 0x5E]); // pop r14
         cb.raw(&[0x41, 0x5D]); // pop r13
@@ -1466,9 +1491,8 @@ fn generate_pe_init_code_impl(
         cb.byte(0x5B); // pop rbx
         cb.byte(0x5D); // pop rbp
     } else {
-        const LOCAL_SIZE_32: u32 = 128;
-        cb.raw(&[0x81, 0xC4]); // add esp, LOCAL_SIZE
-        cb.dword(LOCAL_SIZE_32);
+        cb.raw(&[0x81, 0xC4]); // add esp, X86_LOCALS
+        cb.dword(X86_LOCALS);
         cb.byte(0x5F); // pop edi
         cb.byte(0x5E); // pop esi
         cb.byte(0x5B); // pop ebx
@@ -1592,8 +1616,8 @@ fn emit_shm_name_build(cb: &mut CodeBuilder, arch: PeArch) {
 
     // Build name buffer
     if is64 {
-        // lea rdi, [rsp + 32]
-        cb.raw(&[0x48, 0x8D, 0x7C, 0x24, 0x20]);
+        // lea rdi, [rsp + X64_NAME_RSP]
+        cb.raw(&[0x48, 0x8D, 0x7C, 0x24, X64_NAME_RSP as u8]);
         // Write "afl_shm_" prefix as imm64
         let prefix = u64::from_le_bytes(*b"afl_shm_");
         cb.raw(&[0x48, 0xB8]); // mov rax, imm64
@@ -1607,10 +1631,9 @@ fn emit_shm_name_build(cb: &mut CodeBuilder, arch: PeArch) {
         // test rax, rax
         cb.raw(&[0x48, 0x85, 0xC0]);
     } else {
-        // lea edi, [ebp - 128]
-        let name_ebp_offset: i32 = -128;
+        // lea edi, [ebp + X86_NAME_EBP]
         cb.raw(&[0x8D, 0xBD]);
-        cb.dword(name_ebp_offset as u32);
+        cb.dword(X86_NAME_EBP as u32);
         // Write "afl_shm_" as two dwords
         let prefix_lo = u32::from_le_bytes(*b"afl_");
         let prefix_hi = u32::from_le_bytes(*b"shm_");
@@ -4053,6 +4076,50 @@ mod tests {
             found,
             "callee-saved register restore sequence not found in PE64 code"
         );
+    }
+
+    /// Where the PE64 init code builds the shared-memory name, and where the OpenFileMappingA
+    /// call reads it from, worked out from the emitted bytes alone.
+    #[test]
+    fn test_pe64_shm_name_is_read_from_where_it_is_built() {
+        let init =
+            generate_pe_init_code(0x140010000, 0x140010000 - 16, 0x140001000, None, None).unwrap();
+        let code = &init.code;
+
+        // sub rsp, imm32 (48 81 EC): the locals reserved by the prologue.
+        let sub = code
+            .windows(7)
+            .find(|w| w[..3] == [0x48, 0x81, 0xEC])
+            .expect("no `sub rsp, imm32` in the prologue");
+        let locals = i32::from_le_bytes(sub[3..7].try_into().unwrap());
+        // The prologue pushes rbp, then (after `mov rbp, rsp`) seven more registers.
+        let frame = 7 * 8 + locals;
+
+        // lea rdi, [rsp + disp8] (48 8D 7C 24 xx): where the name is built.
+        let built = code
+            .windows(5)
+            .find(|w| w[..4] == [0x48, 0x8D, 0x7C, 0x24])
+            .map(|w| i32::from(w[4]))
+            .expect("the name is not built at an rsp offset");
+
+        // lea r8, [rbp + disp32] (4C 8D 85 ..): where OpenFileMappingA is told to look.
+        let reads: Vec<i32> = code
+            .windows(7)
+            .filter(|w| w[..3] == [0x4C, 0x8D, 0x85])
+            .map(|w| i32::from_le_bytes(w[3..7].try_into().unwrap()))
+            .collect();
+        assert!(
+            !reads.is_empty(),
+            "OpenFileMappingA is never given the name"
+        );
+        for read in reads {
+            assert_eq!(
+                read,
+                built - frame,
+                "the name is built at rbp{:+} but read from rbp{read:+}",
+                built - frame
+            );
+        }
     }
 
     #[test]

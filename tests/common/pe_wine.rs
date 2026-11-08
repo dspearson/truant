@@ -82,6 +82,12 @@ pub fn compile_pe_with(
     }
 }
 
+/// A host path as Windows code under Wine sees it (`Z:` is the Unix root).
+pub fn wine_path(path: &Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    format!("Z:{}", abs.display().to_string().replace('/', "\\"))
+}
+
 /// Run a Windows program under Wine and capture what it did.
 pub fn run_wine_capture(exe: &Path, args: &[&str]) -> Outcome {
     run_wine_with_limit(exe, args, &[], WINE_LIMIT)
@@ -100,6 +106,55 @@ pub fn run_wine_with_limit(
         cmd.env(k, v);
     }
     run_command_with_limit(cmd, limit)
+}
+
+/// Compile the shared-memory harness (`tests/fixtures/pe_shm_harness.c`), which plays the
+/// part of the fuzzer for a Windows target. Always built as a 64-bit program; Wine runs
+/// 32-bit targets from it just as well.
+pub fn compile_shm_harness(dir: &Path) -> Option<PathBuf> {
+    let src = std::fs::read_to_string(fixture("pe_shm_harness.c")).ok()?;
+    compile_pe_with(dir, "pe_shm_harness", &src, 64, &["-O1"])
+}
+
+/// What the shared-memory harness observed about one run of a target.
+#[derive(Debug)]
+pub struct ShmRun {
+    /// Bytes of the 64 KiB coverage bitmap that the target set.
+    pub edges: usize,
+    /// The target's exit code as the harness saw it.
+    pub target_exit: i64,
+    /// What the target printed (the harness's own report line removed).
+    pub target_stdout: String,
+    /// Everything on stdout and stderr, for assertion messages.
+    pub outcome: Outcome,
+}
+
+/// Run `target` under Wine through the harness, with the named mapping the rewritten
+/// program's init code looks for. Returns None when the harness itself failed.
+pub fn run_under_shm(harness: &Path, target: &Path, args: &[&str]) -> Option<ShmRun> {
+    let target_arg = wine_path(target);
+    let mut all_args: Vec<&str> = vec![&target_arg];
+    all_args.extend_from_slice(args);
+    let outcome = run_wine_capture(harness, &all_args);
+    let stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
+    let mut target_stdout = String::new();
+    let mut report = None;
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim_end().strip_prefix("edges=") {
+            report = Some(rest.to_string());
+        } else {
+            target_stdout.push_str(line);
+            target_stdout.push('\n');
+        }
+    }
+    let rest = report?;
+    let (edges, exit) = rest.split_once(" exit=")?;
+    Some(ShmRun {
+        edges: edges.parse().ok()?,
+        target_exit: exit.trim().parse().ok()?,
+        target_stdout,
+        outcome,
+    })
 }
 
 // ---------------------------------------------------------------------------
