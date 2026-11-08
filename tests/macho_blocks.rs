@@ -1,0 +1,334 @@
+//! Basic block discovery in x86-64 Mach-O files.
+//!
+//! Static-only (no Darwin loader here): synthetic files go through the block builder and the
+//! blocks, the reasons for skipping and the facts it reports are checked. The builder is the
+//! one shared with ELF (`x86_blocks`); these tests pin what Mach-O feeds it: function starts
+//! from `LC_FUNCTION_STARTS`, symbols, code pointers in the data segments, data in the text.
+
+mod common;
+
+use common::*;
+use truant::disasm::DisassemblyResult;
+use truant::macho::MachOContext;
+use truant::macho_disasm::find_basic_blocks_macho;
+use truant::rewrite;
+
+/// `xor r32, r32`, two bytes.
+const XOR_EAX: [u8; 2] = [0x31, 0xC0];
+const XOR_ECX: [u8; 2] = [0x31, 0xC9];
+const XOR_EDX: [u8; 2] = [0x31, 0xD2];
+const XOR_EBX: [u8; 2] = [0x31, 0xDB];
+const RET: u8 = 0xC3;
+const INT3: u8 = 0xCC;
+
+/// An executable with `code` as its `__text`.
+fn exe(code: &[u8]) -> MachoBuilder {
+    MachoBuilder::exe_x86_64().text_bytes(code)
+}
+
+/// Run the block builder on a built file.
+fn analyse(built: &Built) -> (MachOContext, DisassemblyResult) {
+    let ctx = MachOContext::parse(&built.bytes).expect("the synthetic file parses");
+    let result = find_basic_blocks_macho(&ctx, &built.bytes, &None).expect("block detection");
+    (ctx, result)
+}
+
+fn block_vas(result: &DisassemblyResult) -> Vec<u64> {
+    result.blocks.iter().map(|b| b.va).collect()
+}
+
+fn skip_reason(result: &DisassemblyResult, va: u64) -> Option<String> {
+    result
+        .skipped
+        .iter()
+        .find(|(v, _)| *v == va)
+        .map(|(_, reason)| format!("{reason:?}"))
+}
+
+/// Concatenate byte runs.
+fn code(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+
+#[test]
+fn the_start_of_a_function_is_not_cut_by_the_block_before_it() {
+    // Three two-byte instructions make a block of six bytes. The linker lists the second
+    // as a function start (a callee reached through a pointer, say), though nothing in the
+    // code branches to it and no symbol names it.
+    let text = code(&[&XOR_EAX, &XOR_ECX, &XOR_EDX, &XOR_EBX, &[RET]]);
+    let mut b = exe(&text);
+    let t = b.text_va();
+    b.function_starts = Some(vec![t, t + 2]);
+    let built = b.symbol("_main", t).build();
+    let (_, result) = analyse(&built);
+
+    // A patch at the first block would overwrite the function start at +2: the block
+    // ends there, and is too short to patch.
+    assert_eq!(block_vas(&result), vec![t + 2]);
+    let facts = result.facts.expect("facts");
+    assert!(facts.function_starts.contains(&(t + 2)));
+    assert!(facts.entries.contains(&(t + 2)));
+}
+
+#[test]
+fn an_entry_in_the_middle_of_an_instruction_blocks_the_patch() {
+    // The function start at +2 falls inside the five bytes of `mov eax, 1`: the patch would
+    // cut it, and a block of one instruction is all there is.
+    let text = code(&[&[0xB8, 1, 0, 0, 0], &XOR_EAX, &XOR_ECX, &[RET]]);
+    let mut b = exe(&text);
+    let t = b.text_va();
+    b.function_starts = Some(vec![t, t + 2]);
+    let built = b.symbol("_main", t).build();
+    let (_, result) = analyse(&built);
+
+    assert_eq!(skip_reason(&result, t).as_deref(), Some("InteriorTarget"));
+    assert!(!block_vas(&result).contains(&t));
+}
+
+#[test]
+fn a_stripped_binary_still_has_its_function_starts() {
+    // No symbols at all, only LC_FUNCTION_STARTS.
+    let text = code(&[&XOR_EAX, &XOR_ECX, &XOR_EDX, &XOR_EBX, &[RET]]);
+    let mut b = exe(&text);
+    let t = b.text_va();
+    b.function_starts = Some(vec![t, t + 2]);
+    let built = b.build();
+    let (_, result) = analyse(&built);
+    assert_eq!(block_vas(&result), vec![t + 2]);
+}
+
+#[test]
+fn code_after_undecodable_bytes_is_found_again() {
+    // 0x06 does not decode in 64-bit mode. The code behind it is labelled by a symbol, and
+    // the sweep used to stop for good at the first byte it could not decode.
+    let first = [0xB8, 1, 0, 0, 0, RET]; // mov eax, 1 ; ret
+    let second = [0xB9, 2, 0, 0, 0, RET]; // mov ecx, 2 ; ret
+    let text = code(&[&first, &[0x06, INT3], &second]);
+    let b = exe(&text);
+    let t = b.text_va();
+    let built = b.symbol("_main", t).symbol("_second", t + 8).build();
+    let (_, result) = analyse(&built);
+
+    assert_eq!(block_vas(&result), vec![t, t + 8]);
+    assert_eq!(skip_reason(&result, t + 6).as_deref(), Some("Undecodable"));
+}
+
+#[test]
+fn a_function_with_an_unknown_indirect_jump_only_gets_single_instruction_windows() {
+    // `jmp rax` with no table in sight: it can land anywhere in the function, including
+    // inside a five-byte patch. The second function is outside the doubt.
+    let tainted = code(&[&XOR_EAX, &XOR_ECX, &XOR_EDX, &[0xFF, 0xE0]]); // ... ; jmp rax
+    let clean = [0xB8, 1, 0, 0, 0, RET];
+    let text = code(&[&tainted, &clean]);
+    let mut b = exe(&text);
+    let t = b.text_va();
+    b.function_starts = Some(vec![t, t + 8]);
+    let built = b.symbol("_f", t).symbol("_g", t + 8).build();
+    let (_, result) = analyse(&built);
+
+    assert_eq!(
+        skip_reason(&result, t).as_deref(),
+        Some("UnresolvedIndirectJump")
+    );
+    assert_eq!(block_vas(&result), vec![t + 8]);
+    let facts = result.facts.expect("facts");
+    assert_eq!(facts.tainted, vec![(t, t + 8)]);
+    assert!(facts.is_tainted(t + 2));
+    assert!(!facts.is_tainted(t + 8));
+}
+
+#[test]
+fn a_code_pointer_in_the_data_is_an_entry_point() {
+    // A function pointer to the second instruction of a block, in `__DATA,__const`.
+    let text = code(&[&XOR_EAX, &XOR_ECX, &XOR_EDX, &[RET]]);
+    let mut b = exe(&text).with_data();
+    let t = b.text_va();
+    b.data_sections = vec![DataSection {
+        name: "__const".into(),
+        segname: "__DATA".into(),
+        flags: 0,
+        content: (t + 2).to_le_bytes().to_vec(),
+    }];
+    let built = b.symbol("_main", t).build();
+    let (_, result) = analyse(&built);
+
+    assert_eq!(block_vas(&result), vec![t + 2]);
+}
+
+#[test]
+fn the_target_of_a_chained_rebase_in_the_data_is_an_entry_point() {
+    // Under chained fixups a pointer is stored with the chain in its upper bits; its
+    // target is in the low 36 bits (here as an offset from the image base, format 6).
+    let text = code(&[&XOR_EAX, &XOR_ECX, &XOR_EDX, &[RET]]);
+    let mut b = exe(&text).with_data().chained();
+    let t = b.text_va();
+    let target_offset = t + 2 - b.base;
+    let pointer = target_offset | (1 << 51); // next = 1 (in 4-byte strides), bind = 0
+    b.data_sections = vec![DataSection {
+        name: "__const".into(),
+        segname: "__DATA".into(),
+        flags: 0,
+        content: pointer.to_le_bytes().to_vec(),
+    }];
+    let built = b.symbol("_main", t).build();
+    let (_, result) = analyse(&built);
+
+    assert_eq!(block_vas(&result), vec![t + 2]);
+}
+
+#[test]
+fn an_address_taken_with_lea_is_an_entry_point() {
+    // `lea rax, [rip + disp]` takes the address of the second instruction of the next
+    // function (at +0x10): a function pointer or a computed-goto label.
+    let lea_disp: u32 = 0x12 - 7; // rip is at +7 after the 7-byte lea
+    let mut text = vec![0x48, 0x8D, 0x05];
+    text.extend_from_slice(&lea_disp.to_le_bytes());
+    text.push(RET);
+    text.resize(0x10, INT3);
+    text.extend_from_slice(&code(&[&XOR_EAX, &XOR_ECX, &XOR_EDX, &[RET]]));
+    let b = exe(&text);
+    let t = b.text_va();
+    let built = b.symbol("_main", t).symbol("_next", t + 0x10).build();
+    let (_, result) = analyse(&built);
+
+    // The next function's block ends at the label, and a block that starts at it fits.
+    assert!(!block_vas(&result).contains(&(t + 0x10)));
+    assert!(block_vas(&result).contains(&(t + 0x12)));
+}
+
+#[test]
+fn absolute_addresses_in_the_code_count_only_when_the_image_is_not_position_independent() {
+    // `movabs rax, imm64` whose immediate is the address of the second instruction of the
+    // next function. Meaningful only without MH_PIE (the image is not slid).
+    let build = |pie: bool| {
+        let probe = exe(&[RET]);
+        let t = probe.text_va();
+        let mut text = vec![0x48, 0xB8];
+        text.extend_from_slice(&(t + 0x12).to_le_bytes());
+        text.push(RET);
+        text.resize(0x10, INT3);
+        text.extend_from_slice(&code(&[&XOR_EAX, &XOR_ECX, &XOR_EDX, &[RET]]));
+        let mut b = exe(&text);
+        if !pie {
+            b.flags &= !0x0020_0000;
+        }
+        let built = b.symbol("_main", t).symbol("_next", t + 0x10).build();
+        (t, built)
+    };
+
+    // Position independent: the immediate is just a number.
+    let (t, built) = build(true);
+    let (_, result) = analyse(&built);
+    assert!(block_vas(&result).contains(&(t + 0x10)));
+    // Not position independent: the code may jump to it.
+    let (t, built) = build(false);
+    let (_, result) = analyse(&built);
+    assert!(!block_vas(&result).contains(&(t + 0x10)));
+    assert!(block_vas(&result).contains(&(t + 0x12)));
+}
+
+#[test]
+fn data_in_the_text_is_never_patched() {
+    // LC_DATA_IN_CODE marks 0x20 bytes at +0x40 as data. A symbol inside it (a table label)
+    // makes the data a candidate block, whose bytes decode as instructions.
+    let b = MachoBuilder::exe_x86_64();
+    let t = b.text_va();
+    let base = b.base;
+    let mut built = b
+        .symbol("_main", t)
+        .symbol("_table", t + 0x40)
+        .symbol("_after", t + 0x80)
+        .build();
+    let (off, size) = built.blobs["data_in_code"];
+    assert!(size >= 16);
+    let entry_offset = (t + 0x40 - base) as u32;
+    built.bytes[off..off + 4].copy_from_slice(&entry_offset.to_le_bytes());
+    built.bytes[off + 4..off + 6].copy_from_slice(&0x20u16.to_le_bytes());
+    built.bytes[off + 6..off + 8].copy_from_slice(&1u16.to_le_bytes());
+    built.bytes[off + 8..off + 16].fill(0);
+    let (_, result) = analyse(&built);
+
+    assert_eq!(block_vas(&result), vec![t, t + 0x80]);
+    assert!(result.facts.expect("facts").entries.contains(&(t + 0x40)));
+}
+
+#[test]
+fn the_module_filter_ends_a_function_at_the_next_one() {
+    // Symbols have no size. The filter used to take a fixed 64 KiB after the symbol, which
+    // pulled in the functions behind it.
+    let b = MachoBuilder::exe_x86_64();
+    let t = b.text_va();
+    let built = b
+        .symbol("_main", t)
+        .symbol("_helper", t + 0x40)
+        .symbol("_other", t + 0x80)
+        .build();
+    let ctx = MachOContext::parse(&built.bytes).expect("parses");
+    let result = find_basic_blocks_macho(&ctx, &built.bytes, &Some(vec!["_helper".to_string()]))
+        .expect("block detection");
+    assert_eq!(block_vas(&result), vec![t + 0x40]);
+
+    // Names that match nothing are an error, not an empty result.
+    let error = find_basic_blocks_macho(&ctx, &built.bytes, &Some(vec!["_nothing".to_string()]));
+    assert!(error.is_err());
+}
+
+#[test]
+fn a_hook_in_the_middle_of_an_instruction_is_refused() {
+    // The block builder's facts are what tell the hook planner where instructions start.
+    let text = code(&[&[0xB8, 1, 0, 0, 0], &XOR_EAX, &XOR_ECX, &XOR_EDX, &[RET]]);
+    let b = exe(&text);
+    let t = b.text_va();
+    let built = b.symbol("_main", t).build();
+    let dir = test_dir();
+    let (input, output) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::write(&input, &built.bytes).unwrap();
+
+    let hook = |target: u64| {
+        write_hooks(
+            dir.path(),
+            "hook",
+            &format!(
+                "[[hook]]\ntarget = \"0x{target:x}\"\nmode = \"pre\"\nshellcode = [0x90, 0xC3]\n"
+            ),
+        )
+    };
+    let mut config = coverage_config(&input, &output);
+
+    config.hooks = Some(hook(t + 1)); // inside the mov
+    let error = rewrite(&config).expect_err("a hook inside an instruction");
+    assert!(
+        format!("{error:#}").contains("not at the start of an instruction"),
+        "{error:#}"
+    );
+    assert!(!output.exists());
+
+    // At a boundary the same hook is fine.
+    config.hooks = Some(hook(t + 5));
+    let result = rewrite(&config).expect("a hook at a boundary");
+    assert_eq!(result.hooks_applied, 1);
+}
+
+#[test]
+fn a_hook_that_overwrites_a_function_start_is_refused() {
+    let text = code(&[&XOR_EAX, &XOR_ECX, &XOR_EDX, &XOR_EBX, &[RET]]);
+    let mut b = exe(&text);
+    let t = b.text_va();
+    b.function_starts = Some(vec![t, t + 4]);
+    let built = b.symbol("_main", t).build();
+    let dir = test_dir();
+    let (input, output) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::write(&input, &built.bytes).unwrap();
+    let hooks = write_hooks(
+        dir.path(),
+        "hook",
+        &format!("[[hook]]\ntarget = \"0x{t:x}\"\nmode = \"pre\"\nshellcode = [0x90, 0xC3]\n"),
+    );
+    let mut config = coverage_config(&input, &output);
+    config.hooks = Some(hooks);
+    let error = rewrite(&config).expect_err("the hook window covers a function start");
+    assert!(
+        format!("{error:#}").contains("other code branches to"),
+        "{error:#}"
+    );
+}

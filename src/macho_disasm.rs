@@ -1,274 +1,408 @@
-//! Mach-O-aware basic block detection for x86_64.
+//! Mach-O basic block discovery for x86_64.
 //!
-//! Adapted from `disasm.rs` (ELF-specific). Uses Mach-O segment layout for
-//! VA-to-file-offset mapping and stubs_ranges instead of PLT ranges.
+//! The block builder is the one the ELF builder uses ([`crate::x86_blocks`]): a linear
+//! sweep that records every address other code can enter, jump tables read from the image,
+//! and the rule that a patch window must not contain such an address. This module supplies
+//! what is specific to Mach-O:
+//!
+//! * where the code is (`__TEXT,__text`), and the segments, to read the image by address,
+//! * the places that can be entered other than by falling through: the entry point,
+//!   symbols, `LC_FUNCTION_STARTS` (the linker's own list of function boundaries, present
+//!   even when the binary is stripped), the initialiser pointers, and code pointers stored
+//!   in the data segments,
+//! * the `LC_DATA_IN_CODE` regions, which hold data and must not be patched,
+//! * whether the code may contain absolute addresses (executables built without `MH_PIE`).
+//!
+//! Every read is bounds checked and malformed data means "no information", so that a
+//! hostile file can cost a block but never a panic.
 
-use anyhow::Result;
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::BTreeSet;
 
-use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason};
-use crate::macho::{MachOContext, is_in_stubs, va_to_file_offset_macho};
-use crate::x86_reloc::{CallShape, classify_window};
+use anyhow::Result;
+use iced_x86::{Decoder, DecoderOptions};
+
+use crate::disasm::{CodeFacts, DisassemblyResult};
+use crate::macho::{MachOContext, MachOSegment};
+use crate::x86_blocks::{self, ImageView, TextRegion};
+
+/// `MH_PIE` in the flags of the Mach-O header: the image is loaded at a random slide, so
+/// its code cannot hold absolute addresses of itself.
+const MH_PIE: u32 = 0x0020_0000;
+const LC_FUNCTION_STARTS: u32 = 0x26;
+const LC_DATA_IN_CODE: u32 = 0x29;
+/// The target of a chained rebase pointer: its low 36 bits are an address, or an offset
+/// from the image base.
+const CHAINED_TARGET_MASK: u64 = (1 << 36) - 1;
+
+/// The mapped image of a Mach-O file, for reading data by virtual address.
+pub struct MachoImage<'a> {
+    data: &'a [u8],
+    segments: &'a [MachOSegment],
+}
+
+impl<'a> MachoImage<'a> {
+    pub fn new(ctx: &'a MachOContext, data: &'a [u8]) -> Self {
+        Self {
+            data,
+            segments: &ctx.segments,
+        }
+    }
+}
+
+impl ImageView for MachoImage<'_> {
+    fn slice_from(&self, va: u64) -> Option<&[u8]> {
+        for seg in self.segments {
+            if va >= seg.vmaddr && va - seg.vmaddr < seg.filesize {
+                let start = usize::try_from(seg.fileoff.checked_add(va - seg.vmaddr)?).ok()?;
+                let end = usize::try_from(seg.fileoff.checked_add(seg.filesize)?)
+                    .ok()?
+                    .min(self.data.len());
+                return self.data.get(start..end);
+            }
+        }
+        None
+    }
+}
+
+/// What was found besides the instruction stream.
+#[derive(Default)]
+struct MachoHints {
+    /// Addresses in the text that may be entered indirectly.
+    seeds: BTreeSet<u64>,
+    /// Known function entry points, for sizing tainted functions and module ranges.
+    function_starts: BTreeSet<u64>,
+    /// Ranges of the text that hold data and must not be patched.
+    data_regions: Vec<(u64, u64)>,
+    stats: HintStats,
+}
+
+#[derive(Default, Debug)]
+struct HintStats {
+    symbols: usize,
+    function_starts: usize,
+    init_pointers: usize,
+    data_pointers: usize,
+    data_regions: usize,
+}
+
+/// `size` bytes of the file at `offset`, if they are all there.
+fn file_range(data: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(usize::try_from(size).ok()?)?;
+    data.get(start..end)
+}
+
+/// The contents of the first `linkedit_data_command` of kind `wanted` (its `dataoff` and
+/// `datasize` name a blob in `__LINKEDIT`).
+fn linkedit_blob<'a>(ctx: &MachOContext, data: &'a [u8], wanted: u32) -> Option<&'a [u8]> {
+    let area_end = usize::try_from(ctx.lc_end_offset).ok()?.min(data.len());
+    let mut at = ctx.header_size;
+    for _ in 0..ctx.ncmds {
+        let head = data.get(at..at.checked_add(8)?)?;
+        let cmd = u32::from_le_bytes(head[0..4].try_into().ok()?);
+        let size = u32::from_le_bytes(head[4..8].try_into().ok()?) as usize;
+        if size < 8 || at.checked_add(size)? > area_end {
+            return None;
+        }
+        if cmd == wanted && size >= 16 {
+            let off = u32::from_le_bytes(data.get(at + 8..at + 12)?.try_into().ok()?);
+            let len = u32::from_le_bytes(data.get(at + 12..at + 16)?.try_into().ok()?);
+            return file_range(data, u64::from(off), u64::from(len));
+        }
+        at += size;
+    }
+    None
+}
+
+/// Decode the contents of `LC_FUNCTION_STARTS`: ULEB128 deltas, the first one from the
+/// start of `__TEXT` (`base`), ended by a zero.
+fn decode_function_starts(blob: &[u8], base: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut address = base;
+    let mut pos = 0;
+    while pos < blob.len() {
+        let mut delta = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let Some(&byte) = blob.get(pos) else {
+                return out;
+            };
+            pos += 1;
+            if shift < 64 {
+                delta |= u64::from(byte & 0x7F) << shift;
+            }
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 70 {
+                return out;
+            }
+        }
+        if delta == 0 {
+            break;
+        }
+        match address.checked_add(delta) {
+            Some(next) => address = next,
+            None => break,
+        }
+        out.push(address);
+    }
+    out
+}
+
+/// Gather the places in the text that are entered other than by falling through, and the
+/// parts of it that are data.
+fn collect_hints(ctx: &MachOContext, data: &[u8], text: &TextRegion) -> MachoHints {
+    let mut hints = MachoHints::default();
+    let add_seed = |hints: &mut MachoHints, va: u64| text.contains(va) && hints.seeds.insert(va);
+
+    // The entry point.
+    add_seed(&mut hints, ctx.entry_point);
+
+    // The linker's list of functions: exact, and there when the symbols are stripped.
+    if let Some(blob) = linkedit_blob(ctx, data, LC_FUNCTION_STARTS) {
+        for va in decode_function_starts(blob, ctx.text_segment_vmaddr) {
+            if text.contains(va) {
+                hints.function_starts.insert(va);
+                if add_seed(&mut hints, va) {
+                    hints.stats.function_starts += 1;
+                }
+            }
+        }
+    }
+
+    // Symbols. Without the linker's list they stand in for it.
+    let symbols_name_functions = hints.function_starts.is_empty();
+    for &va in &ctx.func_symbols {
+        if symbols_name_functions && text.contains(va) {
+            hints.function_starts.insert(va);
+        }
+        if add_seed(&mut hints, va) {
+            hints.stats.symbols += 1;
+        }
+    }
+
+    // Initialisers are called by dyld.
+    for &va in &ctx.mod_init_func_pointers {
+        if text.contains(va) {
+            hints.function_starts.insert(va);
+        }
+        if add_seed(&mut hints, va) {
+            hints.stats.init_pointers += 1;
+        }
+    }
+
+    // Data embedded in the text (jump tables of assembly sources, constants): never code.
+    if let Some(blob) = linkedit_blob(ctx, data, LC_DATA_IN_CODE) {
+        // data_in_code_entry { offset: u32 (from the start of __TEXT), length: u16, kind: u16 }
+        for entry in blob.chunks_exact(8) {
+            let offset = u64::from(u32::from_le_bytes(entry[0..4].try_into().expect("4 bytes")));
+            let length = u64::from(u16::from_le_bytes(entry[4..6].try_into().expect("2 bytes")));
+            let start = ctx.text_segment_vmaddr.saturating_add(offset);
+            let end = start.saturating_add(length);
+            if length > 0 && start < text.end() && end > text.va {
+                hints.data_regions.push((start, end));
+                hints.stats.data_regions += 1;
+            }
+        }
+    }
+
+    // Code pointers stored in the data: function pointers, vtables, method lists. With
+    // chained fixups a rebase pointer holds its target in the low 36 bits, as an address
+    // or as an offset from the image base; both readings are taken, since a seed that is
+    // not an entry only costs a block.
+    let chained = ctx.chained_fixups_lc_offset.is_some();
+    for seg in ctx
+        .segments
+        .iter()
+        .filter(|s| s.name != "__TEXT" && s.name != "__LINKEDIT")
+    {
+        let Some(bytes) = file_range(data, seg.fileoff, seg.filesize) else {
+            continue;
+        };
+        for word in bytes.chunks_exact(8) {
+            let value = u64::from_le_bytes(word.try_into().expect("8 bytes"));
+            let mut found = add_seed(&mut hints, value);
+            if chained {
+                let target = value & CHAINED_TARGET_MASK;
+                found |= add_seed(&mut hints, target);
+                found |= add_seed(&mut hints, ctx.text_segment_vmaddr.wrapping_add(target));
+            }
+            if found {
+                hints.stats.data_pointers += 1;
+            }
+        }
+    }
+
+    hints
+}
 
 /// Detect basic blocks in the __text section of a Mach-O binary.
 ///
-/// Same algorithm as the ELF variant in `disasm.rs`, but uses Mach-O
-/// stubs_ranges and segment-based VA-to-offset mapping.
+/// A block is only reported if no other code can branch into the five bytes that will be
+/// overwritten. Besides direct branches, the entry point, symbols, function starts,
+/// initialisers, code pointers in the data, addresses the code itself takes and jump table
+/// entries are treated as entry points. Functions with an indirect jump whose table cannot
+/// be found only get single-instruction patches. See [`crate::x86_blocks`].
+///
+/// When `instrument_modules` is `Some(names)`, only blocks within functions whose symbol
+/// name contains any of the given substrings are reported. The filter applies to the output
+/// only; safety decisions always use the whole text. Fails if no symbols match (to avoid
+/// silently returning zero blocks).
 pub fn find_basic_blocks_macho(
     ctx: &MachOContext,
     data: &[u8],
     instrument_modules: &Option<Vec<String>>,
 ) -> Result<DisassemblyResult> {
     let text = &ctx.text;
-    let text_start = text.offset as usize;
-    let text_end = text_start + text.size as usize;
-
-    if text_end > data.len() {
+    let range = match (usize::try_from(text.offset), usize::try_from(text.size)) {
+        (Ok(start), Ok(len)) => start
+            .checked_add(len)
+            .filter(|&end| end <= data.len())
+            .map(|end| (start, len, end)),
+        _ => None,
+    };
+    let Some((text_start, text_len, text_end)) = range else {
         anyhow::bail!(
             "__text extends beyond file: offset {} + size {} > file size {}",
             text.offset,
             text.size,
             data.len()
         );
-    }
+    };
 
-    let text_bytes = &data[text_start..text_end];
-    let text_va = text.va;
+    let code = &data[text_start..text_end];
+    let region = TextRegion {
+        va: text.va,
+        file_offset: text_start,
+        size: text_len,
+    };
 
-    // Phase 1: linear sweep to collect all instructions and branch targets.
-    let mut decoder = Decoder::with_ip(64, text_bytes, text_va, DecoderOptions::NONE);
-    let mut instructions: Vec<Instruction> = Vec::new();
-    let mut branch_targets: BTreeSet<u64> = BTreeSet::new();
+    let image = MachoImage::new(ctx, data);
+    let hints = collect_hints(ctx, data, &region);
 
-    branch_targets.insert(text_va);
+    let swept = x86_blocks::sweep(code, text.va, 64, &hints.seeds);
 
-    if ctx.entry_point >= text_va && ctx.entry_point < text_va + text.size {
-        branch_targets.insert(ctx.entry_point);
-    }
+    // Non-PIE code can take absolute addresses as immediates.
+    let flags = data
+        .get(24..28)
+        .map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    let absolute_addresses = !ctx.is_dylib && flags & MH_PIE == 0;
+    let mut entries = swept.entries.clone();
+    entries.extend(x86_blocks::code_pointer_targets(
+        &swept.instructions,
+        &region,
+        absolute_addresses,
+    ));
+    let tables = x86_blocks::resolve_jump_tables(&swept, &region, &image);
+    entries.extend(tables.targets.iter().copied());
+    let tainted = x86_blocks::tainted_ranges(&tables.unresolved, &hints.function_starts, &region);
 
-    for &addr in &ctx.func_symbols {
-        if addr >= text_va && addr < text_va + text.size {
-            branch_targets.insert(addr);
-        }
-    }
+    // A block ends at any entry or boundary.
+    let mut leaders = entries.clone();
+    leaders.extend(swept.boundaries.iter().copied());
 
-    let mut prev_was_nop = false;
+    // Stubs are not application code, and data in the text is not code at all.
+    let excluded: Vec<(u64, u64)> = ctx
+        .stubs_ranges
+        .iter()
+        .map(|s| (s.va, s.va.saturating_add(s.size)))
+        .chain(hints.data_regions.iter().copied())
+        .collect();
 
-    while decoder.can_decode() {
-        let instr = decoder.decode();
-        if instr.is_invalid() {
-            break;
-        }
-
-        if instr.mnemonic() == Mnemonic::Endbr64 || instr.mnemonic() == Mnemonic::Endbr32 {
-            branch_targets.insert(instr.ip());
-        }
-
-        if prev_was_nop && !is_nop(&instr) {
-            branch_targets.insert(instr.ip());
-        }
-        prev_was_nop = is_nop(&instr);
-
-        match instr.flow_control() {
-            FlowControl::ConditionalBranch => {
-                let target = instr.near_branch_target();
-                if target >= text_va && target < text_va + text.size {
-                    branch_targets.insert(target);
-                }
-                let next = instr.next_ip();
-                if next >= text_va && next < text_va + text.size {
-                    branch_targets.insert(next);
-                }
-            }
-            FlowControl::UnconditionalBranch => {
-                let target = instr.near_branch_target();
-                if target >= text_va && target < text_va + text.size {
-                    branch_targets.insert(target);
-                }
-                let next = instr.next_ip();
-                if next >= text_va && next < text_va + text.size {
-                    branch_targets.insert(next);
-                }
-            }
-            FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
-                let next = instr.next_ip();
-                if next >= text_va && next < text_va + text.size {
-                    branch_targets.insert(next);
-                }
-            }
-            FlowControl::Call => {
-                let target = instr.near_branch_target();
-                if target >= text_va && target < text_va + text.size {
-                    branch_targets.insert(target);
-                }
-            }
-            FlowControl::IndirectBranch | FlowControl::IndirectCall => {
-                let next = instr.next_ip();
-                if next >= text_va && next < text_va + text.size {
-                    branch_targets.insert(next);
-                }
-            }
-            _ => {}
-        }
-
-        instructions.push(instr);
-    }
-
-    // Phase 1.5: resolve jump table targets for indirect branches.
-    let mut jump_table_targets = 0usize;
-    for idx in 0..instructions.len() {
-        if instructions[idx].flow_control() == FlowControl::IndirectBranch
-            && instructions[idx].mnemonic() == Mnemonic::Jmp
-        {
-            let targets = resolve_jump_table_targets_macho(&instructions, idx, data, ctx);
-            for &t in &targets {
-                if t >= text_va && t < text_va + text.size && branch_targets.insert(t) {
-                    jump_table_targets += 1;
-                }
-            }
-        }
-    }
-    if jump_table_targets > 0 {
-        tracing::info!(
-            "resolved {} new branch targets from jump tables (Mach-O)",
-            jump_table_targets,
-        );
-    }
-
-    // Phase 1.75: module filter (using goblin Mach-O symbol table).
-    if let Some(modules) = instrument_modules {
-        let macho = goblin::mach::MachO::parse(data, 0)
-            .map_err(|e| anyhow::anyhow!("goblin Mach-O parse failed: {}", e))?;
-
-        let mut allowed_ranges: Vec<(u64, u64)> = Vec::new();
-        if let Some(ref symbols) = macho.symbols {
-            for (name, nlist) in symbols.iter().flatten() {
-                // N_SECT type with non-zero value in __text
-                if (nlist.n_type & 0x0E) == 0x0E
-                    && nlist.n_value > 0
-                    && modules.iter().any(|m| name.contains(m.as_str()))
-                {
-                    let end = nlist.n_value + 0x10000; // fallback window
-                    allowed_ranges.push((nlist.n_value, end));
-                }
-            }
-        }
-
-        let matched = allowed_ranges.len();
-        if matched == 0 {
-            anyhow::bail!(
-                "--instrument-modules filter matched 0 symbols for modules {:?}; \
-                 check module names match Mach-O symbol table (use `nm <binary>` to list symbols)",
-                modules
-            );
-        }
-        tracing::info!(
-            "--instrument-modules: {} symbols matched for {:?} (Mach-O)",
-            matched,
+    let allowed = match instrument_modules {
+        Some(modules) => Some(module_ranges(
+            data,
             modules,
-        );
+            &hints.function_starts,
+            &region,
+        )?),
+        None => None,
+    };
+    let keep = |va: u64| {
+        allowed
+            .as_ref()
+            .is_none_or(|ranges| ranges.iter().any(|&(s, e)| va >= s && va < e))
+    };
 
-        let before = branch_targets.len();
-        branch_targets.retain(|&addr| {
-            allowed_ranges
-                .iter()
-                .any(|&(start, end)| addr >= start && addr < end)
-        });
-
-        tracing::info!(
-            "--instrument-modules: {} targets retained ({} removed)",
-            branch_targets.len(),
-            before - branch_targets.len(),
-        );
-    }
-
-    // Phase 2: build BasicBlock list.
-    let mut blocks = Vec::new();
-    let mut skipped: Vec<(u64, SkipReason)> = Vec::new();
-    let mut instr_idx = 0;
-    let targets_vec: Vec<u64> = branch_targets.iter().copied().collect();
-
-    for (ti, &block_start) in targets_vec.iter().enumerate() {
-        while instr_idx < instructions.len() && instructions[instr_idx].ip() < block_start {
-            instr_idx += 1;
-        }
-
-        if instr_idx >= instructions.len() {
-            break;
-        }
-
-        if instructions[instr_idx].ip() != block_start {
-            continue;
-        }
-
-        let block_end = if ti + 1 < targets_vec.len() {
-            targets_vec[ti + 1]
-        } else {
-            text_va + text.size
-        };
-
-        // Skip stubs (Mach-O equivalent of PLT)
-        if is_in_stubs(block_start, ctx) {
-            continue;
-        }
-
-        let mut total_bytes = 0usize;
-        let mut end_idx = instr_idx;
-
-        while end_idx < instructions.len() && instructions[end_idx].ip() < block_end {
-            total_bytes += instructions[end_idx].len();
-            end_idx += 1;
-            if total_bytes >= 5 {
-                break;
-            }
-        }
-
-        if total_bytes < 5 {
-            continue;
-        }
-
-        // Interior target check
-        let has_interior_target = branch_targets
-            .range((block_start + 1)..=(block_start + total_bytes as u64 - 1))
-            .next()
-            .is_some();
-        if has_interior_target {
-            continue;
-        }
-
-        let file_start = (block_start - text_va) as usize + text.offset as usize;
-        let displaced_bytes = data[file_start..file_start + total_bytes].to_vec();
-
-        // A call that is not the last displaced instruction cannot be relocated into a
-        // trampoline (see `x86_reloc`); leave such blocks uninstrumented.
-        if classify_window(&displaced_bytes, 64) == CallShape::Unsupported {
-            skipped.push((block_start, SkipReason::CallInWindow));
-            continue;
-        }
-
-        let block_id = fnv_hash_u16(block_start);
-
-        blocks.push(BasicBlock {
-            va: block_start,
-            file_offset: file_start as u64,
-            displaced_len: total_bytes,
-            displaced_bytes,
-            block_id,
-        });
-    }
-
-    tracing::info!(
-        "found {} instrumentable basic blocks ({} branch targets total) (Mach-O)",
-        blocks.len(),
-        branch_targets.len(),
+    let mut result = x86_blocks::emit_blocks(
+        &x86_blocks::EmitInput {
+            text: &region,
+            code,
+            bitness: 64,
+            excluded: &excluded,
+            tainted: &tainted,
+            keep: allowed.is_some().then_some(&keep),
+        },
+        &swept,
+        &leaders,
     );
 
-    Ok(DisassemblyResult {
-        blocks,
-        skipped,
-        facts: None,
-    })
+    tracing::info!(
+        "found {} instrumentable basic blocks ({} entry points; {} jump-table targets, \
+         {} functions with unresolved indirect jumps, {} undecodable gaps) (Mach-O)",
+        result.blocks.len(),
+        leaders.len(),
+        tables.targets.len(),
+        tainted.len(),
+        swept.gaps.len(),
+    );
+    tracing::debug!("entry-point sources: {:?}", hints.stats);
+
+    result.facts = Some(CodeFacts {
+        text_start: region.va,
+        text_end: region.end(),
+        entries,
+        instruction_starts: swept.instructions.iter().map(|i| i.ip()).collect(),
+        function_starts: hints.function_starts,
+        tainted,
+    });
+    Ok(result)
+}
+
+/// Address ranges of the functions whose symbol name contains any of `modules`. A Mach-O
+/// symbol has no size, so a function runs to the next known function start.
+fn module_ranges(
+    data: &[u8],
+    modules: &[String],
+    function_starts: &BTreeSet<u64>,
+    text: &TextRegion,
+) -> Result<Vec<(u64, u64)>> {
+    let macho = goblin::mach::MachO::parse(data, 0)
+        .map_err(|e| anyhow::anyhow!("goblin Mach-O parse failed: {}", e))?;
+
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    if let Some(ref symbols) = macho.symbols {
+        for (name, nlist) in symbols.iter().flatten() {
+            // N_SECT type with non-zero value
+            if (nlist.n_type & 0x0E) == 0x0E
+                && nlist.n_value > 0
+                && modules.iter().any(|m| name.contains(m.as_str()))
+            {
+                let end = function_starts
+                    .range(nlist.n_value.saturating_add(1)..)
+                    .next()
+                    .copied()
+                    .unwrap_or_else(|| text.end());
+                ranges.push((nlist.n_value, end));
+            }
+        }
+    }
+
+    if ranges.is_empty() {
+        anyhow::bail!(
+            "--instrument-modules filter matched 0 symbols for modules {:?}; \
+             check module names match Mach-O symbol table (use `nm <binary>` to list symbols)",
+            modules
+        );
+    }
+    tracing::info!(
+        "--instrument-modules: {} symbols matched for {:?} (Mach-O)",
+        ranges.len(),
+        modules,
+    );
+    Ok(ranges)
 }
 
 /// Extract displaced bytes at a given VA for Mach-O binaries.
@@ -320,186 +454,38 @@ pub fn extract_displaced_bytes_macho(
     Ok((data[file_offset..file_offset + total].to_vec(), total))
 }
 
-fn is_nop(instr: &Instruction) -> bool {
-    matches!(instr.mnemonic(), Mnemonic::Nop | Mnemonic::Fnop)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Resolve jump table targets for Mach-O (same pattern as ELF, different VA resolver).
-fn resolve_jump_table_targets_macho(
-    instructions: &[Instruction],
-    jmp_idx: usize,
-    data: &[u8],
-    ctx: &MachOContext,
-) -> Vec<u64> {
-    let text_va = ctx.text.va;
-    let text_end = text_va + ctx.text.size;
-    let jmp_instr = &instructions[jmp_idx];
-
-    if jmp_instr.op_count() != 1 || jmp_instr.op0_kind() != OpKind::Register {
-        return Vec::new();
-    }
-    let jmp_reg = jmp_instr.op0_register();
-
-    let search_start = jmp_idx.saturating_sub(15);
-    let window = &instructions[search_start..jmp_idx];
-
-    let add_info = window.iter().rev().find_map(|i| {
-        if i.mnemonic() == Mnemonic::Add
-            && i.op_count() == 2
-            && i.op0_kind() == OpKind::Register
-            && i.op1_kind() == OpKind::Register
-        {
-            let r0 = i.op0_register();
-            let r1 = i.op1_register();
-            if r0 == jmp_reg {
-                Some((r1, r0))
-            } else if r1 == jmp_reg {
-                Some((r0, r1))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    });
-
-    let (base_reg, _) = match add_info {
-        Some(info) => info,
-        None => return Vec::new(),
-    };
-
-    let table_base_va = window.iter().rev().find_map(|i| {
-        if i.mnemonic() == Mnemonic::Lea
-            && i.op_count() == 2
-            && i.op0_kind() == OpKind::Register
-            && full_reg(i.op0_register()) == full_reg(base_reg)
-            && i.is_ip_rel_memory_operand()
-        {
-            Some(i.ip_rel_memory_address())
-        } else {
-            None
-        }
-    });
-
-    let table_base = match table_base_va {
-        Some(va) => va,
-        None => return Vec::new(),
-    };
-
-    let max_entries = window
-        .iter()
-        .rev()
-        .find_map(|i| {
-            if (i.mnemonic() == Mnemonic::Cmp || i.mnemonic() == Mnemonic::Sub)
-                && i.op_count() == 2
-                && i.op0_kind() == OpKind::Register
-                && matches!(
-                    i.op1_kind(),
-                    OpKind::Immediate8
-                        | OpKind::Immediate16
-                        | OpKind::Immediate32
-                        | OpKind::Immediate8to32
-                        | OpKind::Immediate8to16
-                        | OpKind::Immediate8to64
-                        | OpKind::Immediate32to64
-                )
-            {
-                let n = i.immediate(1);
-                if n > 0 && n < 4096 {
-                    Some((n + 1) as usize)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .unwrap_or(256);
-
-    let table_file_offset = match va_to_file_offset_macho(table_base, ctx) {
-        Some(off) => off,
-        None => return Vec::new(),
-    };
-
-    let mut targets = Vec::new();
-    for i in 0..max_entries {
-        let entry_off = table_file_offset + i * 4;
-        if entry_off + 4 > data.len() {
-            break;
-        }
-        let offset = i32::from_le_bytes([
-            data[entry_off],
-            data[entry_off + 1],
-            data[entry_off + 2],
-            data[entry_off + 3],
-        ]);
-        let target = (table_base as i64 + offset as i64) as u64;
-
-        if target >= text_va && target < text_end {
-            targets.push(target);
-        } else if targets.is_empty() {
-            return Vec::new();
-        } else {
-            break;
-        }
+    #[test]
+    fn function_starts_are_decoded_from_the_start_of_text() {
+        // 0x1000 from the base, then +0x20, +0x1, ended by a zero (and padding).
+        let blob = [0x80, 0x20, 0x20, 0x01, 0x00, 0x00];
+        assert_eq!(
+            decode_function_starts(&blob, 0x1_0000_0000),
+            vec![0x1_0000_1000, 0x1_0000_1020, 0x1_0000_1021]
+        );
     }
 
-    targets
-}
+    #[test]
+    fn function_starts_stop_at_damage_instead_of_failing() {
+        // A delta that runs off the end of the blob, an overlong one, and one that wraps.
+        assert_eq!(decode_function_starts(&[0x10, 0x80], 0), vec![0x10]);
+        assert_eq!(decode_function_starts(&[0xFF; 20], 0), Vec::<u64>::new());
+        let wrapping = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x10, 0x00,
+        ];
+        assert_eq!(decode_function_starts(&wrapping, 1), Vec::<u64>::new());
+        assert_eq!(decode_function_starts(&[], 0), Vec::<u64>::new());
+    }
 
-/// Get the full 64-bit register for a sub-register.
-fn full_reg(reg: Register) -> Register {
-    match reg {
-        Register::AL | Register::AH => Register::RAX,
-        Register::BL | Register::BH => Register::RBX,
-        Register::CL | Register::CH => Register::RCX,
-        Register::DL | Register::DH => Register::RDX,
-        Register::SIL => Register::RSI,
-        Register::DIL => Register::RDI,
-        Register::SPL => Register::RSP,
-        Register::BPL => Register::RBP,
-        Register::R8L => Register::R8,
-        Register::R9L => Register::R9,
-        Register::R10L => Register::R10,
-        Register::R11L => Register::R11,
-        Register::R12L => Register::R12,
-        Register::R13L => Register::R13,
-        Register::R14L => Register::R14,
-        Register::R15L => Register::R15,
-        Register::AX => Register::RAX,
-        Register::BX => Register::RBX,
-        Register::CX => Register::RCX,
-        Register::DX => Register::RDX,
-        Register::SI => Register::RSI,
-        Register::DI => Register::RDI,
-        Register::SP => Register::RSP,
-        Register::BP => Register::RBP,
-        Register::R8W => Register::R8,
-        Register::R9W => Register::R9,
-        Register::R10W => Register::R10,
-        Register::R11W => Register::R11,
-        Register::R12W => Register::R12,
-        Register::R13W => Register::R13,
-        Register::R14W => Register::R14,
-        Register::R15W => Register::R15,
-        Register::EAX => Register::RAX,
-        Register::EBX => Register::RBX,
-        Register::ECX => Register::RCX,
-        Register::EDX => Register::RDX,
-        Register::ESI => Register::RSI,
-        Register::EDI => Register::RDI,
-        Register::ESP => Register::RSP,
-        Register::EBP => Register::RBP,
-        Register::R8D => Register::R8,
-        Register::R9D => Register::R9,
-        Register::R10D => Register::R10,
-        Register::R11D => Register::R11,
-        Register::R12D => Register::R12,
-        Register::R13D => Register::R13,
-        Register::R14D => Register::R14,
-        Register::R15D => Register::R15,
-        other => other,
+    #[test]
+    fn file_ranges_do_not_wrap() {
+        let data = [0u8; 16];
+        assert_eq!(file_range(&data, 4, 8).map(<[u8]>::len), Some(8));
+        assert!(file_range(&data, 8, 9).is_none());
+        assert!(file_range(&data, u64::MAX, 2).is_none());
+        assert!(file_range(&data, 2, u64::MAX).is_none());
     }
 }
-
-use crate::disasm::fnv_hash_u16;

@@ -221,7 +221,7 @@ impl Harness {
             "[[hook]]\ntarget = \"_main\"\nmode = \"pre\"\nshellcode = [0x90, 0xC3]\n",
         );
 
-        for mode in 0..5 {
+        for mode in 0..6 {
             let _ = std::fs::remove_file(&output);
             let mut cfg: RewriteConfig = coverage_config(&input, &output);
             match mode {
@@ -235,7 +235,8 @@ impl Harness {
                     cfg.persistent_count = 100;
                     cfg.defer = true;
                 }
-                _ => cfg.hooks = Some(hooks.clone()),
+                4 => cfg.hooks = Some(hooks.clone()),
+                _ => cfg.instrument_modules = Some(vec!["_main".to_string()]),
             }
             self.runs += 1;
             match guarded(|| rewrite(&cfg)) {
