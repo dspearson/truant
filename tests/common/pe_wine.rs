@@ -158,6 +158,32 @@ pub fn pe_layout(data: &[u8]) -> PeLayout {
     }
 }
 
+/// How many more 40-byte section headers fit in the header area (`SizeOfHeaders`).
+pub fn free_section_slots(data: &[u8]) -> usize {
+    let layout = pe_layout(data);
+    let size_of_headers =
+        u32::from_le_bytes(data[layout.opt + 60..layout.opt + 64].try_into().unwrap()) as usize;
+    let table_end = layout.sections + layout.number_of_sections * 40;
+    size_of_headers.saturating_sub(table_end) / 40
+}
+
+/// Rename the section called `from` to `to` (both at most 8 bytes). Returns false if there
+/// is no such section.
+pub fn rename_section(data: &mut [u8], from: &str, to: &str) -> bool {
+    let layout = pe_layout(data);
+    for i in 0..layout.number_of_sections {
+        let h = layout.sections + i * 40;
+        let name = &data[h..h + 8];
+        let end = name.iter().position(|&b| b == 0).unwrap_or(8);
+        if &name[..end] == from.as_bytes() {
+            data[h..h + 8].fill(0);
+            data[h..h + to.len()].copy_from_slice(to.as_bytes());
+            return true;
+        }
+    }
+    false
+}
+
 /// Write a little-endian `u32` at `off`.
 pub fn put_u32(data: &mut [u8], off: usize, value: u32) {
     data[off..off + 4].copy_from_slice(&value.to_le_bytes());

@@ -571,6 +571,19 @@ pub fn align_up(val: u64, align: u64) -> u64 {
     (val + align - 1) & !(align - 1)
 }
 
+/// Add imports for several companion DLLs, one `(dll name, export name)` pair each, to a PE
+/// image held in memory. The file is not touched, so a caller can do this before it writes
+/// anything.
+pub fn inject_imports(mut data: Vec<u8>, imports: &[(&str, &str)]) -> anyhow::Result<Vec<u8>> {
+    for (dll, export) in imports {
+        let ctx =
+            PeContext::parse(&data).context("failed to parse the PE image for import injection")?;
+        data = inject_import(data, &ctx, dll, export)
+            .with_context(|| format!("failed to inject the import of {dll}"))?;
+    }
+    Ok(data)
+}
+
 /// Inject an import for a companion DLL into a PE binary.
 ///
 /// Adds a new `.idata2` section containing a copy of all original import

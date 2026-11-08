@@ -867,7 +867,9 @@ fn rewrite_impl(
         no_coverage: config.no_coverage,
     };
 
-    let patch_result = patcher
+    // Only the PE companion-DLL step below changes the patched image.
+    #[cfg_attr(not(feature = "coverage"), allow(unused_mut))]
+    let mut patch_result = patcher
         .patch(&*ctx, &blocks, data, &instrumentation_opts, &resolved_hooks)
         .context("patching failed")?;
 
@@ -891,6 +893,61 @@ fn rewrite_impl(
         return Ok(result);
     }
 
+    // PE sanitisers are companion DLLs that the loader pulls in through an import. Build
+    // them and add the imports to the image in memory, so that the output file is written
+    // once, and only if everything worked.
+    #[cfg(feature = "coverage")]
+    let (pe_heap_san_dll, pe_sidecar_dll) =
+        if binary_format == BinaryFormat::Pe && (config.heap_san || config.sidecar_san) {
+            let is_32bit = ctx
+                .as_any()
+                .downcast_ref::<PeBinaryContext>()
+                .map(|c| !c.inner().is_64bit)
+                .unwrap_or(false);
+            let heap = if config.heap_san {
+                Some(
+                    preload::generate_preload_dll(&config.output, is_32bit)
+                        .context("failed to generate heap sanitiser companion DLL")?,
+                )
+            } else {
+                None
+            };
+            let sidecar = if config.sidecar_san {
+                Some(
+                    sidecar_preload::generate_sidecar_preload_dll(&config.output, is_32bit)
+                        .context("failed to generate sidecar sanitiser companion DLL")?,
+                )
+            } else {
+                None
+            };
+            let name = |p: &PathBuf| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let mut imports: Vec<(String, &str)> = Vec::new();
+            if let Some(dll) = &heap {
+                imports.push((name(dll), "truant_heap_san_init"));
+            }
+            if let Some(dll) = &sidecar {
+                imports.push((name(dll), "truant_sidecar_san_init"));
+            }
+            let refs: Vec<(&str, &str)> = imports.iter().map(|(d, e)| (d.as_str(), *e)).collect();
+            match pe::inject_imports(std::mem::take(&mut patch_result.data), &refs) {
+                Ok(image) => patch_result.data = image,
+                Err(e) => {
+                    for dll in heap.iter().chain(&sidecar) {
+                        let _ = std::fs::remove_file(dll);
+                    }
+                    return Err(e.context("failed to inject the sanitiser import").into());
+                }
+            }
+            (heap, sidecar)
+        } else {
+            (None, None)
+        };
+
     // Validate the patched image, and only then put it in place (atomically), so that a
     // failed rewrite never leaves a corrupt file behind or destroys a previous output.
     finish_output(&config.output, binary_format, &patch_result.data)?;
@@ -908,26 +965,9 @@ fn rewrite_impl(
         patch_result.hooks_applied,
     );
 
-    // Generate heap sanitiser companion library.
+    // Generate heap sanitiser companion library (for PE it was built, and imported, above).
     #[cfg(feature = "coverage")]
-    let preload_lib_path = if config.heap_san && binary_format == BinaryFormat::Pe {
-        // PE: cross-compile companion DLL and inject IAT import.
-        let is_32bit = ctx
-            .as_any()
-            .downcast_ref::<PeBinaryContext>()
-            .map(|c| !c.inner().is_64bit)
-            .unwrap_or(false);
-        let dll_path = preload::generate_preload_dll(&config.output, is_32bit)
-            .context("failed to generate heap sanitiser companion DLL")?;
-        // Inject import into the rewritten PE so the loader pulls the DLL in.
-        let pe_data = std::fs::read(&config.output)
-            .context("failed to re-read rewritten PE for import injection")?;
-        let pe_ctx = pe::PeContext::parse(&pe_data)
-            .context("failed to parse rewritten PE for import injection")?;
-        let dll_filename = dll_path.file_name().unwrap_or_default().to_string_lossy();
-        let injected = pe::inject_import(pe_data, &pe_ctx, &dll_filename, "truant_heap_san_init")
-            .context("failed to inject heap sanitiser import")?;
-        finish_output(&config.output, binary_format, &injected)?;
+    let preload_lib_path = if let Some(dll_path) = pe_heap_san_dll {
         tracing::info!(
             "injected heap sanitiser import into {}",
             config.output.display()
@@ -946,24 +986,7 @@ fn rewrite_impl(
 
     // Generate sidecar sanitiser companion library.
     #[cfg(feature = "coverage")]
-    let sidecar_san_lib_path = if config.sidecar_san && binary_format == BinaryFormat::Pe {
-        // PE: cross-compile sidecar DLL and inject IAT import.
-        let is_32bit = ctx
-            .as_any()
-            .downcast_ref::<PeBinaryContext>()
-            .map(|c| !c.inner().is_64bit)
-            .unwrap_or(false);
-        let dll_path = sidecar_preload::generate_sidecar_preload_dll(&config.output, is_32bit)
-            .context("failed to generate sidecar sanitiser companion DLL")?;
-        let pe_data = std::fs::read(&config.output)
-            .context("failed to re-read rewritten PE for sidecar import injection")?;
-        let pe_ctx = pe::PeContext::parse(&pe_data)
-            .context("failed to parse rewritten PE for sidecar import injection")?;
-        let dll_filename = dll_path.file_name().unwrap_or_default().to_string_lossy();
-        let injected =
-            pe::inject_import(pe_data, &pe_ctx, &dll_filename, "truant_sidecar_san_init")
-                .context("failed to inject sidecar sanitiser import")?;
-        finish_output(&config.output, binary_format, &injected)?;
+    let sidecar_san_lib_path = if let Some(dll_path) = pe_sidecar_dll {
         tracing::info!(
             "injected sidecar sanitiser import into {}",
             config.output.display()
