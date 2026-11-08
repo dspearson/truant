@@ -171,25 +171,26 @@ struct FileLayout {
     new_linkedit_filesize: u64,
 }
 
-/// Non-essential load command types that can be stripped to reclaim header space.
-/// These are informational or debugging LCs that dyld does not require for loading.
 const LC_UUID: u32 = 0x1B;
 const LC_CODE_SIGNATURE: u32 = 0x1D;
-const LC_BUILD_VERSION: u32 = 0x32;
 const LC_SOURCE_VERSION: u32 = 0x2A;
-const LC_LOAD_DYLINKER: u32 = 0x0E;
 const LC_MAIN: u32 = 0x80000028;
 const LC_UNIXTHREAD: u32 = 0x05;
 
-/// LCs that are safe to strip — ordered from least to most useful so we strip
-/// the most expendable ones first.
+/// The only load commands ever removed to make room in the header, besides the code
+/// signature: purely informational ones that dyld does not need to load the file. Ordered
+/// from least to most useful, so the most expendable go first.
+///
+/// This is an allowlist on purpose. Commands the loader needs must never be on it:
+/// `LC_LOAD_DYLINKER` (without it the kernel does not know which dyld to start),
+/// `LC_BUILD_VERSION` (the platform and minimum OS; arm64 binaries without it are rejected),
+/// `LC_MAIN`/`LC_UNIXTHREAD`, the dylib list, the symbol and fixup tables. If stripping these
+/// is still not enough, the rewrite fails and says how much header space is missing.
 const STRIPPABLE_LCS: &[u32] = &[
     LC_UUID,            // 24 bytes — binary identity, not needed for execution
-    LC_BUILD_VERSION,   // 32 bytes — build metadata
     LC_SOURCE_VERSION,  // 16 bytes — source version info
     LC_DATA_IN_CODE,    // 16 bytes — marks non-code regions, rarely populated
     LC_FUNCTION_STARTS, // 16 bytes — function boundary hints for stack traces
-    LC_LOAD_DYLINKER,   // ~32 bytes — dyld path, kernel supplies it anyway
 ];
 
 /// A load command in the header: where it starts, how long it is, and which one it is.
@@ -2239,6 +2240,32 @@ mod tests {
             new_linkedit_vmaddr,
             new_linkedit_vmsize,
             new_linkedit_filesize,
+        }
+    }
+
+    #[test]
+    fn test_strippable_commands_exclude_what_the_loader_needs() {
+        const LC_LOAD_DYLIB: u32 = 0x0C;
+        const LC_LOAD_DYLINKER: u32 = 0x0E;
+        const LC_BUILD_VERSION: u32 = 0x32;
+        for required in [
+            LC_LOAD_DYLINKER,
+            LC_BUILD_VERSION,
+            LC_MAIN,
+            LC_UNIXTHREAD,
+            LC_LOAD_DYLIB,
+            LC_SEGMENT_64,
+            LC_SYMTAB,
+            LC_DYSYMTAB,
+            LC_DYLD_INFO,
+            LC_DYLD_INFO_ONLY,
+            LC_DYLD_CHAINED_FIXUPS,
+            LC_DYLD_EXPORTS_TRIE,
+        ] {
+            assert!(
+                !STRIPPABLE_LCS.contains(&required),
+                "0x{required:x} must never be stripped"
+            );
         }
     }
 
