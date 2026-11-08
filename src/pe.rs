@@ -106,6 +106,7 @@ const IMAGE_BASE_HEADROOM: u64 = 1 << 36;
 /// PE files are addressed with 32-bit offsets. A bigger file is refused, which also keeps
 /// every offset into it, plus the small constants added to it, inside a `u32`.
 const MAX_FILE_SIZE: usize = 0xFFFF_0000;
+
 const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 
@@ -125,11 +126,57 @@ const STRIPPABLE_PREFIXES: &[&str] = &[
     // the loader to relocate them when the preferred base is occupied).
 ];
 
+/// Size of one COFF symbol table record.
+const COFF_SYMBOL_SIZE: usize = 18;
+
+/// Little-endian `u32` at `offset`, if the buffer has it.
+fn read_u32_at(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// File offset of the COFF string table (it follows the symbol table), if the file has one.
+fn coff_string_table_offset(data: &[u8], coff_header_offset: usize) -> Option<usize> {
+    let symbols = read_u32_at(data, coff_header_offset.checked_add(8)?)? as usize;
+    let count = read_u32_at(data, coff_header_offset.checked_add(12)?)? as usize;
+    if symbols == 0 {
+        return None;
+    }
+    symbols.checked_add(count.checked_mul(COFF_SYMBOL_SIZE)?)
+}
+
+/// The name of the section whose header starts at `header_offset`. A name of the form `/N`
+/// is the offset `N` into the COFF string table, which is how a linker spells section names
+/// longer than eight characters: `/4` is `.eh_frame` in a 32-bit MinGW image and
+/// `.debug_aranges` in a 64-bit one. A long name that cannot be looked up stays `/N`.
+fn section_name(data: &[u8], header_offset: usize, string_table: Option<usize>) -> String {
+    let raw = header_offset
+        .checked_add(8)
+        .and_then(|end| data.get(header_offset..end))
+        .unwrap_or_default();
+    let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let short = String::from_utf8_lossy(&raw[..len]).into_owned();
+    let long = short
+        .strip_prefix('/')
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .zip(string_table)
+        .and_then(|(offset, table)| data.get(table.checked_add(offset)?..))
+        .and_then(|tail| {
+            let end = tail.iter().position(|&b| b == 0)?;
+            Some(String::from_utf8_lossy(&tail[..end]).into_owned())
+        });
+    long.unwrap_or(short)
+}
+
 /// Strip expendable section headers from a PE binary to make room for new ones.
 ///
 /// Removes headers for debug/symbol/COFF-overflow sections that aren't needed
 /// at runtime. Section data is left in the file (harmless dead bytes).
 /// Returns the number of headers removed.
+///
+/// Sections are judged by their real name (see [`section_name`]): a section called `/4` may
+/// be debug information or the `.eh_frame` that exception unwinding needs, so a long name
+/// that cannot be resolved is kept.
 pub fn strip_expendable_section_headers(ctx: &PeContext, data: &mut [u8]) -> usize {
     let sec_table = ctx.section_table_offset as usize;
     let n = ctx.number_of_sections as usize;
@@ -144,15 +191,13 @@ pub fn strip_expendable_section_headers(ctx: &PeContext, data: &mut [u8]) -> usi
         return 0;
     }
 
+    let string_table = coff_string_table_offset(data, ctx.coff_header_offset as usize);
     let mut keep = Vec::with_capacity(n);
     for i in 0..n {
         let hdr_off = sec_table + i * SECTION_HEADER_SIZE;
-        let name = std::str::from_utf8(&data[hdr_off..hdr_off + 8])
-            .unwrap_or("")
-            .trim_end_matches('\0');
+        let name = section_name(data, hdr_off, string_table);
 
         let is_strippable = STRIPPABLE_PREFIXES.iter().any(|p| name.starts_with(p))
-            || (name.starts_with('/') && name[1..].bytes().all(|b| b.is_ascii_digit()))
             || (name == ".reloc" && !ctx.is_dll);
 
         if !is_strippable {
@@ -452,6 +497,21 @@ impl PeContext {
             text_data_ranges,
         })
     }
+
+    /// Where the header area ends: `SizeOfHeaders`, but never past the start of the first
+    /// section that has data in the file. A section header written beyond that point would
+    /// overwrite the section's bytes, which is what a `SizeOfHeaders` larger than the real
+    /// headers would make us do.
+    pub fn header_area_end(&self) -> usize {
+        let first_section_data = self
+            .sections
+            .iter()
+            .filter(|s| s.raw_size > 0 && s.raw_offset > 0)
+            .map(|s| s.raw_offset)
+            .min()
+            .unwrap_or(u64::MAX);
+        u64::from(self.size_of_headers).min(first_section_data) as usize
+    }
 }
 
 /// Parse the COFF symbol table to find non-function symbols in .text.
@@ -664,6 +724,65 @@ pub fn inject_imports(mut data: Vec<u8>, imports: &[(&str, &str)]) -> anyhow::Re
     Ok(data)
 }
 
+/// Most import descriptors the injection will copy. A real image has a few dozen; the cap
+/// keeps a hostile directory from making the new section huge.
+const MAX_IMPORT_DESCRIPTORS: usize = 4096;
+/// Size of one `IMAGE_IMPORT_DESCRIPTOR`.
+const IMPORT_DESCRIPTOR_SIZE: usize = 20;
+/// Index of the import table in the data directories.
+const IMPORT_DIRECTORY_INDEX: usize = 1;
+/// Section flags of `.idata2`: initialised data, readable and writable (the loader fills in
+/// the import address table that lives in it).
+const IDATA2_CHARACTERISTICS: u32 = 0xC000_0040;
+
+/// File offset of data directory `index` (an RVA and a size, 8 bytes), if the headers have it.
+fn data_directory_offset(data: &[u8], ctx: &PeContext, index: usize) -> anyhow::Result<usize> {
+    // (NumberOfRvaAndSizes, first directory entry), relative to the optional header.
+    let (count_field, table) = if ctx.is_64bit { (108, 112) } else { (92, 96) };
+    let optional_header = ctx.optional_header_offset as usize;
+    let count = read_u32_at(data, optional_header + count_field)
+        .context("the optional header is too short to hold NumberOfRvaAndSizes")?;
+    if index as u64 >= u64::from(count) {
+        anyhow::bail!("the image has {count} data directories and no entry {index}");
+    }
+    let entry = optional_header + table + index * 8;
+    // The entry has to be inside the optional header, not in the section table behind it.
+    if entry + 8 > ctx.section_table_offset as usize || entry + 8 > data.len() {
+        anyhow::bail!("data directory {index} is outside the optional header");
+    }
+    Ok(entry)
+}
+
+/// The import descriptors of the directory at `rva`, without the terminator: every 20-byte
+/// record up to the first one that is all zero.
+///
+/// The directory's `Size` field is not used for this. MinGW's covers the whole `.idata`
+/// section (the descriptors, the name tables and the DLL names), so counting `Size / 20 - 1`
+/// descriptors copies the tables as if they were descriptors and puts a new one past the real
+/// terminator, where the loader never looks.
+fn read_import_descriptors(data: &[u8], ctx: &PeContext, rva: u32) -> anyhow::Result<Vec<u8>> {
+    if rva == 0 {
+        return Ok(Vec::new());
+    }
+    let start = va_to_file_offset_pe(ctx.image_base + u64::from(rva), ctx).with_context(|| {
+        format!("the import directory (RVA 0x{rva:x}) is not inside any section with data")
+    })?;
+    let mut descriptors = Vec::new();
+    for i in 0..=MAX_IMPORT_DESCRIPTORS {
+        let at = start + i * IMPORT_DESCRIPTOR_SIZE;
+        let record = data.get(at..at + IMPORT_DESCRIPTOR_SIZE).with_context(|| {
+            format!("the import directory (RVA 0x{rva:x}) runs off the end of the file")
+        })?;
+        if record.iter().all(|&b| b == 0) {
+            return Ok(descriptors);
+        }
+        descriptors.extend_from_slice(record);
+    }
+    anyhow::bail!(
+        "the import directory (RVA 0x{rva:x}) has more than {MAX_IMPORT_DESCRIPTORS} descriptors"
+    )
+}
+
 /// Inject an import for a companion DLL into a PE binary.
 ///
 /// Adds a new `.idata2` section containing a copy of all original import
@@ -680,54 +799,14 @@ pub fn inject_import(
     dll_name: &str,
     export_name: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    // Locate the existing import directory.
-    let import_dir_rva_offset = if ctx.is_64bit {
-        // PE32+: data directories start at optional_header_offset + 24 + 88 = +112
-        // Import directory is entry index 1, each entry is 8 bytes (RVA + Size)
-        ctx.optional_header_offset + 24 + 88 + 8 // skip export dir entry
-    } else {
-        // PE32: data directories start at optional_header_offset + 28 + 68 = +96
-        ctx.optional_header_offset + 28 + 68 + 8
-    };
-    let import_dir_rva_offset = import_dir_rva_offset as usize;
+    use anyhow::{anyhow, bail};
 
-    // Read current import directory RVA and size.
-    let old_import_rva = u32::from_le_bytes(
-        data[import_dir_rva_offset..import_dir_rva_offset + 4]
-            .try_into()
-            .expect("slice is 4 bytes"),
-    );
-    let old_import_size = u32::from_le_bytes(
-        data[import_dir_rva_offset + 4..import_dir_rva_offset + 8]
-            .try_into()
-            .expect("slice is 4 bytes"),
-    );
+    let import_dir_offset = data_directory_offset(&data, ctx, IMPORT_DIRECTORY_INDEX)?;
+    let old_import_rva = read_u32_at(&data, import_dir_offset)
+        .ok_or_else(|| anyhow!("the import directory entry is outside the file"))?;
+    let old_descs = read_import_descriptors(&data, ctx, old_import_rva)?;
+    let old_desc_count = old_descs.len() / IMPORT_DESCRIPTOR_SIZE;
 
-    // Count existing import descriptors (20 bytes each, null-terminated).
-    let old_desc_count = if old_import_size > 0 {
-        (old_import_size as usize / 20).saturating_sub(1) // subtract null terminator
-    } else {
-        0
-    };
-
-    // Copy existing import descriptor bytes (excluding null terminator).
-    let old_import_file_offset = if old_import_rva > 0 {
-        va_to_file_offset_pe(ctx.image_base + old_import_rva as u64, ctx)
-    } else {
-        None
-    };
-    let old_descs: Vec<u8> = if let Some(off) = old_import_file_offset {
-        let desc_bytes = old_desc_count * 20;
-        if off + desc_bytes <= data.len() {
-            data[off..off + desc_bytes].to_vec()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-
-    // Build the new .idata2 section content.
     let thunk_size: usize = if ctx.is_64bit { 8 } else { 4 };
 
     // Layout within the new section:
@@ -738,7 +817,7 @@ pub fn inject_import(
     let dll_name_bytes = dll_name.as_bytes();
     let export_name_bytes = export_name.as_bytes();
 
-    let desc_area_size = (old_desc_count + 1 + 1) * 20; // +1 new, +1 null
+    let desc_area_size = (old_desc_count + 1 + 1) * IMPORT_DESCRIPTOR_SIZE; // +1 new, +1 null
     let ilt_offset_in_sec = desc_area_size;
     let ilt_size = thunk_size * 2; // 1 entry + null
     let iat_offset_in_sec = ilt_offset_in_sec + ilt_size;
@@ -750,21 +829,33 @@ pub fn inject_import(
     let raw_content_size = dll_name_offset_in_sec + dll_name_size;
 
     // Align to file alignment.
-    let section_raw_size = align_up(raw_content_size as u64, ctx.file_alignment as u64) as usize;
-    let section_vsize = align_up(raw_content_size as u64, ctx.section_alignment as u64) as u32;
+    let section_raw_size =
+        align_up(raw_content_size as u64, u64::from(ctx.file_alignment)) as usize;
+    let section_vsize = u32::try_from(align_up(
+        raw_content_size as u64,
+        u64::from(ctx.section_alignment),
+    ))
+    .context("the import section is too large")?;
 
-    // New section VA (after all existing sections).
-    let new_sec_rva = align_up(
-        ctx.highest_va_end - ctx.image_base,
-        ctx.section_alignment as u64,
-    ) as u32;
-    let _new_sec_va = ctx.image_base + new_sec_rva as u64;
+    // New section RVA (after all existing sections).
+    let highest_rva_end = ctx
+        .highest_va_end
+        .checked_sub(ctx.image_base)
+        .ok_or_else(|| anyhow!("the image ends below its own base address"))?;
+    let new_sec_rva = u32::try_from(align_up(highest_rva_end, u64::from(ctx.section_alignment)))
+        .map_err(|_| anyhow!("no room for the import section below 4 GiB"))?;
+    let rva_in_section = |offset: usize| -> anyhow::Result<u32> {
+        u32::try_from(offset)
+            .ok()
+            .and_then(|o| new_sec_rva.checked_add(o))
+            .ok_or_else(|| anyhow!("the import section does not fit below 4 GiB"))
+    };
 
     // RVAs within the new section.
-    let ilt_rva = new_sec_rva + ilt_offset_in_sec as u32;
-    let iat_rva = new_sec_rva + iat_offset_in_sec as u32;
-    let hint_name_rva = new_sec_rva + hint_name_offset_in_sec as u32;
-    let dll_name_rva = new_sec_rva + dll_name_offset_in_sec as u32;
+    let ilt_rva = rva_in_section(ilt_offset_in_sec)?;
+    let iat_rva = rva_in_section(iat_offset_in_sec)?;
+    let hint_name_rva = rva_in_section(hint_name_offset_in_sec)?;
+    let dll_name_rva = rva_in_section(dll_name_offset_in_sec)?;
 
     // Build section content.
     let mut sec_data = vec![0u8; section_raw_size];
@@ -772,8 +863,8 @@ pub fn inject_import(
     // Copy old import descriptors.
     sec_data[..old_descs.len()].copy_from_slice(&old_descs);
 
-    // Write new import descriptor at old_desc_count * 20.
-    let new_desc_off = old_desc_count * 20;
+    // Write new import descriptor after the old ones.
+    let new_desc_off = old_desc_count * IMPORT_DESCRIPTOR_SIZE;
     sec_data[new_desc_off..new_desc_off + 4].copy_from_slice(&ilt_rva.to_le_bytes()); // OriginalFirstThunk
     // TimeDateStamp = 0, ForwarderChain = 0 (already zeroed)
     sec_data[new_desc_off + 12..new_desc_off + 16].copy_from_slice(&dll_name_rva.to_le_bytes()); // Name
@@ -802,41 +893,39 @@ pub fn inject_import(
 
     // File offset for the new section: append after all existing data,
     // aligned to file_alignment.
-    let new_sec_file_offset = align_up(data.len() as u64, ctx.file_alignment as u64) as usize;
+    let new_sec_file_offset = align_up(data.len() as u64, u64::from(ctx.file_alignment)) as usize;
+    let new_sec_file_offset_field = u32::try_from(new_sec_file_offset)
+        .map_err(|_| anyhow!("the import section would start beyond 4 GiB in the file"))?;
 
-    // Pad data to file alignment.
-    data.resize(new_sec_file_offset, 0);
-    data.extend_from_slice(&sec_data);
-
-    // Write the new section header.
-    // Section header table: each entry is 40 bytes.
-    let new_header_offset =
-        ctx.section_table_offset as usize + ctx.number_of_sections as usize * 40;
-
-    // Check there's space for the header (within SizeOfHeaders).
-    // If not, auto-strip expendable section headers to make room.
-    if new_header_offset + 40 > ctx.size_of_headers as usize {
+    // Make room for the section header first: if the table is full, drop the headers of
+    // sections the program does not need, and place the new header after what is left.
+    let area_end = ctx.header_area_end();
+    let mut section_count = ctx.number_of_sections as usize;
+    let mut new_header_offset = ctx.section_table_offset as usize + section_count * 40;
+    if new_header_offset + 40 > area_end {
         let stripped = strip_expendable_section_headers(ctx, &mut data);
-        if stripped > 0 {
-            tracing::info!("stripped {stripped} expendable section headers for import injection");
+        if stripped == 0 {
+            bail!(
+                "no space for new section header (need 40 bytes at {new_header_offset}, header \
+                 area ends at {area_end}) and no expendable section to remove"
+            );
         }
-        // Recompute with updated section count.
-        let new_count = u16::from_le_bytes(
-            data[ctx.number_of_sections_field_offset as usize
-                ..ctx.number_of_sections_field_offset as usize + 2]
-                .try_into()
-                .unwrap_or([0; 2]),
-        );
-        let new_header_offset = ctx.section_table_offset as usize + new_count as usize * 40;
-        if new_header_offset + 40 > ctx.size_of_headers as usize {
-            anyhow::bail!(
-                "no space for new section header (need {} bytes at {}, SizeOfHeaders={})",
-                40,
-                new_header_offset,
-                ctx.size_of_headers,
+        tracing::info!("stripped {stripped} expendable section headers for import injection");
+        section_count -= stripped;
+        new_header_offset = ctx.section_table_offset as usize + section_count * 40;
+        if new_header_offset + 40 > area_end {
+            bail!(
+                "no space for new section header (need 40 bytes at {new_header_offset}, header \
+                 area ends at {area_end}) even after removing {stripped} sections"
             );
         }
     }
+    let new_section_count = u16::try_from(section_count + 1)
+        .map_err(|_| anyhow!("too many sections to add another one"))?;
+
+    // Pad data to file alignment and append the section.
+    data.resize(new_sec_file_offset, 0);
+    data.extend_from_slice(&sec_data);
 
     // Section name: ".idata2\0"
     let mut header = [0u8; 40];
@@ -844,10 +933,8 @@ pub fn inject_import(
     header[8..12].copy_from_slice(&section_vsize.to_le_bytes()); // VirtualSize
     header[12..16].copy_from_slice(&new_sec_rva.to_le_bytes()); // VirtualAddress
     header[16..20].copy_from_slice(&(section_raw_size as u32).to_le_bytes()); // SizeOfRawData
-    header[20..24].copy_from_slice(&(new_sec_file_offset as u32).to_le_bytes()); // PointerToRawData
-    // Characteristics: contains initialized data, readable
-    let chars: u32 = 0x4000_0040; // IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA
-    header[36..40].copy_from_slice(&chars.to_le_bytes());
+    header[20..24].copy_from_slice(&new_sec_file_offset_field.to_le_bytes()); // PointerToRawData
+    header[36..40].copy_from_slice(&IDATA2_CHARACTERISTICS.to_le_bytes());
 
     data[new_header_offset..new_header_offset + 40].copy_from_slice(&header);
 
@@ -855,24 +942,24 @@ pub fn inject_import(
     use crate::binary_patch::PatchSet;
     let mut ps = PatchSet::new();
 
-    let new_section_count = ctx.number_of_sections + 1;
     ps.write_u16(
         ctx.number_of_sections_field_offset as usize,
         new_section_count,
         "NumberOfSections",
     );
 
-    ps.write_u32(import_dir_rva_offset, new_sec_rva, "ImportDirectory RVA");
+    ps.write_u32(import_dir_offset, new_sec_rva, "ImportDirectory RVA");
     ps.write_u32(
-        import_dir_rva_offset + 4,
-        desc_area_size as u32,
+        import_dir_offset + 4,
+        u32::try_from(desc_area_size).context("the import descriptors are too large")?,
         "ImportDirectory Size",
     );
 
-    let new_soi = align_up(
-        new_sec_rva as u64 + section_vsize as u64,
-        ctx.section_alignment as u64,
-    ) as u32;
+    let new_soi = new_sec_rva
+        .checked_add(section_vsize)
+        .map(|end| align_up(u64::from(end), u64::from(ctx.section_alignment)))
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| anyhow!("the rewritten image would be larger than 4 GiB"))?;
     ps.write_u32(
         ctx.size_of_image_field_offset as usize,
         new_soi,
@@ -882,7 +969,7 @@ pub fn inject_import(
     ps.zero(ctx.checksum_field_offset as usize, 4, "CheckSum");
 
     ps.apply(&mut data)
-        .expect("inject_import header patches must not overlap");
+        .context("cannot update the PE headers for the import")?;
 
     Ok(data)
 }
@@ -1490,5 +1577,304 @@ mod tests {
         ctx.number_of_sections = 1;
         ctx.number_of_sections_field_offset = data.len() as u32;
         assert_eq!(strip_expendable_section_headers(&ctx, &mut copy), 0);
+    }
+
+    // -- The header area -----------------------------------------------------------------
+
+    fn section_with_data_at(raw_offset: u64, raw_size: u64) -> PeSection {
+        PeSection {
+            name: ".s".to_string(),
+            virtual_address: 0x1000,
+            virtual_size: 0x1000,
+            raw_offset,
+            raw_size,
+            characteristics: 0,
+        }
+    }
+
+    #[test]
+    fn the_header_area_ends_where_the_first_section_data_starts() {
+        let mut ctx = make_test_ctx(0x1_4000_1000, 0x400, 0x200, 0x1_4000_0000);
+        ctx.size_of_headers = 0x400;
+        ctx.sections = vec![section_with_data_at(0x400, 0x200)];
+        assert_eq!(ctx.header_area_end(), 0x400);
+
+        // A SizeOfHeaders that reaches into the first section's data does not give room.
+        ctx.size_of_headers = 0x1000;
+        assert_eq!(ctx.header_area_end(), 0x400);
+
+        // A gap between the headers and the data is room for the table, as before.
+        ctx.size_of_headers = 0x200;
+        assert_eq!(ctx.header_area_end(), 0x200);
+
+        // Sections without data in the file (.bss) do not count, the earliest one that has
+        // data does, whatever the table order.
+        ctx.size_of_headers = 0x1000;
+        ctx.sections = vec![
+            section_with_data_at(0, 0),
+            section_with_data_at(0x800, 0x200),
+            section_with_data_at(0x600, 0x200),
+        ];
+        assert_eq!(ctx.header_area_end(), 0x600);
+        ctx.sections = vec![section_with_data_at(0, 0)];
+        assert_eq!(ctx.header_area_end(), 0x1000);
+    }
+
+    // -- Import injection ----------------------------------------------------------------
+
+    /// Append a section to an image made by `build_minimal_pe`: its header goes at the end of
+    /// the section table, `raw` (if any) at the next 0x200 boundary of the file. Returns the
+    /// file offset of the data.
+    fn add_section(
+        data: &mut Vec<u8>,
+        name: &str,
+        rva: u32,
+        vsize: u32,
+        raw: &[u8],
+        characteristics: u32,
+    ) -> u32 {
+        let count = u16::from_le_bytes([data[MIN_COFF + 2], data[MIN_COFF + 3]]) as usize;
+        let optional_size = u16::from_le_bytes([data[MIN_COFF + 16], data[MIN_COFF + 17]]) as usize;
+        let header = MIN_OPT + optional_size + count * 40;
+        let size_of_headers =
+            u32::from_le_bytes(data[MIN_OPT + 60..MIN_OPT + 64].try_into().unwrap());
+        assert!(
+            header + 40 <= size_of_headers as usize,
+            "no room in the header area"
+        );
+        let (raw_offset, raw_size) = if raw.is_empty() {
+            (0u32, 0u32)
+        } else {
+            let offset = data.len().next_multiple_of(0x200);
+            data.resize(offset, 0);
+            data.extend_from_slice(raw);
+            let size = raw.len().next_multiple_of(0x200);
+            data.resize(offset + size, 0);
+            (offset as u32, size as u32)
+        };
+        data[header..header + name.len()].copy_from_slice(name.as_bytes());
+        put_u32(data, header + 8, vsize);
+        put_u32(data, header + 12, rva);
+        put_u32(data, header + 16, raw_size);
+        put_u32(data, header + 20, raw_offset);
+        put_u32(data, header + 36, characteristics);
+        put_u16(data, MIN_COFF + 2, count as u16 + 1);
+        let image_end = (rva + vsize).next_multiple_of(0x1000);
+        let current = u32::from_le_bytes(data[MIN_OPT + 56..MIN_OPT + 60].try_into().unwrap());
+        if image_end > current {
+            put_u32(data, MIN_OPT + 56, image_end);
+        }
+        raw_offset
+    }
+
+    /// File offset of data directory `index` in an image made by `build_minimal_pe`.
+    fn data_directory(is_64bit: bool, index: usize) -> usize {
+        MIN_OPT + if is_64bit { 112 } else { 96 } + index * 8
+    }
+
+    /// A minimal image that imports `ExitProcess` from `kernel32.dll`, laid out the way MinGW
+    /// does it: one `.idata` section holds the descriptors, then the name tables, then the
+    /// names. With `size_covers_section` the import directory's Size is that of the whole
+    /// section, as MinGW writes it, instead of the size of the two descriptors.
+    fn pe_with_import(is_64bit: bool, size_covers_section: bool) -> Vec<u8> {
+        let mut data = build_minimal_pe(is_64bit);
+        let rva = 0x2000u32;
+        let (ilt, iat, hint, dll) = (0x40usize, 0x60usize, 0x80usize, 0xA0usize);
+        let mut section = vec![0u8; 0x200];
+        // Descriptor 0: OriginalFirstThunk, (stamp, forwarder), Name, FirstThunk; then the
+        // all-zero terminator.
+        section[0..4].copy_from_slice(&(rva + ilt as u32).to_le_bytes());
+        section[12..16].copy_from_slice(&(rva + dll as u32).to_le_bytes());
+        section[16..20].copy_from_slice(&(rva + iat as u32).to_le_bytes());
+        section[ilt..ilt + 4].copy_from_slice(&(rva + hint as u32).to_le_bytes());
+        section[iat..iat + 4].copy_from_slice(&(rva + hint as u32).to_le_bytes());
+        section[hint + 2..hint + 2 + 12].copy_from_slice(b"ExitProcess\0");
+        section[dll..dll + 13].copy_from_slice(b"kernel32.dll\0");
+        add_section(&mut data, ".idata", rva, 0x200, &section, 0xC000_0040);
+        let entry = data_directory(is_64bit, 1);
+        put_u32(&mut data, entry, rva);
+        put_u32(
+            &mut data,
+            entry + 4,
+            if size_covers_section { 0x200 } else { 40 },
+        );
+        data
+    }
+
+    fn import_pairs(ctx: &PeContext) -> Vec<(String, String)> {
+        let mut pairs: Vec<_> = ctx
+            .imports
+            .iter()
+            .map(|i| (i.dll.clone(), i.name.clone()))
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    #[test]
+    fn the_test_image_imports_what_it_says() {
+        for is_64bit in [true, false] {
+            for covers in [false, true] {
+                let data = pe_with_import(is_64bit, covers);
+                let ctx = PeContext::parse(&data).expect("the test image must parse");
+                assert_eq!(
+                    import_pairs(&ctx),
+                    vec![("kernel32.dll".to_string(), "ExitProcess".to_string())],
+                    "{} bit, Size covers the section: {covers}",
+                    if is_64bit { 64 } else { 32 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_injected_import_is_found_even_when_the_directory_size_covers_the_whole_section() {
+        // MinGW writes the size of all of `.idata` into the import directory. The old code
+        // took `Size / 20 - 1` as the number of descriptors, copied the name tables as if they
+        // were descriptors and put the new one behind the real terminator, where the loader
+        // never looks.
+        for is_64bit in [true, false] {
+            for covers in [false, true] {
+                let data = pe_with_import(is_64bit, covers);
+                let ctx = PeContext::parse(&data).unwrap();
+                let injected = inject_import(data, &ctx, "extra.dll", "extra_func").unwrap();
+                let after = PeContext::parse(&injected).unwrap();
+                assert_eq!(
+                    import_pairs(&after),
+                    vec![
+                        ("extra.dll".to_string(), "extra_func".to_string()),
+                        ("kernel32.dll".to_string(), "ExitProcess".to_string()),
+                    ],
+                    "{} bit, Size covers the section: {covers}",
+                    if is_64bit { 64 } else { 32 }
+                );
+                // The loader needs to write the import address table in the new section.
+                let idata2 = after.sections.iter().find(|s| s.name == ".idata2").unwrap();
+                assert_eq!(idata2.characteristics & 0xC000_0000, 0xC000_0000);
+            }
+        }
+    }
+
+    #[test]
+    fn injecting_two_imports_keeps_all_three() {
+        for is_64bit in [true, false] {
+            let data = pe_with_import(is_64bit, true);
+            let injected =
+                inject_imports(data, &[("one.dll", "one_init"), ("two.dll", "two_init")]).unwrap();
+            let after = PeContext::parse(&injected).unwrap();
+            assert_eq!(
+                import_pairs(&after),
+                vec![
+                    ("kernel32.dll".to_string(), "ExitProcess".to_string()),
+                    ("one.dll".to_string(), "one_init".to_string()),
+                    ("two.dll".to_string(), "two_init".to_string()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_import_directory_is_an_error_not_a_panic() {
+        // The PE parser would refuse most of these images itself, so the damage is done to
+        // the bytes after the context was read from the good image.
+        let image = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let good = pe_with_import(true, true);
+            let ctx = PeContext::parse(&good).unwrap();
+            let mut data = good;
+            edit(&mut data);
+            inject_import(data, &ctx, "extra.dll", "extra_func")
+                .err()
+                .map(|e| format!("{e:#}"))
+        };
+        // No terminating all-zero descriptor before the end of the file.
+        let msg = image(&|d| {
+            let n = d.len();
+            d[n - 0x200..].fill(0xFF);
+        })
+        .unwrap();
+        assert!(msg.contains("runs off the end of the file"), "{msg}");
+        // The image has no import directory entry at all.
+        let msg = image(&|d| put_u32(d, MIN_OPT + 108, 1)).unwrap();
+        assert!(msg.contains("no entry 1"), "{msg}");
+    }
+
+    #[test]
+    fn a_full_header_table_makes_room_by_removing_debug_sections_and_counts_them() {
+        // The table is full: .text, an .eh_frame spelled `/4`, a `.debug_info` spelled `/14`,
+        // and filler sections. The new header must go where the debug section's was, and the
+        // section count must say so (the old code wrote it after the gap and counted the gap).
+        for is_64bit in [true, false] {
+            let mut data = build_minimal_pe(is_64bit);
+            add_section(&mut data, "/4", 0x2000, 0x100, &[], 0x4000_0040);
+            add_section(&mut data, "/14", 0x3000, 0x100, &[], 0x4200_0040);
+            let optional_size = u16::from_le_bytes([data[MIN_COFF + 16], data[MIN_COFF + 17]]);
+            let mut count = 3;
+            let mut filler = Vec::new();
+            while MIN_OPT + optional_size as usize + (count + 1) * 40 <= 0x200 {
+                let name = format!(".fill{}", filler.len());
+                add_section(
+                    &mut data,
+                    &name,
+                    0x4000 + 0x1000 * count as u32,
+                    0x100,
+                    &[],
+                    0xC000_0040,
+                );
+                filler.push(name);
+                count += 1;
+            }
+            // The COFF string table: its size, then the two long names.
+            let table = data.len();
+            put_u32(&mut data, MIN_COFF + 8, table as u32);
+            put_u32(&mut data, MIN_COFF + 12, 0);
+            let names = b".eh_frame\0.debug_info\0";
+            data.extend_from_slice(&(4 + names.len() as u32).to_le_bytes());
+            data.extend_from_slice(names);
+
+            let ctx = PeContext::parse(&data).unwrap();
+            assert_eq!(ctx.number_of_sections as usize, count);
+            let table_end = MIN_OPT + optional_size as usize + count * 40;
+            assert!(
+                table_end + 40 > ctx.header_area_end(),
+                "the table must be full"
+            );
+
+            let injected = inject_import(data, &ctx, "extra.dll", "extra_func").unwrap();
+            let after = PeContext::parse(&injected).unwrap();
+            let names: Vec<_> = after.sections.iter().map(|s| s.name.clone()).collect();
+            let mut expected = vec![".text".to_string(), "/4".to_string()];
+            expected.extend(filler);
+            expected.push(".idata2".to_string());
+            assert_eq!(names, expected, "{is_64bit}");
+            assert!(
+                after.imports.iter().any(|i| i.name == "extra_func"),
+                "the injected import must be there"
+            );
+        }
+    }
+
+    #[test]
+    fn long_section_names_are_resolved_before_a_section_is_stripped() {
+        // `/4` is .eh_frame here and has to stay; `/14` is debug information and may go.
+        let mut data = build_minimal_pe(true);
+        add_section(&mut data, "/4", 0x2000, 0x100, &[], 0x4000_0040);
+        add_section(&mut data, "/14", 0x3000, 0x100, &[], 0x4200_0040);
+        let table = data.len();
+        put_u32(&mut data, MIN_COFF + 8, table as u32);
+        let names = b".eh_frame\0.debug_info\0";
+        data.extend_from_slice(&(4 + names.len() as u32).to_le_bytes());
+        data.extend_from_slice(names);
+        let ctx = PeContext::parse(&data).unwrap();
+        assert_eq!(strip_expendable_section_headers(&ctx, &mut data), 1);
+        let after = PeContext::parse(&data).unwrap();
+        let kept: Vec<_> = after.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(kept, [".text", "/4"]);
+
+        // Without a string table the names cannot be resolved, and nothing is stripped.
+        let mut data = build_minimal_pe(true);
+        add_section(&mut data, "/4", 0x2000, 0x100, &[], 0x4000_0040);
+        add_section(&mut data, "/14", 0x3000, 0x100, &[], 0x4200_0040);
+        let ctx = PeContext::parse(&data).unwrap();
+        assert_eq!(strip_expendable_section_headers(&ctx, &mut data), 0);
     }
 }

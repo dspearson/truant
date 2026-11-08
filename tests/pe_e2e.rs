@@ -1162,6 +1162,58 @@ fn pe32_auto_strip_creates_room() {
     );
 }
 
+/// Real names of the sections of a PE image: a name longer than eight characters is stored
+/// as `/N`, an offset into the COFF string table, which goblin resolves.
+fn real_section_names(data: &[u8]) -> Vec<String> {
+    let pe = goblin::pe::PE::parse(data).expect("the output must parse");
+    pe.sections
+        .iter()
+        .map(|s| {
+            s.real_name
+                .clone()
+                .unwrap_or_else(|| s.name().unwrap_or("").to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn pe32_auto_strip_removes_debug_sections_and_keeps_eh_frame() {
+    if !common::mingw32_available() {
+        eprintln!("SKIP: i686-w64-mingw32-gcc not available");
+        return;
+    }
+    // The header area of an unstripped i686 MinGW program is full, so the rewrite has to drop
+    // section headers. Debug sections go; `.eh_frame` (spelled `/4` in the section table) is
+    // what exception unwinding needs and has to stay.
+    let td = common::test_dir();
+    let bin = common::compile_pe_with(
+        td.path(),
+        "pe32_eh",
+        "int main(void) { return 0; }",
+        32,
+        &[],
+    )
+    .expect("i686 compile failed");
+    let before = real_section_names(&std::fs::read(&bin).unwrap());
+    assert!(
+        before.iter().any(|n| n == ".eh_frame") && before.iter().any(|n| n.starts_with(".debug")),
+        "the test program should have .eh_frame and debug sections: {before:?}"
+    );
+
+    let output = td.path().join("pe32_eh_out.exe");
+    common::rewrite_pe(&bin, &output);
+    let after = real_section_names(&std::fs::read(&output).unwrap());
+    assert!(
+        after.iter().any(|n| n == ".eh_frame"),
+        "the rewrite removed .eh_frame: {after:?}"
+    );
+    assert!(
+        !after.iter().any(|n| n.starts_with(".debug")),
+        "debug sections should have been removed to make room: {after:?}"
+    );
+    assert!(after.iter().any(|n| n == ".trcov"));
+}
+
 // ====================================================================
 // PE32: heap sanitiser companion DLL generation + import injection
 // ====================================================================

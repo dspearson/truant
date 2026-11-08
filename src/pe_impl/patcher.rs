@@ -154,21 +154,6 @@ fn check_layout(
         .context("cannot place the rewritten code in reach of the original")
 }
 
-/// Where the header area ends: `SizeOfHeaders`, but never past the start of the first
-/// section that has data in the file. A new section header written beyond that point would
-/// overwrite the section's bytes, which is what a `SizeOfHeaders` larger than the real
-/// headers would make us do.
-fn headers_end(ctx: &PeContext) -> usize {
-    let first_section_data = ctx
-        .sections
-        .iter()
-        .filter(|s| s.raw_size > 0 && s.raw_offset > 0)
-        .map(|s| s.raw_offset)
-        .min()
-        .unwrap_or(u64::MAX);
-    u64::from(ctx.size_of_headers).min(first_section_data) as usize
-}
-
 // Auto-stripping of expendable section headers is provided by
 // crate::pe::strip_expendable_section_headers.
 
@@ -951,7 +936,7 @@ fn patch_pe(
     // Check we have room for a new section header.
     // The section header table follows the optional header. We need 40 bytes.
     let mut current_section_count = ctx.number_of_sections as usize;
-    let headers_end = headers_end(ctx);
+    let headers_end = ctx.header_area_end();
 
     let mut section_table_end =
         ctx.section_table_offset as usize + current_section_count * SECTION_HEADER_SIZE;
@@ -4270,44 +4255,5 @@ mod tests {
         assert_eq!(u32_field(0x1234, "x").unwrap(), 0x1234);
         let err = u32_field(0x1_0000_0000, "section size").unwrap_err();
         assert!(err.to_string().contains("section size"), "{err}");
-    }
-
-    fn section_with_data_at(raw_offset: u64, raw_size: u64) -> crate::pe::PeSection {
-        crate::pe::PeSection {
-            name: ".s".to_string(),
-            virtual_address: 0x1000,
-            virtual_size: 0x1000,
-            raw_offset,
-            raw_size,
-            characteristics: 0,
-        }
-    }
-
-    #[test]
-    fn the_header_area_ends_where_the_first_section_data_starts() {
-        let mut ctx = layout_ctx(true, 0x1_4000_0000);
-        ctx.size_of_headers = 0x400;
-        ctx.sections = vec![section_with_data_at(0x400, 0x200)];
-        assert_eq!(headers_end(&ctx), 0x400);
-
-        // A SizeOfHeaders that reaches into the first section's data does not give room.
-        ctx.size_of_headers = 0x1000;
-        assert_eq!(headers_end(&ctx), 0x400);
-
-        // A gap between the headers and the data is room for the table, as before.
-        ctx.size_of_headers = 0x200;
-        assert_eq!(headers_end(&ctx), 0x200);
-
-        // Sections without data in the file (.bss) do not count, the earliest one that has
-        // data does, whatever the table order.
-        ctx.size_of_headers = 0x1000;
-        ctx.sections = vec![
-            section_with_data_at(0, 0),
-            section_with_data_at(0x800, 0x200),
-            section_with_data_at(0x600, 0x200),
-        ];
-        assert_eq!(headers_end(&ctx), 0x600);
-        ctx.sections = vec![section_with_data_at(0, 0)];
-        assert_eq!(headers_end(&ctx), 0x1000);
     }
 }

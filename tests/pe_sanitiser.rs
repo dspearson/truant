@@ -35,6 +35,83 @@ fn dir_listing(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Writes one byte far past the end of a 10-byte allocation when it gets an argument. A
+/// vectored exception handler turns a memory fault into exit code 42, so the test does not
+/// wait for Wine to start its debugger.
+const OVERFLOW_SRC: &str = r#"
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+static LONG WINAPI on_fault(EXCEPTION_POINTERS *info) {
+    if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) ExitProcess(42);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+int main(int argc, char **argv) {
+    AddVectoredExceptionHandler(1, on_fault);
+    volatile char *p = (volatile char *)malloc(10);
+    if (!p) return 2;
+    p[0] = 'a';
+    if (argc > 1) p[200] = 'x';
+    printf("done %c\n", p[0]);
+    return 0;
+}
+"#;
+
+/// The heap sanitiser DLL must really be loaded by the rewritten program: the guard page it
+/// puts behind each allocation turns the overflow into a fault (exit code 42), and the same
+/// program without the sanitiser runs through it.
+fn heap_san_dll_is_loaded_under_wine(bits: u32) {
+    if !common::require_wine_pe(bits == 32) {
+        return;
+    }
+    let td = common::test_dir();
+    let input = common::compile_pe_with(td.path(), "overflow", OVERFLOW_SRC, bits, &["-O1"])
+        .expect("MinGW compile failed");
+    let outdir = td.path().join("out");
+    std::fs::create_dir(&outdir).unwrap();
+    let output = outdir.join("overflow_san.exe");
+    let result = rewrite(&heap_san_config(&input, &output)).expect("heap-san rewrite");
+    assert!(result.preload_lib_path.expect("a companion DLL").exists());
+
+    // The runs follow each other without anything in between, so that Wine's server (the
+    // slow part of a run is starting it) stays up.
+    let plain = common::run_wine_capture(&input, &["x"]);
+    let clean = common::run_wine_capture(&output, &[]);
+    let overflow = common::run_wine_capture(&output, &["x"]);
+
+    // Without the sanitiser the overflow goes unnoticed.
+    assert_eq!(plain.code, Some(0), "unsanitised run: {}", plain.describe());
+    assert!(String::from_utf8_lossy(&plain.stdout).contains("done a"));
+
+    // A clean run still works with the sanitiser in place.
+    assert_eq!(clean.code, Some(0), "clean run: {}", clean.describe());
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("done a"));
+
+    // The overflow hits the guard page.
+    assert!(!overflow.timed_out, "overflow run: {}", overflow.describe());
+    assert_eq!(
+        overflow.code,
+        Some(42),
+        "the sanitiser DLL was not loaded, or did not intercept malloc: {}",
+        overflow.describe()
+    );
+    assert!(
+        !String::from_utf8_lossy(&overflow.stdout).contains("done"),
+        "the program ran past the overflow: {}",
+        overflow.describe()
+    );
+}
+
+#[test]
+fn heap_san_dll_is_loaded_and_catches_an_overflow_pe64() {
+    heap_san_dll_is_loaded_under_wine(64);
+}
+
+#[test]
+fn heap_san_dll_is_loaded_and_catches_an_overflow_pe32() {
+    heap_san_dll_is_loaded_under_wine(32);
+}
+
 /// The companion DLL must load on a Windows system that has no MinGW installed: nothing
 /// but system DLLs in its import table. The 32-bit build used to import
 /// `libgcc_s_dw2-1.dll` (64-bit arithmetic helpers), so the loader refused to start the
