@@ -60,6 +60,41 @@ impl MachOPatcher {
 /// Mach-O LC_SEGMENT_64 command constants.
 const LC_SEGMENT_64: u32 = 0x19;
 const LC_SEGMENT_64_SIZE: u32 = 72; // sizeof(segment_command_64)
+/// `sizeof(routines_command_64)`.
+const LC_ROUTINES_64_SIZE: u32 = 72;
+const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+
+/// True if the new code is split into a writable data segment and an executable code segment
+/// (arm64, where a page cannot be both), rather than one segment.
+fn uses_split_segments(ctx: &MachOContext, hooks: &[ResolvedHook], no_coverage: bool) -> bool {
+    let has_library_hooks =
+        crate::hooks::count_library_hooks(hooks) > 0 || crate::hooks::count_return_hooks(hooks) > 0;
+    ctx.cputype == CPU_TYPE_ARM64 && (!no_coverage || has_library_hooks)
+}
+
+/// True if a dylib has to get an `LC_ROUTINES_64` command to run the init code, because it has
+/// no init section whose first entry can be redirected.
+fn needs_lc_routines_64(ctx: &MachOContext, no_coverage: bool) -> bool {
+    ctx.is_dylib
+        && ctx.mod_init_func_section.is_none()
+        && ctx.init_offsets_section.is_none()
+        && !no_coverage
+}
+
+/// Total size in bytes of the load commands the patch adds to the header.
+fn added_lc_size(ctx: &MachOContext, hooks: &[ResolvedHook], no_coverage: bool) -> u32 {
+    let segments = if uses_split_segments(ctx, hooks, no_coverage) {
+        2
+    } else {
+        1
+    };
+    LC_SEGMENT_64_SIZE * segments
+        + if needs_lc_routines_64(ctx, no_coverage) {
+            LC_ROUTINES_64_SIZE
+        } else {
+            0
+        }
+}
 
 /// Align a value up to the given alignment.
 fn align_up(val: u64, align: u64) -> u64 {
@@ -323,7 +358,6 @@ fn compute_layout(
     no_coverage: bool,
     page_sz: u64,
 ) -> MachoLayout {
-    const CPU_TYPE_ARM64: u32 = 0x0100_000C;
     let use_got_shmat =
         ctx.chained_fixups_lc_offset.is_some() && ctx.cputype != CPU_TYPE_ARM64 && !ctx.is_dylib;
     let shmat_ordinal: u32 = if use_got_shmat {
@@ -347,9 +381,7 @@ fn compute_layout(
         align_up(ctx.highest_va_end, page_sz) + page_sz
     };
 
-    let has_library_hooks =
-        crate::hooks::count_library_hooks(hooks) > 0 || crate::hooks::count_return_hooks(hooks) > 0;
-    let arm64_split = is_arm64 && (!no_coverage || has_library_hooks);
+    let arm64_split = uses_split_segments(ctx, hooks, no_coverage);
     let data_va = segment_va;
     let init_va = if arm64_split {
         segment_va + page_sz
@@ -806,10 +838,7 @@ fn compute_segment_sizes(
     segment_end_va: u64,
     no_coverage: bool,
 ) -> SegmentSizes {
-    let needs_lc_routines_64 = ctx.is_dylib
-        && ctx.mod_init_func_section.is_none()
-        && ctx.init_offsets_section.is_none()
-        && !no_coverage;
+    let needs_lc_routines_64 = needs_lc_routines_64(ctx, no_coverage);
     let final_end_va = segment_end_va;
 
     let (segment_size, segment_vmsize, code_segment_size, code_segment_vmsize);
@@ -1222,7 +1251,6 @@ fn insert_load_commands_and_update_entry(
     mut sizeofcmds: u32,
     no_coverage: bool,
 ) -> Result<()> {
-    const LC_ROUTINES_64_SIZE: u32 = 72;
     let lc_seg_count: u32 = if layout.arm64_split { 2 } else { 1 };
     let lc_total_size = LC_SEGMENT_64_SIZE * lc_seg_count
         + if sizes.needs_lc_routines_64 {
@@ -1380,22 +1408,22 @@ fn patch_macho(
 
     let page_sz = page_size_for_arch(ctx);
 
-    // Step 1: Reclaim LC space by stripping non-essential load commands.
-    // ARM64 split layout needs up to 3 * 72 = 216 bytes (2 segments + LC_ROUTINES_64).
-    let min_lc_space = if ctx.cputype == 0x0100_000C {
-        LC_SEGMENT_64_SIZE as u64 * 3
-    } else {
-        LC_SEGMENT_64_SIZE as u64
-    };
-    let (ncmds, sizeofcmds, available_lc_space) = reclaim_lc_space(&mut data, ctx, min_lc_space);
+    // Step 1: Reclaim LC space by stripping non-essential load commands, until the header has
+    // room for everything this patch adds: one segment (two for the arm64 split layout) and,
+    // for a dylib without an init section, LC_ROUTINES_64.
+    let lc_needed = u64::from(added_lc_size(ctx, hooks, no_coverage));
+    let (ncmds, sizeofcmds, available_lc_space) = reclaim_lc_space(&mut data, ctx, lc_needed);
 
-    // Step 2: Verify we have room for at least one LC_SEGMENT_64.
-    if available_lc_space < LC_SEGMENT_64_SIZE as u64 {
+    // Step 2: Verify the new load commands fit before the first section. They are written
+    // over the free space after the existing commands; if it is too small they would
+    // overwrite the start of __text.
+    if available_lc_space < lc_needed {
         bail!(
-            "insufficient load command space for LC_SEGMENT_64: {} bytes available, {} needed.\n\
-             Strip unused load commands or rebuild with -headerpad_max_install_names",
+            "insufficient load command space: {} bytes available in the header, {} needed for \
+             the new segment load commands.\n\
+             Rebuild the binary with -headerpad_max_install_names (or -headerpad <bytes>)",
             available_lc_space,
-            LC_SEGMENT_64_SIZE,
+            lc_needed,
         );
     }
 
