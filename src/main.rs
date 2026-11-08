@@ -157,12 +157,34 @@ fn cmd_info(input: &PathBuf) -> Result<()> {
     let data =
         std::fs::read(input).with_context(|| format!("failed to read {}", input.display()))?;
 
-    let format = truant::detect_format(&data);
-    let arch = truant::detect_architecture(&data);
+    // A file that is not a supported binary is an error (non-zero exit), not a line of output.
+    let format = truant::detect_format(&data).with_context(|| {
+        format!(
+            "{} is not a binary truant can read (ELF, Mach-O or PE)",
+            input.display()
+        )
+    })?;
+    let architecture = match format {
+        // One file, several slices: each has its own architecture.
+        truant::BinaryFormat::Fat => "several (universal binary)".to_string(),
+        _ => match truant::detect_architecture(&data)
+            .with_context(|| format!("cannot determine the architecture of {}", input.display()))?
+        {
+            truant::CpuArchitecture::X86 => "x86 (32-bit)".to_string(),
+            truant::CpuArchitecture::X86_64 => "x86_64".to_string(),
+            truant::CpuArchitecture::AArch64 => "AArch64".to_string(),
+        },
+    };
+    let format = match format {
+        truant::BinaryFormat::Elf => "ELF",
+        truant::BinaryFormat::MachO => "Mach-O",
+        truant::BinaryFormat::Fat => "Mach-O universal (fat)",
+        truant::BinaryFormat::Pe => "PE",
+    };
 
     println!("File:         {}", input.display());
-    println!("Format:       {:?}", format);
-    println!("Architecture: {:?}", arch);
+    println!("Format:       {format}");
+    println!("Architecture: {architecture}");
     println!("Size:         {} bytes", data.len());
 
     Ok(())
