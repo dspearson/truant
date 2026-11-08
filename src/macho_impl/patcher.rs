@@ -1527,12 +1527,15 @@ fn patch_macho(
         )?;
     }
 
-    // Step 4: Generate init code + coverage trampolines.
+    // Step 4: Generate init code + coverage trampolines. With a deferred forkserver the
+    // persistent wrapper starts it, at the persistent address; the init code must not start
+    // one as well (the program would then run under two forkservers, one inside the other).
+    let init_forkserver = if opts.defer { false } else { enable_forkserver };
     let (init_code, trampolines, blocks_skipped, mut current_va) = generate_init_and_trampolines(
         ctx,
         blocks,
         &layout,
-        enable_forkserver,
+        init_forkserver,
         tramp_gen,
         no_coverage,
     )?;
