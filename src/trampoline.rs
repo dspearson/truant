@@ -1870,6 +1870,31 @@ pub fn generate_heap_san_wrappers(base_va: u64) -> HeapSanCode {
 /// pointers allocated by unpatched glibc functions (memalign, etc.).
 const HEAP_SAN_MAGIC: u64 = 0x4B50_4845_4150_5353; // "KPHEAPSS"
 
+/// Requests of this size or more fail. They cannot be satisfied anyway (the user half of
+/// the address space is 2^47 bytes), and below this limit adding the header, the alignment
+/// slack and the rounding to whole pages cannot wrap around 64 bits.
+const HEAP_SAN_MAX_ALLOC: u64 = 1 << 46;
+/// Alignments above this fail (or are invalid): 1 GiB.
+const HEAP_SAN_MAX_ALIGN: u64 = 1 << 30;
+
+/// Emit `if (reg >= HEAP_SAN_MAX_ALLOC) goto .fail` using rax as scratch. `cmp_rex` and
+/// `cmp_modrm` encode `cmp <reg>, rax` (`REX 39 /r`). Returns the position of the jump, to
+/// be pointed at `.fail` with [`patch_jcc_rel32`] once that label exists.
+fn emit_size_limit_check(code: &mut Vec<u8>, cmp_rex: u8, cmp_modrm: u8) -> usize {
+    code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+    code.extend_from_slice(&HEAP_SAN_MAX_ALLOC.to_le_bytes());
+    code.extend_from_slice(&[cmp_rex, 0x39, cmp_modrm]); // cmp <reg>, rax
+    let pos = code.len();
+    code.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae rel32 (patched)
+    pos
+}
+
+/// Point the 6-byte conditional jump (`0F 8x rel32`) at `jcc_pos` to `target`.
+fn patch_jcc_rel32(code: &mut [u8], jcc_pos: usize, target: usize) {
+    let rel = (target as i64 - (jcc_pos as i64 + 6)) as i32;
+    code[jcc_pos + 2..jcc_pos + 6].copy_from_slice(&rel.to_le_bytes());
+}
+
 /// Emit malloc wrapper: guard-page allocator.
 ///
 /// rdi = requested size
@@ -1887,6 +1912,11 @@ fn emit_malloc_wrapper(code: &mut Vec<u8>, _base_va: u64, _wrappers: &BTreeMap<&
 
     // mov r12, rdi               ; r12 = requested_size
     code.extend_from_slice(&[0x49, 0x89, 0xFC]);
+
+    // Refuse sizes that cannot be satisfied. Without this, size + 4142 below wrapped for
+    // sizes near SIZE_MAX and a request for exabytes got a few pages.
+    // cmp r12, rax is `REX.W+B 39 /r` with rm=r12, reg=rax.
+    let jae_too_big_pos = emit_size_limit_check(code, 0x49, 0xC4);
 
     // Compute data_pages = align_up(size + 32 + 15, 4096)
     // The +15 reserves slack for 16-byte alignment of user_ptr.
@@ -1985,6 +2015,7 @@ fn emit_malloc_wrapper(code: &mut Vec<u8>, _base_va: u64, _wrappers: &BTreeMap<&
     code[js_fail_pos + 1] = js_rel;
     let jae_rel = (fail_label - (jae_fail_pos + 2)) as u8;
     code[jae_fail_pos + 1] = jae_rel;
+    patch_jcc_rel32(code, jae_too_big_pos, fail_label);
 
     // xor eax, eax               ; return NULL
     code.extend_from_slice(&[0x31, 0xC0]);
@@ -2066,8 +2097,13 @@ fn emit_calloc_wrapper(code: &mut Vec<u8>, base_va: u64, wrappers: &BTreeMap<&'s
     // push r12
     code.extend_from_slice(&[0x41, 0x54]);
 
-    // imul rdi, rsi              ; rdi = count * size (total bytes)
-    code.extend_from_slice(&[0x48, 0x0F, 0xAF, 0xFE]);
+    // rdi = count * size, giving up when it does not fit in 64 bits: calloc(2^32, 2^32)
+    // used to wrap to 0 and return an empty block for a request of 2^64 bytes.
+    code.extend_from_slice(&[0x48, 0x89, 0xF8]); // mov rax, rdi
+    code.extend_from_slice(&[0x48, 0xF7, 0xE6]); // mul rsi         ; rdx:rax = rax * rsi
+    let jo_overflow_pos = code.len();
+    code.extend_from_slice(&[0x70, 0x00]); // jo .overflow (rel8, patched)
+    code.extend_from_slice(&[0x48, 0x89, 0xC7]); // mov rdi, rax
     // mov r12, rdi               ; save total for memset
     code.extend_from_slice(&[0x49, 0x89, 0xFC]);
 
@@ -2107,6 +2143,13 @@ fn emit_calloc_wrapper(code: &mut Vec<u8>, base_va: u64, wrappers: &BTreeMap<&'s
     code.extend_from_slice(&[0x41, 0x5C]);
     code.push(0x5D);
     code.push(0xC3);
+
+    // .overflow: count * size wrapped; return NULL through the epilogue above
+    let overflow_label = code.len();
+    code[jo_overflow_pos + 1] = (overflow_label - (jo_overflow_pos + 2)) as u8;
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    let jmp_done_rel = (done_label as isize - (code.len() as isize + 2)) as i8;
+    code.extend_from_slice(&[0xEB, jmp_done_rel as u8]); // jmp .done
 }
 
 /// Emit realloc wrapper: realloc(ptr, new_size) = malloc(new_size) + copy + free(old_ptr).
@@ -2295,6 +2338,23 @@ fn emit_memalign_wrapper(
     // mov r13, rsi               ; r13 = size
     code.extend_from_slice(&[0x49, 0x89, 0xF5]);
 
+    // The alignment has to be a power of two, and neither it nor the size may be so large
+    // that the sums below wrap around 64 bits (alignment 2^63 came in through mallocx).
+    let mut bad_input_jumps = Vec::new();
+    code.extend_from_slice(&[0x4D, 0x85, 0xE4]); // test r12, r12      ; zero is no alignment
+    bad_input_jumps.push(code.len());
+    code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz .fail
+    code.extend_from_slice(&[0x49, 0x8D, 0x44, 0x24, 0xFF]); // lea rax, [r12 - 1]
+    code.extend_from_slice(&[0x4C, 0x85, 0xE0]); // test rax, r12      ; rax & r12 == 0 for 2^n
+    bad_input_jumps.push(code.len());
+    code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jnz .fail
+    code.extend_from_slice(&[0x49, 0x81, 0xFC]); // cmp r12, imm32
+    code.extend_from_slice(&(HEAP_SAN_MAX_ALIGN as u32).to_le_bytes());
+    bad_input_jumps.push(code.len());
+    code.extend_from_slice(&[0x0F, 0x87, 0x00, 0x00, 0x00, 0x00]); // ja .fail
+    // cmp r13, rax is `REX.W+B 39 /r` with rm=r13, reg=rax.
+    bad_input_jumps.push(emit_size_limit_check(code, 0x49, 0xC5));
+
     // Compute data_pages = align_up(size + 32 + alignment, 4096)
     // lea rax, [r13 + 4127]      ; rax = size + 32 + 4095
     code.extend_from_slice(&[0x49, 0x8D, 0x85]);
@@ -2402,6 +2462,9 @@ fn emit_memalign_wrapper(
     code[js_fail_pos + 1] = js_rel;
     let jae_rel = (fail_label - (jae_fail_pos + 2)) as u8;
     code[jae_fail_pos + 1] = jae_rel;
+    for pos in bad_input_jumps {
+        patch_jcc_rel32(code, pos, fail_label);
+    }
 
     // xor eax, eax               ; return NULL
     code.extend_from_slice(&[0x31, 0xC0]);
@@ -2428,6 +2491,23 @@ fn emit_posix_memalign_wrapper(
     wrappers: &BTreeMap<&'static str, u64>,
 ) {
     let memalign_va = wrappers["memalign"];
+
+    // POSIX: the alignment must be a power of two and a multiple of sizeof(void *), else
+    // EINVAL (which is not ENOMEM, and nothing is allocated).
+    // lea rax, [rsi - 1]
+    code.extend_from_slice(&[0x48, 0x8D, 0x46, 0xFF]);
+    // test rax, rsi              ; zero for a power of two
+    code.extend_from_slice(&[0x48, 0x85, 0xF0]);
+    // jnz .einval                ; skips the cmp and jae below (4 + 2 bytes)
+    code.extend_from_slice(&[0x75, 0x06]);
+    // cmp rsi, 8
+    code.extend_from_slice(&[0x48, 0x83, 0xFE, 0x08]);
+    // jae .go                    ; skips the 6 bytes of .einval
+    code.extend_from_slice(&[0x73, 0x06]);
+    // .einval:
+    code.extend_from_slice(&[0xB8, 0x16, 0x00, 0x00, 0x00]); // mov eax, 22 (EINVAL)
+    code.push(0xC3); // ret
+    // .go:
 
     // push rbp; mov rbp, rsp
     code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5]);
@@ -2631,6 +2711,47 @@ mod tests {
         let result = relocate_instructions(&nops, 0x401000, 0x600000).expect("relocation failed");
         // NOPs should relocate to identical NOPs
         assert_eq!(result, nops);
+    }
+
+    /// The wrappers are written byte by byte, with their jumps patched in afterwards. Decode
+    /// all of them: nothing may be undecodable, and every direct branch has to land on an
+    /// instruction boundary inside the generated code. A jump patched to the wrong place
+    /// would otherwise only show when that path runs.
+    #[test]
+    fn heap_san_wrappers_decode_cleanly_and_branch_to_instruction_boundaries() {
+        use iced_x86::FlowControl;
+        let base_va = 0x800000u64;
+        let hsw = generate_heap_san_wrappers(base_va);
+
+        let mut decoder = Decoder::with_ip(64, &hsw.code, base_va, DecoderOptions::NONE);
+        let mut starts = std::collections::BTreeSet::new();
+        let mut targets = Vec::new();
+        while decoder.can_decode() {
+            let instr = decoder.decode();
+            assert!(
+                !instr.is_invalid(),
+                "undecodable bytes at 0x{:x} (offset 0x{:x})",
+                instr.ip(),
+                instr.ip() - base_va
+            );
+            starts.insert(instr.ip());
+            if matches!(
+                instr.flow_control(),
+                FlowControl::ConditionalBranch
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::Call
+            ) && instr.near_branch_target() != 0
+            {
+                targets.push((instr.ip(), instr.near_branch_target()));
+            }
+        }
+        assert!(!targets.is_empty());
+        for (from, to) in targets {
+            assert!(
+                starts.contains(&to),
+                "the branch at 0x{from:x} goes to 0x{to:x}, which is not an instruction boundary"
+            );
+        }
     }
 
     #[test]
