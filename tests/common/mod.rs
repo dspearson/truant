@@ -10,9 +10,14 @@ use std::process::Command;
 
 use truant::{RewriteConfig, rewrite};
 
+#[cfg(unix)]
+mod afl;
 mod behaviour;
 mod elf_builder;
 // Not every test crate that includes `common` uses these helpers.
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use afl::*;
 #[allow(unused_imports)]
 pub use behaviour::*;
 #[allow(unused_imports)]

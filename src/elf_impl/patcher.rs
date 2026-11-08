@@ -573,8 +573,8 @@ pub fn patch(
     // Persistent data area (if enabled): initialise first_pass=1
     if let Some(pd_va) = persistent_data_va {
         let pd_offset = (pd_va - segment_va) as usize;
-        segment_data[pd_offset] = 1; // first_pass = 1
-        // child_stopped (offset +1) = 0 — already zeroed
+        segment_data[pd_offset + trampoline::PD_FIRST_PASS as usize] = 1;
+        // Everything else (child_stopped, active, ...) starts at zero.
     }
 
     // Init code

@@ -13,17 +13,33 @@ pub const HEAP_SAN_DATA_SIZE: u64 = 32;
 
 /// Data area for persistent mode state.
 ///
-/// Layout (160 bytes):
-///   +0:   first_pass (u8, init=1)           [child-side]
-///   +1:   child_stopped (u8, init=0)        [forkserver-side]
-///   +2:   forkserver_started (u8, init=0)   [deferred forkserver flag]
-///   +3:   padding (1 byte)
-///   +4:   counter (u32)                     [child-side]
-///   +8:   save_rax..save_r15 (128 bytes)    [child-side + deferred forkserver, 16 x 8]
-///   +136: save_ret_addr (8 bytes)           [child-side]
-///   +144: save_rsp (8 bytes)                [child-side]
-///   +152: padding (8 bytes)
-pub const PERSISTENT_DATA_SIZE: u64 = 160;
+/// The wrapper, the forkserver code, and the patcher that reserves the space all use these
+/// constants, so the offsets and the size cannot drift apart.
+///
+/// | offset | field                                                              |
+/// |-------:|--------------------------------------------------------------------|
+/// |      0 | `first_pass` (u8, starts at 1)                                     |
+/// |      1 | `child_stopped` (u8): the forkserver's child is parked in SIGSTOP  |
+/// |      2 | `forkserver_started` (u8): the deferred forkserver has run         |
+/// |      3 | `active` (u8): a fuzzer answered the forkserver handshake          |
+/// |      4 | `counter` (u32): iterations left in this process                   |
+/// |      8 | saved rax..r15 (16 x u64)                                          |
+/// |    136 | saved return address                                               |
+/// |    144 | saved rsp                                                          |
+/// |    152 | saved MXCSR (u32, 8 bytes reserved)                                |
+/// |    160 | saved xmm0..xmm7 (8 x 16 bytes)                                    |
+pub const PD_FIRST_PASS: u64 = 0;
+pub const PD_CHILD_STOPPED: u64 = 1;
+pub const PD_FS_STARTED: u64 = 2;
+pub const PD_ACTIVE: u64 = 3;
+pub const PD_COUNTER: u64 = 4;
+pub const PD_SAVE_REGS: u64 = 8;
+pub const PD_SAVE_RET: u64 = PD_SAVE_REGS + 16 * 8;
+pub const PD_SAVE_RSP: u64 = PD_SAVE_RET + 8;
+pub const PD_SAVE_MXCSR: u64 = PD_SAVE_RSP + 8;
+pub const PD_SAVE_XMM: u64 = PD_SAVE_MXCSR + 8;
+/// Total size of the persistent data area.
+pub const PERSISTENT_DATA_SIZE: u64 = PD_SAVE_XMM + 8 * 16;
 
 /// Offset within the data area for prev_loc (2-byte value, 8-byte aligned slot).
 pub const PREV_LOC_OFFSET: u64 = 8;
@@ -407,6 +423,19 @@ pub fn generate_init_code(
         let js_no_fork_pos = code.len();
         code.extend_from_slice(&[0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // js placeholder
 
+        // A fuzzer answered, so this process (and every child forked from it) is driven by
+        // a forkserver. Only then may the persistent wrapper stop itself between
+        // iterations: run by hand, nobody would ever resume it.
+        if let Some(pd_va) = persistent_data_va {
+            // mov byte [rip+active], 1   ; 7 bytes: C6 05 <disp32> 01
+            let ip = init_va + code.len() as u64 + 7;
+            code.extend_from_slice(&[0xC6, 0x05]);
+            code.extend_from_slice(
+                &(((pd_va + PD_ACTIVE) as i64 - ip as i64) as i32).to_le_bytes(),
+            );
+            code.push(0x01);
+        }
+
         // .fork_loop:
         let fork_loop = code.len();
 
@@ -428,7 +457,7 @@ pub fn generate_init_code(
         // --- Persistent: check child_stopped before forking ---
         let jmp_past_sigcont_pos;
         if let Some(pd_va) = persistent_data_va {
-            let child_stopped_va = pd_va + 1; // offset 1
+            let child_stopped_va = pd_va + PD_CHILD_STOPPED;
 
             // cmp byte [rip+child_stopped], 0
             let cmp_ip = init_va + code.len() as u64 + 7;
@@ -527,7 +556,7 @@ pub fn generate_init_code(
 
         // --- Persistent: check WIFSTOPPED ---
         if let Some(pd_va) = persistent_data_va {
-            let child_stopped_va = pd_va + 1;
+            let child_stopped_va = pd_va + PD_CHILD_STOPPED;
 
             // WIFSTOPPED: (status & 0xFF) == 0x7F
             // mov eax, [rsp]   ; load status
@@ -988,7 +1017,11 @@ pub struct PersistentWrapper {
 ///   persistent function (past the displaced bytes)
 /// - When the function returns, `iteration_boundary` is hit:
 ///   - Decrements counter, if zero: `_exit(0)` (re-fork)
-///   - Otherwise: SIGSTOP self, wait for SIGCONT, clear prev_loc, restore GPRs, loop
+///   - Otherwise: SIGSTOP self, wait for SIGCONT, restore GPRs and xmm0-7, loop
+///
+/// The persistent behaviour only applies when a fuzzer drives the process (the forkserver
+/// handshake succeeded). Otherwise the wrapper runs the displaced instructions and carries
+/// on, so a binary run by hand behaves like the original.
 ///
 /// `wrapper_va`: where this wrapper will be placed in the new segment.
 /// `persistent_data_va`: where the 160-byte persistent data area lives.
@@ -1012,14 +1045,17 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
     let mut code = Vec::with_capacity(if include_forkserver { 1024 } else { 512 });
     let return_va = persistent_addr + displaced_len as u64;
 
-    // Offsets within persistent data area
-    const OFF_FIRST_PASS: u64 = 0;
-    const OFF_CHILD_STOPPED: u64 = 1;
-    const OFF_FS_STARTED: u64 = 2; // forkserver_started flag (deferred mode)
-    const OFF_COUNTER: u64 = 4;
-    const OFF_SAVE_REGS: u64 = 8; // 16 x 8 = 128 bytes (rax, rcx, rdx, rbx, rsp_unused, rbp, rsi, rdi, r8-r15)
-    const OFF_SAVE_RET: u64 = 136;
-    const OFF_SAVE_RSP: u64 = 144;
+    // Offsets within the persistent data area (see the PD_* constants).
+    const OFF_FIRST_PASS: u64 = PD_FIRST_PASS;
+    const OFF_CHILD_STOPPED: u64 = PD_CHILD_STOPPED;
+    const OFF_FS_STARTED: u64 = PD_FS_STARTED;
+    const OFF_ACTIVE: u64 = PD_ACTIVE;
+    const OFF_COUNTER: u64 = PD_COUNTER;
+    const OFF_SAVE_REGS: u64 = PD_SAVE_REGS; // rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15
+    const OFF_SAVE_RET: u64 = PD_SAVE_RET;
+    const OFF_SAVE_RSP: u64 = PD_SAVE_RSP;
+    const OFF_SAVE_MXCSR: u64 = PD_SAVE_MXCSR;
+    const OFF_SAVE_XMM: u64 = PD_SAVE_XMM;
 
     // Helper: emit RIP-relative displacement to a persistent data field
     let data_disp = |code_pos: u64, field_offset: u64| -> i32 {
@@ -1120,6 +1156,13 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
         // jne .no_parent (forkserver handshake failed)
         let jne_no_parent_pos = code.len();
         code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne rel32 placeholder
+
+        // A fuzzer answered: mark the process as driven (see the same flag in the init code).
+        // mov byte [rip+active], 1   ; 7 bytes: C6 05 <disp32> 01
+        let mov_active_ip = wrapper_va + code.len() as u64 + 7;
+        code.extend_from_slice(&[0xC6, 0x05]);
+        code.extend_from_slice(&data_disp(mov_active_ip, OFF_ACTIVE).to_le_bytes());
+        code.push(0x01);
 
         // .fork_loop:
         let fork_loop = code.len();
@@ -1345,6 +1388,18 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
             .copy_from_slice(&rel.to_le_bytes());
     }
 
+    // === Section A0: not driven by a fuzzer -> behave like the original function ===
+    // Run by hand, or with a bitmap but no forkserver (--validate), there is nobody to
+    // resume a stopped process. Execute the displaced instructions and carry on, untouched.
+    // cmp byte [rip+active], 0     ; 7 bytes: 80 3D <disp32> 00
+    let cmp_active_ip = wrapper_va + code.len() as u64 + 7;
+    code.extend_from_slice(&[0x80, 0x3D]);
+    code.extend_from_slice(&data_disp(cmp_active_ip, OFF_ACTIVE).to_le_bytes());
+    code.push(0x00);
+    // je .displaced                ; 6 bytes: 0F 84 <rel32> (placeholder)
+    let je_native_pos = code.len();
+    code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]);
+
     // === Section A: Entry — check first_pass ===
 
     // cmp byte [rip+first_pass], 0     ; 7 bytes: 80 3D <disp32> 00
@@ -1414,6 +1469,42 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
     code.extend_from_slice(&[0x48, 0x89, 0x05]);
     code.extend_from_slice(&data_disp(mov_rsp_ip, OFF_SAVE_RSP).to_le_bytes());
 
+    // Save xmm0-xmm7 and MXCSR. They carry floating-point and vector arguments, and the
+    // function leaves them different (a result in xmm0, say).
+    for n in 0..8u64 {
+        // movups [rip+disp32], xmmN     ; 7 bytes: 0F 11 /r, mod=00 rm=101
+        let ip = wrapper_va + code.len() as u64 + 7;
+        code.extend_from_slice(&[0x0F, 0x11, 0x05 | ((n as u8) << 3)]);
+        code.extend_from_slice(&data_disp(ip, OFF_SAVE_XMM + n * 16).to_le_bytes());
+    }
+    // stmxcsr [rip+disp32]              ; 7 bytes: 0F AE /3
+    let stmxcsr_ip = wrapper_va + code.len() as u64 + 7;
+    code.extend_from_slice(&[0x0F, 0xAE, 0x1D]);
+    code.extend_from_slice(&data_disp(stmxcsr_ip, OFF_SAVE_MXCSR).to_le_bytes());
+
+    // Start the first iteration with an empty bitmap, as afl-fuzz's own __AFL_LOOP does.
+    // What ran before this point (start-up code, when the forkserver sits at the entry
+    // point) is not part of the loop, and later iterations do not repeat it; keeping it
+    // would make the first execution differ from the rest. Registers are saved already,
+    // but the function has not run yet, so only the three used here are put back.
+    code.push(0x50); // push rax
+    code.push(0x51); // push rcx
+    code.push(0x57); // push rdi
+    // mov rdi, [rip+shm_ptr]    ; 7 bytes: 48 8B 3D <disp32>
+    let shm_ptr_ip = wrapper_va + code.len() as u64 + 7;
+    code.extend_from_slice(&[0x48, 0x8B, 0x3D]);
+    code.extend_from_slice(&(((data_va as i64) - shm_ptr_ip as i64) as i32).to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x85, 0xFF]); // test rdi, rdi
+    code.extend_from_slice(&[0x74, 0x0B]); // jz +11 (no bitmap attached)
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    code.push(0xB9); // mov ecx, 8192 (qwords: the 64 KiB map)
+    code.extend_from_slice(&8192u32.to_le_bytes());
+    code.push(0xFC); // cld
+    code.extend_from_slice(&[0xF3, 0x48, 0xAB]); // rep stosq
+    code.push(0x5F); // pop rdi
+    code.push(0x59); // pop rcx
+    code.push(0x58); // pop rax
+
     // Set counter
     // mov dword [rip+counter], PERSISTENT_COUNT  ; 10 bytes: C7 05 <disp32> <imm32>
     let mov_ctr_ip = wrapper_va + code.len() as u64 + 10;
@@ -1426,6 +1517,17 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
     // Fix up the je from Section A
     let rel = (setup_and_run as i32) - (je_setup_pos as i32 + 6);
     code[je_setup_pos + 2..je_setup_pos + 6].copy_from_slice(&rel.to_le_bytes());
+
+    // Every iteration, the first as well as a resumed one, starts with no previous
+    // location. Resetting only on resume made the first edge of the first execution differ
+    // from all later ones, which the fuzzer reads as unstable coverage.
+    // mov word [rip+prev_loc], 0   ; 9 bytes: 66 C7 05 <disp32> 00 00
+    let prev_loc_va = data_va + PREV_LOC_OFFSET;
+    let mov_pl_ip = wrapper_va + code.len() as u64 + 9;
+    let pl_disp = (prev_loc_va as i64 - mov_pl_ip as i64) as i32;
+    code.extend_from_slice(&[0x66, 0xC7, 0x05]);
+    code.extend_from_slice(&pl_disp.to_le_bytes());
+    code.extend_from_slice(&[0x00, 0x00]);
 
     // Patch return address on stack: lea rax, [rip+iteration_boundary]; mov [rsp], rax
     // lea rax, [rip+iteration_boundary]  ; 7 bytes (placeholder, fix up later)
@@ -1440,6 +1542,11 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
     let mov_rax_ip = wrapper_va + code.len() as u64 + 7;
     code.extend_from_slice(&[0x48, 0x8B, 0x05]);
     code.extend_from_slice(&data_disp(mov_rax_ip, OFF_SAVE_REGS).to_le_bytes());
+
+    // .displaced: (also where Section A0 comes in when no fuzzer is driving)
+    let displaced_label = code.len();
+    let rel = (displaced_label as i32) - (je_native_pos as i32 + 6);
+    code[je_native_pos + 2..je_native_pos + 6].copy_from_slice(&rel.to_le_bytes());
 
     // Emit relocated displaced instructions
     let displaced_va = wrapper_va + code.len() as u64;
@@ -1490,14 +1597,18 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
     code.extend_from_slice(&62u32.to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x05]); // syscall
 
-    // After SIGCONT: clear prev_loc
-    // mov word [rip+prev_loc], 0  ; 9 bytes: 66 C7 05 <disp32> 00 00
-    let prev_loc_va = data_va + PREV_LOC_OFFSET;
-    let mov_pl_ip = wrapper_va + code.len() as u64 + 9;
-    let pl_disp = (prev_loc_va as i64 - mov_pl_ip as i64) as i32;
-    code.extend_from_slice(&[0x66, 0xC7, 0x05]);
-    code.extend_from_slice(&pl_disp.to_le_bytes());
-    code.extend_from_slice(&[0x00, 0x00]);
+    // After SIGCONT: put xmm0-xmm7 and MXCSR back, so that the next iteration starts with
+    // the arguments the function was first called with. (prev_loc is reset in Section B.)
+    for n in 0..8u64 {
+        // movups xmmN, [rip+disp32]     ; 7 bytes: 0F 10 /r, mod=00 rm=101
+        let ip = wrapper_va + code.len() as u64 + 7;
+        code.extend_from_slice(&[0x0F, 0x10, 0x05 | ((n as u8) << 3)]);
+        code.extend_from_slice(&data_disp(ip, OFF_SAVE_XMM + n * 16).to_le_bytes());
+    }
+    // ldmxcsr [rip+disp32]              ; 7 bytes: 0F AE /2
+    let ldmxcsr_ip = wrapper_va + code.len() as u64 + 7;
+    code.extend_from_slice(&[0x0F, 0xAE, 0x15]);
+    code.extend_from_slice(&data_disp(ldmxcsr_ip, OFF_SAVE_MXCSR).to_le_bytes());
 
     // Restore all GPRs from save area (reverse order doesn't matter, just restore all)
     // Restore all 16 GPRs except rsp first, then rsp last.
@@ -2517,6 +2628,76 @@ mod tests {
             "persistent wrapper should have >20 valid instructions, got {}",
             count
         );
+    }
+
+    /// Every RIP-relative data access of the persistent wrapper must land in one of its two
+    /// data areas, and together they must use the whole persistent area. A drifted offset
+    /// would otherwise read or write another field, or whatever follows in the segment.
+    #[test]
+    fn persistent_wrapper_touches_only_its_own_data() {
+        use iced_x86::{Mnemonic, OpKind, Register};
+        for include_forkserver in [false, true] {
+            let wrapper_va = 0x700000u64;
+            let data_va = 0x6FE000u64;
+            let persistent_data_va = data_va + DATA_SIZE;
+            let wrapper = generate_persistent_wrapper(&PersistentWrapperParams {
+                wrapper_va,
+                persistent_data_va,
+                data_va,
+                persistent_addr: 0x401000,
+                displaced_bytes: &[0x90; 5],
+                displaced_len: 5,
+                persistent_count: 1000,
+                include_forkserver,
+            })
+            .unwrap();
+
+            let persistent_area = persistent_data_va..persistent_data_va + PERSISTENT_DATA_SIZE;
+            let coverage_area = data_va..data_va + DATA_SIZE;
+            let mut highest_end = 0u64;
+            let mut touched = std::collections::BTreeSet::new();
+            let mut decoder = Decoder::with_ip(64, &wrapper.code, wrapper_va, DecoderOptions::NONE);
+            while decoder.can_decode() {
+                let i = decoder.decode();
+                assert!(!i.is_invalid(), "undecodable byte at 0x{:x}", i.ip());
+                // `lea` only computes an address (here: the iteration boundary in the code).
+                if i.mnemonic() == Mnemonic::Lea
+                    || i.memory_base() != Register::RIP
+                    || i.op_kinds().all(|k| k != OpKind::Memory)
+                {
+                    continue;
+                }
+                let addr = i.ip_rel_memory_address();
+                let end = addr + i.memory_size().size() as u64;
+                assert!(
+                    (persistent_area.contains(&addr) && end <= persistent_area.end)
+                        || (coverage_area.contains(&addr) && end <= coverage_area.end),
+                    "forkserver={include_forkserver}: `{i}` at 0x{:x} accesses 0x{addr:x}..0x{end:x} \
+                     outside the data areas",
+                    i.ip()
+                );
+                if persistent_area.contains(&addr) {
+                    highest_end = highest_end.max(end);
+                    touched.insert(addr - persistent_data_va);
+                }
+            }
+            assert_eq!(
+                highest_end,
+                persistent_data_va + PERSISTENT_DATA_SIZE,
+                "the area is bigger than what the wrapper uses (or the last slot is unused)"
+            );
+            for n in 0..8 {
+                assert!(
+                    touched.contains(&(PD_SAVE_XMM + n * 16)),
+                    "xmm{n} is never saved"
+                );
+            }
+            assert!(touched.contains(&PD_SAVE_MXCSR), "MXCSR is never saved");
+            assert!(
+                touched.contains(&PD_ACTIVE),
+                "the active flag is never read"
+            );
+        }
     }
 
     #[test]

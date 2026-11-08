@@ -126,22 +126,16 @@ fn signal_of(_status: &ExitStatus) -> Option<i32> {
     None
 }
 
-/// Spawn with piped output, retrying on ETXTBSY (a just-written executable can still
-/// be "busy" for a moment on Linux).
-fn spawn_retrying(binary: &Path, args: &[&str]) -> Child {
+/// Spawn `cmd`, retrying on ETXTBSY (a just-written executable can still be "busy" for a
+/// moment on Linux).
+fn spawn_retrying(cmd: &mut Command) -> Child {
     for attempt in 0..5 {
-        match Command::new(binary)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
+        match cmd.spawn() {
             Ok(child) => return child,
             Err(e) if e.raw_os_error() == Some(26) && attempt < 4 => {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => panic!("failed to run {}: {e}", binary.display()),
+            Err(e) => panic!("failed to run {:?}: {e}", cmd.get_program()),
         }
     }
     unreachable!()
@@ -154,7 +148,16 @@ pub fn run_capture(binary: &Path, args: &[&str]) -> Outcome {
 
 /// As [`run_capture`] with an explicit time limit.
 pub fn run_capture_with_limit(binary: &Path, args: &[&str], limit: Duration) -> Outcome {
-    let mut child = spawn_retrying(binary, args);
+    let mut cmd = Command::new(binary);
+    cmd.args(args).stdin(Stdio::null());
+    run_command_with_limit(cmd, limit)
+}
+
+/// Run a prepared command (arguments, environment and stdin are the caller's), capture
+/// stdout and stderr, and kill it when it exceeds `limit`.
+pub fn run_command_with_limit(mut cmd: Command, limit: Duration) -> Outcome {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = spawn_retrying(&mut cmd);
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
     let out_thread = std::thread::spawn(move || {
