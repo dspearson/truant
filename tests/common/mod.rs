@@ -10,6 +10,11 @@ use std::process::Command;
 
 use truant::{RewriteConfig, rewrite};
 
+mod behaviour;
+// Not every test crate that includes `common` uses these helpers.
+#[allow(unused_imports)]
+pub use behaviour::*;
+
 /// Create a temporary directory for a test. The directory is automatically
 /// removed when the returned `TempDir` is dropped. Callers must keep the
 /// `TempDir` alive for as long as files inside it are needed.
