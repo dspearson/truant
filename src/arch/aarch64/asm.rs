@@ -296,14 +296,6 @@ pub(crate) fn encode_strb_imm(wn: u32, xm: u32, offset: u32) -> [u8; 4] {
     (0x3900_0000u32 | (imm12 << 10) | (xm << 5) | wn).to_le_bytes()
 }
 
-/// Encode LDR xN, PC+offset (PC-relative literal load, ±1 MiB).
-#[inline]
-pub(crate) fn encode_ldr_literal(xn: u32, offset_bytes: i32) -> [u8; 4] {
-    let imm19 = ((offset_bytes / 4) as u32) & 0x7FFFF;
-    let word = 0x5800_0000u32 | (imm19 << 5) | xn;
-    word.to_le_bytes()
-}
-
 // ============================================================
 // Arithmetic / logic instructions
 // ============================================================
@@ -521,28 +513,6 @@ pub(crate) fn emit_adr_checked(code: &mut Vec<u8>, rd: u32, pc: u64, target: u64
 // Patch helpers (fix up placeholders in emitted code)
 // ============================================================
 
-/// Patch a B.cond instruction at `pos` with the given byte delta and condition code.
-pub(crate) fn patch_b_cond(code: &mut [u8], pos: usize, delta_bytes: i32, cond: u32) {
-    let imm19 = ((delta_bytes / 4) as u32) & 0x7FFFF;
-    let word = 0x5400_0000u32 | (imm19 << 5) | cond;
-    code[pos..pos + 4].copy_from_slice(&word.to_le_bytes());
-}
-
-/// Patch an LDR literal placeholder at `instr_pos` to load register `xn` from `lit_pos`.
-pub(crate) fn patch_ldr_literal(
-    code: &mut [u8],
-    instr_pos: usize,
-    base_va: u64,
-    lit_pos: usize,
-    xn: u32,
-) {
-    let instr_va = base_va + instr_pos as u64;
-    let lit_va = base_va + lit_pos as u64;
-    let delta = (lit_va as i64 - instr_va as i64) as i32;
-    let encoded = encode_ldr_literal(xn, delta);
-    code[instr_pos..instr_pos + 4].copy_from_slice(&encoded);
-}
-
 /// Patch an 8-byte placeholder (two NOPs) with ADR+NOP or ADRP+ADD.
 pub(crate) fn patch_adr_auto(code: &mut [u8], pos: usize, pc: u64, target: u64, rd: u32) {
     let offset = target as i64 - pc as i64;
@@ -552,13 +522,6 @@ pub(crate) fn patch_adr_auto(code: &mut [u8], pos: usize, pc: u64, target: u64, 
     } else {
         code[pos..pos + 8].copy_from_slice(&encode_adr_wide(rd, pc, target));
     }
-}
-
-/// Patch an ADR placeholder at `instr_pos` to compute the address of `target_pos`.
-pub(crate) fn patch_adr(code: &mut [u8], instr_pos: usize, target_pos: usize, rd: u32) {
-    let delta = target_pos as i64 - instr_pos as i64;
-    let encoded = encode_adr(rd, delta);
-    code[instr_pos..instr_pos + 4].copy_from_slice(&encoded);
 }
 
 // ============================================================
@@ -614,6 +577,24 @@ pub(crate) fn encode_cmp_imm(xn: u32, imm12: u32) -> [u8; 4] {
 #[inline]
 pub(crate) fn encode_and_w_0xff(wd: u32, wn: u32) -> [u8; 4] {
     (0x1200_1C00u32 | (wn << 5) | wd).to_le_bytes()
+}
+
+/// Encode SUB xD, xN, xM (64-bit, shifted register, LSL #0).
+#[inline]
+pub(crate) fn encode_sub_reg(xd: u32, xn: u32, xm: u32) -> [u8; 4] {
+    (0xCB00_0000u32 | (xm << 16) | (xn << 5) | xd).to_le_bytes()
+}
+
+/// Encode SUB xD, xN, #imm12 (64-bit immediate, no shift).
+#[inline]
+pub(crate) fn encode_sub_imm(xd: u32, xn: u32, imm12: u32) -> [u8; 4] {
+    (0xD100_0000u32 | ((imm12 & 0xFFF) << 10) | (xn << 5) | xd).to_le_bytes()
+}
+
+/// Encode STRB wN, [xM], #1 (post-index store byte, advances xM by 1).
+#[inline]
+pub(crate) fn encode_strb_post_inc(wn: u32, xm: u32) -> [u8; 4] {
+    (0x3800_1400u32 | (xm << 5) | wn).to_le_bytes()
 }
 
 // ============================================================
@@ -782,6 +763,23 @@ impl Asm {
     /// `mov xN, #val` for a 32-bit value.
     pub(crate) fn mov32(&mut self, rd: u32, val: u32) {
         emit_mov32(&mut self.code, rd, val);
+    }
+
+    /// `mov xN, #val` for a 64-bit value.
+    pub(crate) fn mov64(&mut self, rd: u32, val: u64) {
+        emit_mov64(&mut self.code, rd, val);
+    }
+
+    /// Raw data (a string, say). Labels bound behind it are reachable with `adr`.
+    pub(crate) fn bytes(&mut self, data: &[u8]) {
+        self.code.extend_from_slice(data);
+    }
+
+    /// Pad with zeros to the next multiple of four bytes.
+    pub(crate) fn align4(&mut self) {
+        while !self.code.len().is_multiple_of(4) {
+            self.code.push(0);
+        }
     }
 
     /// `mov x8, #nr; svc #0`

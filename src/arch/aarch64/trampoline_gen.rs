@@ -49,6 +49,8 @@ const COND_EQ: u32 = 0x0;
 const COND_NE: u32 = 0x1;
 /// HS (unsigned higher or same, a.k.a. CS): the loops compare addresses.
 const COND_HS: u32 = 0x2;
+/// HI (unsigned higher)
+const COND_HI: u32 = 0x8;
 
 /// SIGCHLD signal number (for clone-as-fork: clone(SIGCHLD, 0, 0, 0, 0))
 const SIGCHLD: u32 = 17;
@@ -411,7 +413,9 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         enable_forkserver: bool,
         persistent_data_va: Option<u64>,
     ) -> Result<InitCode> {
-        let mut code: Vec<u8> = Vec::with_capacity(512);
+        let mut a = Asm::new(init_va);
+        let epilogue = a.label();
+        let path = a.label();
 
         // ── Prologue: save x0 + callee-saved registers and allocate stack ─
         //
@@ -420,423 +424,44 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         // __cxa_atexit.  Our init code clobbers x0 with syscall results,
         // so we must preserve it.  Push x0 first (as STP x0,xzr for
         // 16-byte alignment), then allocate the main frame.
-        //
-        // We save: x0, x19-x30 (13 regs → x0 pair + 6 callee-saved pairs)
-        // Also allocate 4096 bytes for the environ read buffer.
-        const FRAME_REGS: u32 = 96; // callee-saved registers (12 x 8)
-        const BUF_SIZE: u32 = 4096; // environ buffer
+        a.emit(asm::encode_stp_push(0, 31 /* xzr */));
+        emit_frame_enter(&mut a);
 
-        // STP x0, xzr, [sp, #-16]!  — save x0 (pre-index, sp -= 16)
-        code.extend_from_slice(&asm::encode_stp_push(0, 31 /* xzr */));
-
-        // SUB sp, sp, #4192
-        // 4192 = 0x1060, but SUB imm12 only supports 0..4095.
-        // Split: SUB sp, sp, #4096; SUB sp, sp, #96
-        code.extend_from_slice(&asm::encode_sub_sp_imm(4096));
-        code.extend_from_slice(&asm::encode_sub_sp_imm(96));
-
-        // STP x29, x30, [sp, #0]  (frame pointer + link register)
-        code.extend_from_slice(&asm::encode_stp_offset(29, 30, 0));
-        // STP x27, x28, [sp, #16]
-        code.extend_from_slice(&asm::encode_stp_offset(27, 28, 16));
-        // STP x25, x26, [sp, #32]
-        code.extend_from_slice(&asm::encode_stp_offset(25, 26, 32));
-        // STP x23, x24, [sp, #48]
-        code.extend_from_slice(&asm::encode_stp_offset(23, 24, 48));
-        // STP x21, x22, [sp, #64]
-        code.extend_from_slice(&asm::encode_stp_offset(21, 22, 64));
-        // STP x19, x20, [sp, #80]
-        code.extend_from_slice(&asm::encode_stp_offset(19, 20, 80));
-
-        // ── Open /proc/self/environ ──────────────────────────────────────
-        // sys_openat(AT_FDCWD, "/proc/self/environ\0", O_RDONLY=0, 0) → fd in x0
-        //
-        // Compute address of the path string (embedded in literal pool at end of code).
-        // We use ADR (PC-relative address computation) — PIE-safe, gives us a runtime
-        // pointer to the string, not the string data itself.
-
-        let adr_path_pos = code.len();
-        code.extend_from_slice(&asm::encode_nop()); // placeholder: ADR x1, path_string
-
-        // x0 = AT_FDCWD (-100)
-        asm::emit_mov32(&mut code, 0, AT_FDCWD_U32);
-        // x1 already set above (will be patched)
-        // x2 = O_RDONLY = 0
-        code.extend_from_slice(&asm::encode_movz(2, 0));
-        // x3 = 0 (mode, unused for O_RDONLY)
-        code.extend_from_slice(&asm::encode_movz(3, 0));
-        // syscall openat
-        asm::emit_syscall(&mut code, SYS_OPENAT);
-        // x0 = fd (or error if negative)
-
-        // Save fd in x19 (callee-saved, won't be clobbered by further syscalls).
-        code.extend_from_slice(&asm::encode_mov_reg(19, 0));
-
-        // ── Read from fd into stack buffer [sp + FRAME_REGS] ────────────
-        // sys_read(fd, buf, 4096) → bytes_read in x0
-        // x0 = fd (from x19)
-        code.extend_from_slice(&asm::encode_mov_reg(0, 19));
-        // x1 = buf = sp + FRAME_REGS
-        code.extend_from_slice(&asm::encode_add_imm(1, 31 /*sp*/, FRAME_REGS));
-        // x2 = 4096
-        asm::emit_mov32(&mut code, 2, BUF_SIZE);
-        asm::emit_syscall(&mut code, SYS_READ);
-        // x0 = bytes_read; save in x20
-        code.extend_from_slice(&asm::encode_mov_reg(20, 0));
-
-        // ── Close fd ─────────────────────────────────────────────────────
-        code.extend_from_slice(&asm::encode_mov_reg(0, 19));
-        asm::emit_syscall(&mut code, SYS_CLOSE);
-
-        // ── Search for "__AFL_SHM_ID=" in the environ buffer ─────────────
-        // We scan the buffer (bytes_read bytes) for the prefix "__AFL_SHM_ID=".
-        // Approach: byte-by-byte scan using LDRB in a loop.
-        //
-        // Registers used:
-        //   x21 = buf start = sp + FRAME_REGS
-        //   x22 = current scan pointer
-        //   x23 = end = buf + bytes_read
-        //   x24 = parsed SHM ID (result)
-
-        // x21 = buf = sp + FRAME_REGS
-        code.extend_from_slice(&asm::encode_add_imm(21, 31 /*sp*/, FRAME_REGS));
-        // x22 = x21 (scan pointer)
-        code.extend_from_slice(&asm::encode_mov_reg(22, 21));
-        // x23 = x21 + x20 (end)
-        code.extend_from_slice(&asm::encode_add_reg(23, 21, 20));
-        // x24 = 0 (parsed shmid, default 0)
-        code.extend_from_slice(&asm::encode_movz(24, 0));
-
-        // Load the needle "__AFL_SHM_ID=" as a 13-byte prefix.
-        // We'll embed it in the literal pool and compare byte-by-byte.
-        // For Phase 40 simplicity, we use a 8-byte comparison for the first 8 bytes
-        // then a 4-byte comparison for "ID=\0", then parse the integer after "=".
-
-        // Load first 8 bytes of needle "__AFL_SHM_ID=" into x25 for comparison.
-        // "__AFL_SH" = 0x48535F4C46415F5F (little-endian)
-        // Embed needle bytes as two u64 literals.
-        let needle_a_pos = code.len();
-        code.extend_from_slice(&asm::encode_nop()); // placeholder: LDR x25, #needle_a
-        let needle_b_pos = code.len();
-        code.extend_from_slice(&asm::encode_nop()); // placeholder: LDR x26, #needle_b
-
-        // Outer scan loop: while x22 < x23, load byte, check for '_' start.
-        // If found, check next 12 bytes for "_AFL_SHM_ID=".
-
-        // .scan_loop:
-        let scan_loop = code.len();
-
-        // Check if x22 >= x23 (past end)
-        code.extend_from_slice(&asm::encode_cmp_reg(22, 23));
-        // B.HS .not_found  (if x22 >= x23, unsigned: these are addresses)
-        let bge_notfound_pos = code.len();
-        code.extend_from_slice(&[0x00, 0x00, 0x00, 0x54]); // B.cond placeholder (patched to HS)
-
-        // LDRB w27, [x22]  (load current byte)
-        code.extend_from_slice(&asm::encode_ldrb_reg(27, 22));
-
-        // Check if first byte is '_' (0x5F)
-        // CMP w27, #0x5F
-        code.extend_from_slice(&asm::encode_cmp_w_imm(27, 0x5F));
-        // B.NE .next_byte
-        let bne_nextbyte_pos1 = code.len();
-        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x54]); // B.NE placeholder (cond=1)
-
-        // Potential match: compare first 8 bytes with needle part A.
-        // LDR x27, [x22]  (load 8 bytes)
-        code.extend_from_slice(&asm::encode_ldr_reg(27, 22));
-        // CMP x27, x25
-        code.extend_from_slice(&asm::encode_cmp_reg(27, 25));
-        // B.NE .next_byte
-        let bne_nextbyte_pos2 = code.len();
-        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x54]); // B.NE placeholder
-
-        // Remaining bytes: check [x22+8..x22+13] = "M_ID="
-        // Load 4 bytes "M_ID" at offset 8 with a 32-bit LDR.
-        // Emit a placeholder 64-bit LDR then overwrite with 32-bit variant.
-        code.extend_from_slice(&asm::encode_ldr_imm(27, 22, 8));
-        let tmp = code.len() - 4;
-        // Replace the last instruction with a 32-bit LDR
-        let ldr_w = asm::encode_ldr_w_imm(27, 22, 8);
-        code[tmp..tmp + 4].copy_from_slice(&ldr_w);
-
-        // CMP w27, w26 (lower 32 bits = "M_ID")
-        code.extend_from_slice(&asm::encode_cmp_w_reg(27, 26));
-        // B.NE .next_byte
-        let bne_nextbyte_pos3 = code.len();
-        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x54]); // B.NE placeholder
-
-        // Check that byte at [x22+12] is '=' (0x3D).
-        // Emit placeholder LDRB then overwrite with offset-12 variant.
-        code.extend_from_slice(&asm::encode_ldrb_reg(27, 22));
-        let tmp2 = code.len() - 4;
-        let ldrb_12 = asm::encode_ldrb_imm(27, 22, 12);
-        code[tmp2..tmp2 + 4].copy_from_slice(&ldrb_12);
-
-        code.extend_from_slice(&asm::encode_cmp_w_imm(27, b'='.into()));
-        let bne_nextbyte_pos4 = code.len();
-        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x54]); // B.NE placeholder
-
-        // ── Found prefix: parse decimal integer at [x22+13] ──────────────
-        // x22 points to start of "__AFL_SHM_ID=", so decimal starts at x22+13.
-        // ADD x22, x22, #13  (advance past prefix)
-        code.extend_from_slice(&asm::encode_add_imm(22, 22, 13));
-
-        // Parse decimal: x24 = 0; loop: LDRB w27, [x22++]; if '0'..'9', x24 = x24*10 + (w27 - '0')
-        // Encode 10 as constant in x25 (x25 is no longer needed after finding the prefix).
-        code.extend_from_slice(&asm::encode_movz(25, 10));
-
-        // .parse_loop:
-        let parse_loop = code.len();
-
-        // LDRB w27, [x22], #1  (post-index load)
-        code.extend_from_slice(&asm::encode_ldrb_post_inc(27, 22));
-
-        // SUB w27, w27, #'0'
-        code.extend_from_slice(&asm::encode_sub_w_imm(27, 27, b'0'.into()));
-
-        // CMP w27, #10  (check if digit 0-9)
-        code.extend_from_slice(&asm::encode_cmp_w_imm(27, 10));
-
-        // B.HS .parse_done (unsigned >= 10 means not a digit)
-        let bhs_parsedone_pos = code.len();
-        code.extend_from_slice(&[0x82, 0x00, 0x00, 0x54]); // B.HS placeholder (cond=2)
-
-        // x24 = x24 * 10 + w27
-        // MUL x24, x24, x25  (x25 = 10)
-        code.extend_from_slice(&asm::encode_mul(24, 24, 25));
-        // ADD x24, x24, x27 (zero-extend w27)
-        code.extend_from_slice(&asm::encode_add_uxtw(24, 24, 27));
-
-        // B .parse_loop
-        let b_parse_loop_offset = {
-            let from_pos = code.len();
-            let to_pos = parse_loop;
-            let delta = to_pos as i64 - from_pos as i64;
-            (delta / 4) as i32
-        };
-        code.extend_from_slice(&asm::encode_b(b_parse_loop_offset));
-
-        // .parse_done:
-        let parse_done = code.len();
-        // Patch B.HS to parse_done
-        let bhs_delta = (parse_done as i64 - bhs_parsedone_pos as i64) as i32;
-        asm::patch_b_cond(&mut code, bhs_parsedone_pos, bhs_delta, 0x2); // HS cond
-
-        // ── Skip to after the SHM ID found — jump over .next_byte ────────
-        let b_after_notfound_pos = code.len();
-        code.extend_from_slice(&asm::encode_b(0)); // placeholder: B .shm_attach
-
-        // ── .next_byte: advance scan pointer and loop ────────────────────
-        let next_byte = code.len();
-
-        // Patch all B.NE .next_byte instructions
-        asm::patch_b_cond(
-            &mut code,
-            bne_nextbyte_pos1,
-            (next_byte as i64 - bne_nextbyte_pos1 as i64) as i32,
-            0x1,
-        );
-        asm::patch_b_cond(
-            &mut code,
-            bne_nextbyte_pos2,
-            (next_byte as i64 - bne_nextbyte_pos2 as i64) as i32,
-            0x1,
-        );
-        asm::patch_b_cond(
-            &mut code,
-            bne_nextbyte_pos3,
-            (next_byte as i64 - bne_nextbyte_pos3 as i64) as i32,
-            0x1,
-        );
-        asm::patch_b_cond(
-            &mut code,
-            bne_nextbyte_pos4,
-            (next_byte as i64 - bne_nextbyte_pos4 as i64) as i32,
-            0x1,
-        );
-
-        // ADD x22, x22, #1  (advance scan pointer)
-        code.extend_from_slice(&asm::encode_add_imm(22, 22, 1));
-
-        // B .scan_loop
-        let scan_loop_back = {
-            let from_pos = code.len();
-            let delta = scan_loop as i64 - from_pos as i64;
-            (delta / 4) as i32
-        };
-        code.extend_from_slice(&asm::encode_b(scan_loop_back));
-
-        // ── .not_found: __AFL_SHM_ID not in environ — skip SHM attach ──
-        // B.HS from the scan-loop bounds check lands here when x22 >= x23.
-        // Jump directly to the epilogue (skip shmat + forkserver).
-        let not_found = code.len();
-        let b_epilogue_pos = code.len();
-        code.extend_from_slice(&asm::encode_b(0)); // placeholder: B .epilogue
-
-        // ── Patch B.HS .not_found ─────────────────────────────────────────
-        asm::patch_b_cond(
-            &mut code,
-            bge_notfound_pos,
-            (not_found as i64 - bge_notfound_pos as i64) as i32,
-            COND_HS,
-        );
-
-        // ── After found: x24 = shmid → shm_attach ──────────────────────
-        let shm_attach = code.len();
-        // Patch B .shm_attach (from the found path)
-        let b_after_delta = (shm_attach as i64 - b_after_notfound_pos as i64) as i32;
-        let encoded_b = asm::encode_b(b_after_delta / 4);
-        code[b_after_notfound_pos..b_after_notfound_pos + 4].copy_from_slice(&encoded_b);
-
-        // ── SHM attach: shmat(shmid=x24, NULL, 0) ────────────────────────
-        // sys_shmat(shmid, shmaddr=0, shmflg=0) → shm_ptr in x0
-        // SYS_SHMAT = 196 on ARM64
-        code.extend_from_slice(&asm::encode_mov_reg(0, 24)); // x0 = shmid
-        code.extend_from_slice(&asm::encode_movz(1, 0)); // x1 = 0 (NULL)
-        code.extend_from_slice(&asm::encode_movz(2, 0)); // x2 = 0
-        asm::emit_syscall(&mut code, SYS_SHMAT);
-        // x0 = shm_ptr (or error). On AArch64 Linux, error is returned as
-        // a negative value (-errno) in x0. We must NOT store error codes as
-        // the SHM pointer — trampolines' CBZ null guard won't catch them.
-        //
-        // Check: if x0 is negative (bit 63 set), skip to epilogue.
-        // TBNZ x0, #63, .epilogue
-        let tbnz_shmat_err_pos = code.len();
-        // TBNZ Xt, #bit, label: bit=63 → b5=1, b40=31, op=0b011011_1
-        // Encoding: 1_011011_1_iiiiiiiiiiiiiii_11111_00000
-        // imm14 = placeholder 0, Rt = x0 (reg 0)
-        // b5=1 (bit 63), b40=31: top bit selects 32+b40
-        // Full encoding: 0xB7F80000 | (imm14 << 5) | Rt
-        code.extend_from_slice(&[0x00, 0x00, 0xF8, 0xB7]); // TBNZ x0, #63, placeholder
-
-        // x0 = shm_ptr; save in x19
-        code.extend_from_slice(&asm::encode_mov_reg(19, 0));
-
-        // ── Store shm_ptr at data_va ──────────────────────────────────────
-        // Compute data_va address (PC-relative, PIE-safe).
-        let adr_datava_pc = init_va + code.len() as u64;
-        asm::emit_adr_auto(&mut code, 20, adr_datava_pc, data_va);
-
-        // STR x19, [x20]  (shm_ptr at data_va+0)
-        code.extend_from_slice(&asm::encode_str_reg(19, 20));
-
-        // Zero-initialize prev_loc at [data_va + PREV_LOC_OFFSET]
-        code.extend_from_slice(&asm::encode_strh_zero(20, PREV_LOC_OFFSET as u32));
+        // ── Find __AFL_SHM_ID, attach the segment, store the pointer ──────
+        emit_shm_init(&mut a, data_va, epilogue, path)?;
 
         // ── Forkserver (optional) ─────────────────────────────────────────
-        let forkserver_start = code.len();
         if enable_forkserver {
             // The forkserver needs 16 bytes of scratch space at [sp]. A persistent-mode
             // child parks itself between iterations, which it has to know about.
-            code.extend_from_slice(&asm::encode_sub_sp_imm(16));
-            let mut forkserver = Asm::new(init_va + code.len() as u64);
-            let done = forkserver.label();
-            emit_forkserver(&mut forkserver, persistent_data_va, done)?;
-            forkserver.bind(done);
-            code.extend_from_slice(&forkserver.finish()?);
-            code.extend_from_slice(&asm::encode_add_sp_imm(16));
+            a.emit(asm::encode_sub_sp_imm(16));
+            let done = a.label();
+            emit_forkserver(&mut a, persistent_data_va, done)?;
+            a.bind(done);
+            a.emit(asm::encode_add_sp_imm(16));
         }
 
         // ── Epilogue: restore registers and jump to original entry point ──
-        let epilogue = code.len();
-        // Patch B .epilogue from the not_found path
-        let b_epi_delta = (epilogue as i64 - b_epilogue_pos as i64) / 4;
-        let encoded_b_epi = asm::encode_b(b_epi_delta as i32);
-
-        // Patch TBNZ x0, #63, .epilogue from the shmat error check
-        let tbnz_delta = ((epilogue as i64 - tbnz_shmat_err_pos as i64) / 4) as u32;
-        let tbnz_word = 0xB7F80000u32 | ((tbnz_delta & 0x3FFF) << 5); // TBNZ x0, #63, imm14
-        code[tbnz_shmat_err_pos..tbnz_shmat_err_pos + 4].copy_from_slice(&tbnz_word.to_le_bytes());
-        code[b_epilogue_pos..b_epilogue_pos + 4].copy_from_slice(&encoded_b_epi);
-
-        // LDP x19, x20, [sp, #80]
-        code.extend_from_slice(&asm::encode_ldp_offset(19, 20, 80));
-        // LDP x21, x22, [sp, #64]
-        code.extend_from_slice(&asm::encode_ldp_offset(21, 22, 64));
-        // LDP x23, x24, [sp, #48]
-        code.extend_from_slice(&asm::encode_ldp_offset(23, 24, 48));
-        // LDP x25, x26, [sp, #32]
-        code.extend_from_slice(&asm::encode_ldp_offset(25, 26, 32));
-        // LDP x27, x28, [sp, #16]
-        code.extend_from_slice(&asm::encode_ldp_offset(27, 28, 16));
-        // LDP x29, x30, [sp, #0]
-        code.extend_from_slice(&asm::encode_ldp_offset(29, 30, 0));
-
-        // ADD sp, sp, #FRAME_SIZE
-        code.extend_from_slice(&asm::encode_add_sp_imm(96));
-        code.extend_from_slice(&asm::encode_add_sp_imm(4096));
-
+        a.bind(epilogue);
+        emit_frame_leave(&mut a);
         // LDP x0, xzr, [sp], #16  — restore x0 (post-index, sp += 16)
-        code.extend_from_slice(&asm::encode_ldp_pop(0, 31 /* xzr */));
+        a.emit(asm::encode_ldp_pop(0, 31 /* xzr */));
 
         // Jump to original entry point — PC-relative branch (PIE-safe).
         // The offset between init code and original entry is fixed regardless of ASLR.
-        let branch_va = init_va + code.len() as u64;
-        let delta = entry_point as i64 - branch_va as i64;
-        if delta.abs() < (128 << 20) {
-            // B imm26: ±128 MiB range
-            let imm26 = (delta / 4) as i32;
-            code.extend_from_slice(&asm::encode_b(imm26));
-        } else {
+        if a.b_to(entry_point).is_err() {
             // Out of B range — use ADRP+ADD+BR for ±4 GiB.
-            // ADRP x16, (entry_page - current_page)
-            let adrp_va = init_va + code.len() as u64;
-            let entry_page = (entry_point as i64) & !0xFFF;
-            let adrp_page = (adrp_va as i64) & !0xFFF;
-            let page_delta = entry_page - adrp_page;
-            let immhi = ((page_delta >> 14) & 0x7FFFF) as u32;
-            let immlo = ((page_delta >> 12) & 0x3) as u32;
-            let adrp = 0x9000_0010u32 | (immlo << 29) | (immhi << 5);
-            code.extend_from_slice(&adrp.to_le_bytes());
-            // ADD x16, x16, #(entry_point & 0xFFF)
-            let page_off = (entry_point & 0xFFF) as u32;
-            code.extend_from_slice(&asm::encode_add_imm(16, 16, page_off));
-            code.extend_from_slice(&asm::encode_br(16));
+            a.adr_va(16, entry_point)?;
+            a.emit(asm::encode_br(16));
         }
 
-        // ── Literal pool ─────────────────────────────────────────────────
-        // Align to 8 bytes.
-        while !code.len().is_multiple_of(8) {
-            code.extend_from_slice(&asm::encode_nop());
-        }
-
-        // Needle data values (loaded via LDR literal — these are constant data, not addresses)
-        let needle_a_lit_offset = code.len();
-        let needle_a: u64 = u64::from_le_bytes(*b"__AFL_SH");
-        code.extend_from_slice(&needle_a.to_le_bytes());
-
-        let needle_b_lit_offset = code.len();
-        let needle_b: u32 = u32::from_le_bytes(*b"M_ID");
-        code.extend_from_slice(&(needle_b as u64).to_le_bytes()); // pad to 8 bytes
-
-        // String: "/proc/self/environ\0" (addressed via ADR, not loaded via LDR)
-        let path_lit_offset = code.len();
-        code.extend_from_slice(b"/proc/self/environ\0");
-        // Align to 4 bytes.
-        while !code.len().is_multiple_of(4) {
-            code.push(0);
-        }
-
-        // ── Patch placeholder instructions ───────────────────────────────
-
-        // Patch ADR x1, path_string (adr_path_pos → path_lit_offset)
-        // ADR computes the runtime address of the string — PIE-safe.
-        asm::patch_adr(&mut code, adr_path_pos, path_lit_offset, 1);
-
-        // data_va was loaded directly via ADR (no patching needed — offset known at emit time)
-
-        // Patch LDR x25, #needle_a (needle_a_pos → needle_a_lit_offset)
-        asm::patch_ldr_literal(&mut code, needle_a_pos, init_va, needle_a_lit_offset, 25);
-
-        // Patch LDR x26, #needle_b (needle_b_pos → needle_b_lit_offset)
-        asm::patch_ldr_literal(&mut code, needle_b_pos, init_va, needle_b_lit_offset, 26);
-
-        let _ = forkserver_start; // suppress unused warning
+        a.bind(path);
+        a.bytes(ENVIRON_PATH);
+        a.align4();
 
         Ok(InitCode {
             va: init_va,
-            code,
+            code: a.finish()?,
             entry_va: init_va,
         })
     }
@@ -844,7 +469,7 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
     /// Generate init code for AArch64 shared objects (.so files).
     ///
     /// Reads __AFL_SHM_ID from /proc/self/environ, attaches shared memory via SYS_shmat (196),
-    /// stores the SHM pointer at data_va, optionally chains to original DT_INIT, then returns.
+    /// stores the SHM pointer at data_va, chains to the original DT_INIT, then returns.
     ///
     /// This code runs as the DT_INIT function when the .so is loaded by dlopen or ld.so.
     fn generate_so_init_code(
@@ -853,262 +478,32 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         data_va: u64,
         dt_init: Option<u64>,
     ) -> Result<InitCode> {
-        let mut code: Vec<u8> = Vec::with_capacity(512);
+        let mut a = Asm::new(init_va);
+        let epilogue = a.label();
+        let path = a.label();
 
-        // ── Prologue: save callee-saved registers ─────────────────────────
-        // Same as generate_init_code but also save x30 (LR) since we're called
-        // as a function (DT_INIT is called with BL).
-        const FRAME_REGS: u32 = 96;
-        const BUF_SIZE: u32 = 4096;
-
-        code.extend_from_slice(&asm::encode_sub_sp_imm(4096));
-        code.extend_from_slice(&asm::encode_sub_sp_imm(96));
-
-        code.extend_from_slice(&asm::encode_stp_offset(29, 30, 0));
-        code.extend_from_slice(&asm::encode_stp_offset(27, 28, 16));
-        code.extend_from_slice(&asm::encode_stp_offset(25, 26, 32));
-        code.extend_from_slice(&asm::encode_stp_offset(23, 24, 48));
-        code.extend_from_slice(&asm::encode_stp_offset(21, 22, 64));
-        code.extend_from_slice(&asm::encode_stp_offset(19, 20, 80));
-
-        // ── Open /proc/self/environ ───────────────────────────────────────
-        let adr_path_pos = code.len();
-        code.extend_from_slice(&asm::encode_nop()); // placeholder: ADR x1, path_string
-
-        asm::emit_mov32(&mut code, 0, AT_FDCWD_U32);
-        code.extend_from_slice(&asm::encode_movz(2, 0));
-        code.extend_from_slice(&asm::encode_movz(3, 0));
-        asm::emit_syscall(&mut code, SYS_OPENAT);
-        code.extend_from_slice(&asm::encode_mov_reg(19, 0)); // fd in x19
-
-        // ── Read environ ──────────────────────────────────────────────────
-        code.extend_from_slice(&asm::encode_mov_reg(0, 19));
-        code.extend_from_slice(&asm::encode_add_imm(1, 31, FRAME_REGS));
-        asm::emit_mov32(&mut code, 2, BUF_SIZE);
-        asm::emit_syscall(&mut code, SYS_READ);
-        code.extend_from_slice(&asm::encode_mov_reg(20, 0)); // bytes_read in x20
-
-        // ── Close fd ──────────────────────────────────────────────────────
-        code.extend_from_slice(&asm::encode_mov_reg(0, 19));
-        asm::emit_syscall(&mut code, SYS_CLOSE);
-
-        // ── Scan for __AFL_SHM_ID= ────────────────────────────────────────
-        code.extend_from_slice(&asm::encode_add_imm(21, 31, FRAME_REGS));
-        code.extend_from_slice(&asm::encode_mov_reg(22, 21));
-        code.extend_from_slice(&asm::encode_add_reg(23, 21, 20));
-        code.extend_from_slice(&asm::encode_movz(24, 0));
-
-        let needle_a_pos = code.len();
-        code.extend_from_slice(&asm::encode_nop());
-        let needle_b_pos = code.len();
-        code.extend_from_slice(&asm::encode_nop());
-
-        // Scan loop (same structure as generate_init_code)
-        let scan_loop = code.len();
-
-        code.extend_from_slice(&asm::encode_cmp_reg(22, 23));
-        let bge_notfound_pos = code.len();
-        code.extend_from_slice(&[0x00, 0x00, 0x00, 0x54]);
-
-        code.extend_from_slice(&asm::encode_ldrb_reg(27, 22));
-        code.extend_from_slice(&asm::encode_cmp_w_imm(27, 0x5F));
-        let bne1 = code.len();
-        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x54]);
-
-        code.extend_from_slice(&asm::encode_ldr_reg(27, 22));
-        code.extend_from_slice(&asm::encode_cmp_reg(27, 25));
-        let bne2 = code.len();
-        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x54]);
-
-        let tmp_pos = code.len();
-        code.extend_from_slice(&asm::encode_nop());
-        let ldr_w = asm::encode_ldr_w_imm(27, 22, 8);
-        code[tmp_pos..tmp_pos + 4].copy_from_slice(&ldr_w);
-
-        code.extend_from_slice(&asm::encode_cmp_w_reg(27, 26));
-        let bne3 = code.len();
-        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x54]);
-
-        let ldrb12_pos = code.len();
-        code.extend_from_slice(&asm::encode_nop());
-        let ldrb_12 = asm::encode_ldrb_imm(27, 22, 12);
-        code[ldrb12_pos..ldrb12_pos + 4].copy_from_slice(&ldrb_12);
-
-        code.extend_from_slice(&asm::encode_cmp_w_imm(27, b'=' as u32));
-        let bne4 = code.len();
-        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x54]);
-
-        // Found: parse decimal
-        code.extend_from_slice(&asm::encode_add_imm(22, 22, 13));
-        code.extend_from_slice(&asm::encode_movz(25, 10));
-
-        let parse_loop = code.len();
-
-        code.extend_from_slice(&asm::encode_ldrb_post_inc(27, 22));
-        code.extend_from_slice(&asm::encode_sub_w_imm(27, 27, b'0' as u32));
-        code.extend_from_slice(&asm::encode_cmp_w_imm(27, 10));
-
-        let bhs_pos = code.len();
-        code.extend_from_slice(&[0x82, 0x00, 0x00, 0x54]);
-
-        code.extend_from_slice(&asm::encode_mul(24, 24, 25));
-        code.extend_from_slice(&asm::encode_add_uxtw(24, 24, 27));
-
-        let bpl = code.len();
-        let bpl_delta = parse_loop as i64 - bpl as i64;
-        code.extend_from_slice(&asm::encode_b((bpl_delta / 4) as i32));
-
-        let parse_done = code.len();
-        asm::patch_b_cond(
-            &mut code,
-            bhs_pos,
-            (parse_done as i64 - bhs_pos as i64) as i32,
-            0x2,
-        );
-
-        let b_skip_notfound = code.len();
-        code.extend_from_slice(&asm::encode_b(0)); // placeholder: B .shm_attach
-
-        // ── .next_byte: advance scan pointer and loop ────────────────────
-        let next_byte = code.len();
-
-        asm::patch_b_cond(
-            &mut code,
-            bne1,
-            (next_byte as i64 - bne1 as i64) as i32,
-            0x1,
-        );
-        asm::patch_b_cond(
-            &mut code,
-            bne2,
-            (next_byte as i64 - bne2 as i64) as i32,
-            0x1,
-        );
-        asm::patch_b_cond(
-            &mut code,
-            bne3,
-            (next_byte as i64 - bne3 as i64) as i32,
-            0x1,
-        );
-        asm::patch_b_cond(
-            &mut code,
-            bne4,
-            (next_byte as i64 - bne4 as i64) as i32,
-            0x1,
-        );
-
-        code.extend_from_slice(&asm::encode_add_imm(22, 22, 1));
-        let slb = code.len();
-        let slb_delta = scan_loop as i64 - slb as i64;
-        code.extend_from_slice(&asm::encode_b((slb_delta / 4) as i32));
-
-        // ── .not_found: __AFL_SHM_ID not in environ — skip to epilogue ──
-        let not_found = code.len();
-        let b_so_epilogue_pos = code.len();
-        code.extend_from_slice(&asm::encode_b(0)); // placeholder: B .epilogue
-
-        // Patch B.HS .not_found (scan exhausted)
-        asm::patch_b_cond(
-            &mut code,
-            bge_notfound_pos,
-            (not_found as i64 - bge_notfound_pos as i64) as i32,
-            COND_HS,
-        );
-
-        // ── .shm_attach: x24 = shmid ────────────────────────────────────
-        let shm_attach = code.len();
-        let b_skip_delta = (shm_attach as i64 - b_skip_notfound as i64) as i32;
-        let enc = asm::encode_b(b_skip_delta / 4);
-        code[b_skip_notfound..b_skip_notfound + 4].copy_from_slice(&enc);
-
-        // ── SHM attach ────────────────────────────────────────────────────
-        code.extend_from_slice(&asm::encode_mov_reg(0, 24));
-        code.extend_from_slice(&asm::encode_movz(1, 0));
-        code.extend_from_slice(&asm::encode_movz(2, 0));
-        asm::emit_syscall(&mut code, SYS_SHMAT);
-
-        // Check for error: on AArch64 Linux, shmat returns -errno on failure.
-        // TBNZ x0, #63, .epilogue — skip if bit 63 set (negative = error)
-        let tbnz_so_shmat_err_pos = code.len();
-        code.extend_from_slice(&[0x00, 0x00, 0xF8, 0xB7]); // TBNZ x0, #63, placeholder
-
-        code.extend_from_slice(&asm::encode_mov_reg(19, 0)); // shm_ptr in x19
-
-        // ── Store shm_ptr at data_va ──────────────────────────────────────
-        // Compute data_va address (PC-relative, PIE-safe).
-        let adr_datava_pc2 = init_va + code.len() as u64;
-        asm::emit_adr_auto(&mut code, 20, adr_datava_pc2, data_va);
-
-        code.extend_from_slice(&asm::encode_str_reg(19, 20)); // STR x19, [x20] -- shm_ptr
-        code.extend_from_slice(&asm::encode_strh_zero(20, PREV_LOC_OFFSET as u32)); // clear prev_loc
+        // DT_INIT is called as a function (with BL): the frame saves x30 too.
+        emit_frame_enter(&mut a);
+        emit_shm_init(&mut a, data_va, epilogue, path)?;
 
         // ── Epilogue: chain to the original DT_INIT, restore registers, return ──
         // Every path comes here, with or without shared memory: the library has to
         // initialise itself whether or not a fuzzer is running it.
-        let so_epilogue = code.len();
-        // Patch B .epilogue from the not_found path
-        let b_soepi_delta = (so_epilogue as i64 - b_so_epilogue_pos as i64) / 4;
-        let enc_epi = asm::encode_b(b_soepi_delta as i32);
-        code[b_so_epilogue_pos..b_so_epilogue_pos + 4].copy_from_slice(&enc_epi);
-
-        // Patch TBNZ x0, #63, .epilogue from the shmat error check
-        let tbnz_so_delta = ((so_epilogue as i64 - tbnz_so_shmat_err_pos as i64) / 4) as u32;
-        let tbnz_so_word = 0xB7F80000u32 | ((tbnz_so_delta & 0x3FFF) << 5);
-        code[tbnz_so_shmat_err_pos..tbnz_so_shmat_err_pos + 4]
-            .copy_from_slice(&tbnz_so_word.to_le_bytes());
-
+        a.bind(epilogue);
         if let Some(dt_init_va) = dt_init {
-            let adr_dtinit_pc = init_va + code.len() as u64;
-            asm::emit_adr_auto(&mut code, 16, adr_dtinit_pc, dt_init_va);
-            code.extend_from_slice(&asm::encode_blr(16)); // BLR x16
+            a.adr_va(16, dt_init_va)?;
+            a.emit(asm::encode_blr(16));
         }
+        emit_frame_leave(&mut a);
+        a.emit(asm::encode_ret());
 
-        code.extend_from_slice(&asm::encode_ldp_offset(19, 20, 80));
-        code.extend_from_slice(&asm::encode_ldp_offset(21, 22, 64));
-        code.extend_from_slice(&asm::encode_ldp_offset(23, 24, 48));
-        code.extend_from_slice(&asm::encode_ldp_offset(25, 26, 32));
-        code.extend_from_slice(&asm::encode_ldp_offset(27, 28, 16));
-        code.extend_from_slice(&asm::encode_ldp_offset(29, 30, 0));
-
-        code.extend_from_slice(&asm::encode_add_sp_imm(96));
-        code.extend_from_slice(&asm::encode_add_sp_imm(4096));
-
-        code.extend_from_slice(&asm::encode_ret());
-
-        // ── Literal pool ─────────────────────────────────────────────────
-        while !code.len().is_multiple_of(8) {
-            code.extend_from_slice(&asm::encode_nop());
-        }
-
-        // Needle data values (loaded via LDR literal — constant data, not addresses)
-        let needle_a_lit_offset = code.len();
-        let needle_a: u64 = u64::from_le_bytes(*b"__AFL_SH");
-        code.extend_from_slice(&needle_a.to_le_bytes());
-
-        let needle_b_lit_offset = code.len();
-        let needle_b: u32 = u32::from_le_bytes(*b"M_ID");
-        code.extend_from_slice(&(needle_b as u64).to_le_bytes());
-
-        // String (addressed via ADR, not loaded via LDR)
-        let path_lit_offset = code.len();
-        code.extend_from_slice(b"/proc/self/environ\0");
-        while !code.len().is_multiple_of(4) {
-            code.push(0);
-        }
-
-        // ── Patch placeholder instructions ───────────────────────────────
-        // ADR x1 for path string (computes runtime address, PIE-safe)
-        asm::patch_adr(&mut code, adr_path_pos, path_lit_offset, 1);
-
-        // data_va and dt_init loaded directly via ADR (no patching needed)
-
-        // LDR literal for needle data values (these ARE data, not addresses)
-        asm::patch_ldr_literal(&mut code, needle_a_pos, init_va, needle_a_lit_offset, 25);
-        asm::patch_ldr_literal(&mut code, needle_b_pos, init_va, needle_b_lit_offset, 26);
+        a.bind(path);
+        a.bytes(ENVIRON_PATH);
+        a.align4();
 
         Ok(InitCode {
             va: init_va,
-            code,
+            code: a.finish()?,
             entry_va: init_va,
         })
     }
@@ -1128,6 +523,195 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         // NOP = D503201F
         &[0x1F, 0x20, 0x03, 0xD5]
     }
+}
+
+// ============================================================
+// Init code: the shared part of the executable and shared-object variants
+// ============================================================
+
+/// The file the shared-memory identifier is read from.
+const ENVIRON_PATH: &[u8] = b"/proc/self/environ\0";
+
+/// "__AFL_SH" and "M_ID": with "=" they make up the 13-byte prefix of the variable.
+const NEEDLE_A: u64 = u64::from_le_bytes(*b"__AFL_SH");
+const NEEDLE_B: u32 = u32::from_le_bytes(*b"M_ID");
+
+/// The init code's stack frame: the callee-saved registers, then the buffer the environment
+/// is read into, then a few spare bytes for the sentinel behind the data.
+const FRAME_REGS: u32 = 96;
+const BUF_SIZE: u32 = 4096;
+const BUF_SPARE: u32 = 16;
+
+/// Allocate the frame and save x19-x30 (x19-x28 are used by [`emit_shm_init`]).
+fn emit_frame_enter(a: &mut Asm) {
+    // SUB's immediate holds 12 bits (optionally shifted by 12).
+    a.emit(asm::encode_sub_sp_imm(BUF_SIZE));
+    a.emit(asm::encode_sub_sp_imm(FRAME_REGS + BUF_SPARE));
+    a.emit(asm::encode_stp_offset(29, 30, 0));
+    a.emit(asm::encode_stp_offset(27, 28, 16));
+    a.emit(asm::encode_stp_offset(25, 26, 32));
+    a.emit(asm::encode_stp_offset(23, 24, 48));
+    a.emit(asm::encode_stp_offset(21, 22, 64));
+    a.emit(asm::encode_stp_offset(19, 20, 80));
+}
+
+/// Restore x19-x30 and free the frame.
+fn emit_frame_leave(a: &mut Asm) {
+    a.emit(asm::encode_ldp_offset(19, 20, 80));
+    a.emit(asm::encode_ldp_offset(21, 22, 64));
+    a.emit(asm::encode_ldp_offset(23, 24, 48));
+    a.emit(asm::encode_ldp_offset(25, 26, 32));
+    a.emit(asm::encode_ldp_offset(27, 28, 16));
+    a.emit(asm::encode_ldp_offset(29, 30, 0));
+    a.emit(asm::encode_add_sp_imm(FRAME_REGS + BUF_SPARE));
+    a.emit(asm::encode_add_sp_imm(BUF_SIZE));
+}
+
+/// Find `__AFL_SHM_ID=<decimal>` in `/proc/self/environ`, attach the segment it names and
+/// store the pointer (and a cleared prev_loc) at `data_va`. On any failure, or when there is
+/// no such variable, branch to `epilogue` with nothing attached. Otherwise fall through
+/// with x19 = the pointer and x20 = `data_va`.
+///
+/// The environment is read in chunks into the buffer above the saved registers (see
+/// [`emit_frame_enter`]), however large it is and however the kernel splits it:
+///
+/// * A position is only judged when the bytes it needs are there: the 13-byte prefix, up to
+///   ten digits and the byte that ends them (24 bytes). Closer to the end of the data, the
+///   undecided tail is moved to the start of the buffer and the next read continues behind
+///   it. At the end of the file the prefix alone is what a match needs.
+/// * A zero byte behind the data ends the digits where the data ends, and keeps what an
+///   earlier use of the stack left in the buffer out of the comparison.
+///
+/// Registers: x19 fd, x20 bytes needed per position, x21 buffer, x22 scan pointer, x23 end
+/// of the data, x24 the identifier, x25/x26 the needle, x27 temporary, x28 bytes carried over
+/// to the front of the buffer; x0-x3, x8-x10 for system calls and copying. The string at
+/// `path` is the file name.
+fn emit_shm_init(a: &mut Asm, data_va: u64, epilogue: Label, path: Label) -> Result<()> {
+    let read_loop = a.label();
+    let have_data = a.label();
+    let scan_loop = a.label();
+    let advance = a.label();
+    let parse = a.label();
+    let parse_done = a.label();
+    let tail = a.label();
+    let copy = a.label();
+    let close_fd = a.label();
+    let found = a.label();
+
+    // ── Open /proc/self/environ ──────────────────────────────────────────
+    // openat(AT_FDCWD, path, O_RDONLY, 0). Without it (no /proc) there is nothing to do.
+    a.adr(1, path);
+    a.mov32(0, AT_FDCWD_U32);
+    a.emit(asm::encode_movz(2, 0));
+    a.emit(asm::encode_movz(3, 0));
+    a.syscall(SYS_OPENAT);
+    a.tbnz(0, 63, epilogue);
+    a.emit(asm::encode_mov_reg(19, 0));
+
+    a.mov64(25, NEEDLE_A);
+    a.mov32(26, NEEDLE_B);
+    a.emit(asm::encode_add_imm(21, 31 /*sp*/, FRAME_REGS));
+    a.emit(asm::encode_movz(28, 0));
+
+    // ── Read a chunk behind the carried bytes ─────────────────────────────
+    // read(fd, buf + carry, BUF_SIZE - carry)
+    a.bind(read_loop);
+    a.emit(asm::encode_mov_reg(0, 19));
+    a.emit(asm::encode_add_reg(1, 21, 28));
+    a.mov32(2, BUF_SIZE);
+    a.emit(asm::encode_sub_reg(2, 2, 28));
+    a.syscall(SYS_READ);
+    a.tbnz(0, 63, close_fd);
+
+    // x20 = what a position needs to be judged; at the end of the file (read returned 0)
+    // nothing can follow, so the prefix is enough.
+    a.emit(asm::encode_movz(20, 24));
+    a.cbnz_w(0, have_data);
+    a.emit(asm::encode_movz(20, 13));
+    a.bind(have_data);
+    // x23 = end of the data = buf + carry + n; a zero byte behind it
+    a.emit(asm::encode_add_reg(23, 21, 28));
+    a.emit(asm::encode_add_reg(23, 23, 0));
+    a.emit(asm::encode_strb_imm(31, 23, 0));
+    a.emit(asm::encode_mov_reg(22, 21));
+
+    // ── Scan ─────────────────────────────────────────────────────────────
+    a.bind(scan_loop);
+    // Not enough data left behind this position to decide: the tail.
+    a.emit(asm::encode_add_reg(9, 22, 20));
+    a.emit(asm::encode_cmp_reg(9, 23));
+    a.b_cond(COND_HI, tail);
+    a.emit(asm::encode_ldr_reg(27, 22)); // "__AFL_SH"?
+    a.emit(asm::encode_cmp_reg(27, 25));
+    a.b_cond(COND_NE, advance);
+    a.emit(asm::encode_ldr_w_imm(27, 22, 8)); // "M_ID"?
+    a.emit(asm::encode_cmp_w_reg(27, 26));
+    a.b_cond(COND_NE, advance);
+    a.emit(asm::encode_ldrb_imm(27, 22, 12)); // '='?
+    a.emit(asm::encode_cmp_w_imm(27, u32::from(b'=')));
+    a.b_cond(COND_NE, advance);
+
+    // Found the prefix: parse the decimal behind it into x24 (x25 = 10, the needle is done).
+    a.emit(asm::encode_add_imm(22, 22, 13));
+    a.emit(asm::encode_movz(24, 0));
+    a.emit(asm::encode_movz(25, 10));
+    a.bind(parse);
+    a.emit(asm::encode_ldrb_post_inc(27, 22));
+    a.emit(asm::encode_sub_w_imm(27, 27, u32::from(b'0')));
+    a.emit(asm::encode_cmp_w_imm(27, 10));
+    a.b_cond(COND_HS, parse_done); // not a digit (unsigned >= 10)
+    a.emit(asm::encode_mul(24, 24, 25));
+    a.emit(asm::encode_add_uxtw(24, 24, 27));
+    a.b(parse);
+    a.bind(parse_done);
+    a.b(found);
+
+    a.bind(advance);
+    a.emit(asm::encode_add_imm(22, 22, 1));
+    a.b(scan_loop);
+
+    // ── The undecided tail [x22, x23) ─────────────────────────────────────
+    a.bind(tail);
+    // At the end of the file there is nothing more to come.
+    a.emit(asm::encode_cmp_imm(20, 13));
+    a.b_cond(COND_EQ, close_fd);
+    // Move it to the start of the buffer (forwards: the source is the higher one) and read
+    // on behind it. It is shorter than 24 bytes, so every round makes progress.
+    a.emit(asm::encode_sub_reg(28, 23, 22));
+    a.emit(asm::encode_mov_reg(9, 21));
+    a.emit(asm::encode_mov_reg(10, 28));
+    a.bind(copy);
+    a.cbz(10, read_loop);
+    a.emit(asm::encode_ldrb_post_inc(27, 22));
+    a.emit(asm::encode_strb_post_inc(27, 9));
+    a.emit(asm::encode_sub_imm(10, 10, 1));
+    a.b(copy);
+
+    // ── End of the file, a read error, or no variable ─────────────────────
+    a.bind(close_fd);
+    a.emit(asm::encode_mov_reg(0, 19));
+    a.syscall(SYS_CLOSE);
+    a.b(epilogue);
+
+    // ── Found: close the file, attach the segment ─────────────────────────
+    a.bind(found);
+    a.emit(asm::encode_mov_reg(0, 19));
+    a.syscall(SYS_CLOSE);
+    // shmat(shmid, NULL, 0); SYS_shmat = 196 on ARM64. An error is a negative result
+    // (-errno), which must not be stored as the pointer: the trampolines only test for 0.
+    a.emit(asm::encode_mov_reg(0, 24));
+    a.emit(asm::encode_movz(1, 0));
+    a.emit(asm::encode_movz(2, 0));
+    a.syscall(SYS_SHMAT);
+    a.tbnz(0, 63, epilogue);
+    a.emit(asm::encode_mov_reg(19, 0));
+
+    // ── Store shm_ptr at data_va and clear prev_loc ───────────────────────
+    // (PC-relative, so it is PIE-safe)
+    a.adr_va(20, data_va)?;
+    a.emit(asm::encode_str_reg(19, 20));
+    a.emit(asm::encode_strh_zero(20, PREV_LOC_OFFSET as u32));
+    Ok(())
 }
 
 // ============================================================

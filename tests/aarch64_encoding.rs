@@ -39,18 +39,21 @@ fn init_codes() -> Vec<(&'static str, Vec<Insn>)> {
 }
 
 #[test]
-fn environ_scan_ends_at_the_end_of_the_data() {
+fn environ_scan_judges_a_position_only_when_enough_data_follows() {
     for (name, insns) in init_codes() {
-        // The bounds check of the scan loop: compare the scan pointer with the end.
+        // The bounds check of the scan loop: x9 = position + bytes needed, compared with
+        // the end of the data. Behind the end there is stale buffer content, so the
+        // position is judged only when it fits (`b.hi` leaves for the tail when it does
+        // not); a `b.gt` here (the original slip: the code said GE, the encoding was GT)
+        // or a `b.hs` would be off by one.
         let at = insns
             .iter()
-            .position(|i| i.text() == "cmp x22, x23")
+            .position(|i| i.text() == "cmp x9, x23")
             .unwrap_or_else(|| panic!("{name}: no bounds check in the scan loop"));
-        let cond = insns[at + 1].mnemonic.clone();
-        assert!(
-            cond == "b.hs" || cond == "b.ge",
-            "{name}: the scan loop must stop when the pointer reaches the end, not one byte \
-             later (found `{}`)",
+        assert_eq!(
+            insns[at + 1].mnemonic,
+            "b.hi",
+            "{name}: wrong branch after the bounds check (`{}`)",
             insns[at + 1].text()
         );
     }
