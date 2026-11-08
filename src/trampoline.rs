@@ -44,6 +44,28 @@ pub const PERSISTENT_DATA_SIZE: u64 = PD_SAVE_XMM + 8 * 16;
 /// Offset within the data area for prev_loc (2-byte value, 8-byte aligned slot).
 pub const PREV_LOC_OFFSET: u64 = 8;
 
+/// The strings afl-fuzz searches a binary for (each with its terminating NUL) to learn what
+/// it is dealing with, the way it does for the output of its own compilers:
+///
+/// * `__AFL_SHM_ID` marks an instrumented binary. Without it afl-fuzz stops with "No
+///   instrumentation detected" unless `AFL_SKIP_BIN_CHECK=1` is set. The init code reads
+///   the variable by comparing immediates, so the string does not occur in it anywhere.
+/// * `##SIG_AFL_PERSISTENT##` marks a persistent-mode binary.
+/// * `##SIG_AFL_DEFER_FORKSRV##` marks a deferred forkserver.
+pub fn afl_markers(coverage: bool, persistent: bool, deferred: bool) -> Vec<u8> {
+    let mut markers = Vec::new();
+    if coverage {
+        markers.extend_from_slice(b"__AFL_SHM_ID\0");
+    }
+    if persistent {
+        markers.extend_from_slice(b"##SIG_AFL_PERSISTENT##\0");
+    }
+    if deferred {
+        markers.extend_from_slice(b"##SIG_AFL_DEFER_FORKSRV##\0");
+    }
+    markers
+}
+
 /// Generated trampoline for a single basic block.
 #[derive(Debug)]
 pub struct Trampoline {
@@ -2790,6 +2812,25 @@ mod tests {
                 "the active flag is never read"
             );
         }
+    }
+
+    #[test]
+    fn afl_markers_contain_exactly_the_requested_strings_with_their_nul() {
+        assert!(afl_markers(false, false, false).is_empty());
+        assert_eq!(afl_markers(true, false, false), b"__AFL_SHM_ID\0");
+        let all = afl_markers(true, true, true);
+        for needle in [
+            &b"__AFL_SHM_ID\0"[..],
+            b"##SIG_AFL_PERSISTENT##\0",
+            b"##SIG_AFL_DEFER_FORKSRV##\0",
+        ] {
+            assert!(all.windows(needle.len()).any(|w| w == needle));
+        }
+        assert!(
+            !afl_markers(true, true, false)
+                .windows(b"DEFER".len())
+                .any(|w| w == b"DEFER")
+        );
     }
 
     #[test]

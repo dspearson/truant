@@ -519,6 +519,20 @@ pub fn patch(
         }
     }
 
+    // --- Strings that tell afl-fuzz what this binary is ---
+    let afl_markers = trampoline::afl_markers(
+        !no_coverage,
+        effective_persistent_addr.is_some(),
+        defer && effective_persistent_addr.is_some(),
+    );
+    let afl_markers_va = if afl_markers.is_empty() {
+        None
+    } else {
+        let va = current_va;
+        current_va += afl_markers.len() as u64;
+        Some(va)
+    };
+
     // --- Where the PT_LOAD entry for the new segment goes ---
     let phdr_strategy = choose_phdr_strategy(ctx, data.len() as u64);
     // If the table has to move, its new home is the end of the new segment.
@@ -608,6 +622,12 @@ pub fn patch(
             .expect("wrappers map should not be empty");
         let offset = (base - segment_va) as usize;
         segment_data[offset..offset + hsw.code.len()].copy_from_slice(&hsw.code);
+    }
+
+    // Strings for afl-fuzz
+    if let Some(va) = afl_markers_va {
+        let offset = (va - segment_va) as usize;
+        segment_data[offset..offset + afl_markers.len()].copy_from_slice(&afl_markers);
     }
 
     // Shellcode blobs
