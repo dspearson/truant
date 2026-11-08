@@ -160,8 +160,9 @@ pub fn generate_return_hook_trampolines(
     // 1. Allocate RegContext
     ret_code.extend_from_slice(&asm::encode_sub_sp_imm(REG_CONTEXT_SIZE));
 
-    // 2. Save all registers
-    emit_save_regs(&mut ret_code, hook.target_va);
+    // 2. Save all registers. The context records the stack pointer the hooked function
+    // returned with, which is above the 64 bytes of d0-d7 saved in step 0.
+    emit_save_regs(&mut ret_code, hook.target_va, 64);
     emit_save_neon(&mut ret_code);
 
     // 2a. Toggle check (if present).
@@ -242,6 +243,16 @@ pub fn generate_chained_hook_trampoline(
 ) -> Result<Trampoline> {
     let hook0 = hooks[0];
     let mode = hook0.mode;
+    if mode == HookMode::Replace && hooks.len() > 1 {
+        // Each replace handler stands in for the function; the chain would run them one
+        // after the other and return to the caller, so no handler's result would be the
+        // function's result.
+        anyhow::bail!(
+            "{} replace hooks at 0x{:x}: a function can be replaced by only one hook",
+            hooks.len(),
+            hook0.target_va,
+        );
+    }
     let return_va = hook0.target_va + hook0.displaced_len as u64;
     let mut code = Vec::with_capacity(512);
 
@@ -262,7 +273,7 @@ pub fn generate_chained_hook_trampoline(
     code.extend_from_slice(&asm::encode_sub_sp_imm(REG_CONTEXT_SIZE));
 
     // 2. Save all registers
-    emit_save_regs(&mut code, hook0.target_va);
+    emit_save_regs(&mut code, hook0.target_va, 0);
     emit_save_neon(&mut code);
 
     // For replace mode, ADR x1 to original stub (fixup later).
@@ -424,9 +435,13 @@ const OFF_NZCV: u32 = 264;
 /// Saves x0-x30, sp (computed original), pc (target_va), nzcv into
 /// RegContext at [sp]. Caller must have already allocated REG_CONTEXT_SIZE.
 ///
+/// `below_original_sp` is how many more bytes than the RegContext the trampoline has
+/// allocated since the code it interrupted had its stack pointer (zero for a trampoline that
+/// starts with the RegContext; 64 for the return trampoline, which saves d0-d7 first).
+///
 /// Uses x16 (IP0) as scratch — ABI-reserved for linker veneers/trampolines,
 /// safe to clobber in trampoline context.
-fn emit_save_regs(code: &mut Vec<u8>, target_va: u64) {
+fn emit_save_regs(code: &mut Vec<u8>, target_va: u64, below_original_sp: u32) {
     // Save x0-x29 as pairs: STP x0,x1,[sp,#0]; STP x2,x3,[sp,#16]; ... STP x28,x29,[sp,#224]
     for i in (0u32..30).step_by(2) {
         code.extend_from_slice(&asm::encode_stp_offset(i, i + 1, (i * 8) as i32));
@@ -435,9 +450,13 @@ fn emit_save_regs(code: &mut Vec<u8>, target_va: u64) {
     // Save x30 (LR): STR x30, [sp, #240]
     code.extend_from_slice(&asm::encode_str_sp_imm(30, 240));
 
-    // Compute and save original SP: original_sp = current_sp + REG_CONTEXT_SIZE
-    // ADD x16, sp, #REG_CONTEXT_SIZE
-    code.extend_from_slice(&asm::encode_add_from_sp(16, REG_CONTEXT_SIZE));
+    // Compute and save original SP: original_sp = current_sp + REG_CONTEXT_SIZE (+ whatever
+    // else the trampoline allocated before the context)
+    // ADD x16, sp, #(REG_CONTEXT_SIZE + below_original_sp)
+    code.extend_from_slice(&asm::encode_add_from_sp(
+        16,
+        REG_CONTEXT_SIZE + below_original_sp,
+    ));
     // STR x16, [sp, #248]
     code.extend_from_slice(&asm::encode_str_sp_imm(16, OFF_SP));
 
@@ -639,7 +658,13 @@ fn emit_condition_check_aarch64(code: &mut Vec<u8>, condition: &HookCondition) -
     // (RegContext sits above the NEON save area on the stack)
     code.extend_from_slice(&asm::encode_ldr_sp_imm(9, NEON_SAVE_SIZE + reg_offset));
 
-    if condition.op == CondOp::BitSet || condition.op == CondOp::BitClear {
+    if condition.op == CondOp::BitSet {
+        // All bits of the mask set: no bit of the mask may be missing from the register,
+        // mask & ~reg == 0. BICS xzr, x10, x9 computes x10 & ~x9 and sets Z if it is zero.
+        asm::emit_mov64(code, 10, condition.value);
+        code.extend_from_slice(&0xEA29_015Fu32.to_le_bytes());
+    } else if condition.op == CondOp::BitClear {
+        // All bits of the mask clear: reg & mask == 0.
         // Load mask into x10, then TST x9, x10 (= ANDS xzr, x9, x10)
         asm::emit_mov64(code, 10, condition.value);
         // TST x9, x10 (= ANDS xzr, x9, x10)
@@ -664,8 +689,8 @@ fn emit_condition_check_aarch64(code: &mut Vec<u8>, condition: &HookCondition) -
         CondOp::Gte => 3,      // B.CC/LO — skip if carry clear (unsigned <)
         CondOp::Lt => 2,       // B.CS/HS — skip if carry set (unsigned >=)
         CondOp::Lte => 8,      // B.HI — skip if higher (unsigned >)
-        CondOp::BitSet => 0,   // B.EQ — skip if zero (bits not set)
-        CondOp::BitClear => 1, // B.NE — skip if nonzero (bits are set)
+        CondOp::BitSet => 1,   // B.NE — skip if a bit of the mask is missing
+        CondOp::BitClear => 1, // B.NE — skip if a bit of the mask is set
     };
 
     let fixup_pos = code.len();
@@ -772,7 +797,7 @@ pub fn generate_mixed_chain_trampoline_aarch64(
     code.extend_from_slice(&asm::encode_sub_sp_imm(REG_CONTEXT_SIZE));
 
     // 2. Save all registers
-    emit_save_regs(&mut code, hook0.target_va);
+    emit_save_regs(&mut code, hook0.target_va, 0);
     emit_save_neon(&mut code);
 
     // 3. Call pre hooks
@@ -830,7 +855,7 @@ pub fn generate_mixed_chain_trampoline_aarch64(
     code.extend_from_slice(&asm::encode_sub_sp_imm(REG_CONTEXT_SIZE));
 
     // 7. Save all registers
-    emit_save_regs(&mut code, hook0.target_va);
+    emit_save_regs(&mut code, hook0.target_va, 0);
     emit_save_neon(&mut code);
 
     // 8. Call post hooks
@@ -916,7 +941,7 @@ fn generate_pre_hook(
     code.extend_from_slice(&asm::encode_sub_sp_imm(REG_CONTEXT_SIZE));
 
     // 2. Save all registers
-    emit_save_regs(&mut code, hook.target_va);
+    emit_save_regs(&mut code, hook.target_va, 0);
     emit_save_neon(&mut code);
 
     // 2a. Toggle check (if present).
@@ -1025,7 +1050,7 @@ fn generate_post_hook(
     code.extend_from_slice(&asm::encode_sub_sp_imm(REG_CONTEXT_SIZE));
 
     // 3. Save all registers
-    emit_save_regs(&mut code, hook.target_va);
+    emit_save_regs(&mut code, hook.target_va, 0);
     emit_save_neon(&mut code);
 
     // 3a. Toggle check (if present).
@@ -1108,7 +1133,7 @@ fn generate_replace_hook(
     code.extend_from_slice(&asm::encode_sub_sp_imm(REG_CONTEXT_SIZE));
 
     // 2. Save all registers
-    emit_save_regs(&mut code, hook.target_va);
+    emit_save_regs(&mut code, hook.target_va, 0);
     emit_save_neon(&mut code);
 
     // 2a. Toggle check (if present) — skip to fallback path when toggle is 0.
