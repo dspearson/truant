@@ -35,7 +35,7 @@ Requires Rust 1.88 or newer (edition 2024; the code uses let-chains, which stabi
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `aarch64` | Yes | ARM64 support (ELF + Mach-O). Adds `capstone` dependency. |
-| `coverage` | Yes | AFL-compatible coverage, forkserver, persistent mode, heap/sidecar sanitisers. |
+| `coverage` | Yes | AFL-compatible coverage, forkserver, persistent mode, heap/sidecar sanitisers. Without it, `--sidecar-san` and `--heap-san` (except for a static ELF) are rejected with an error. |
 
 Build without coverage (hooks-only, smaller binary):
 
@@ -87,7 +87,9 @@ cat > hooks.toml << 'EOF'
 [[hook]]
 target = "0x401234"
 mode = "replace"
-shellcode = [0x48, 0xC7, 0xC0, 0x2A, 0x00, 0x00, 0x00, 0xC3]  # mov rax, 42; ret
+# mov qword [rdi], 42; ret -- rdi points at the saved registers; slot 0 is rax, which becomes
+# the return value of the replaced function
+shellcode = [0x48, 0xC7, 0x07, 0x2A, 0x00, 0x00, 0x00, 0xC3]
 EOF
 
 truant /usr/bin/target -o target_hooked --hooks hooks.toml --no-coverage
@@ -142,7 +144,7 @@ void my_post_handler(uint64_t *regs) {
 |------|-------------|
 | `pre` | Call handler before the original function. Handler receives `&RegContext`. |
 | `post` | Call handler after the displaced instructions execute. |
-| `replace` | Replace the function entirely. Handler receives `(&RegContext, original_func_ptr)`. |
+| `replace` | Replace the function entirely. Handler receives `(&RegContext, original_func_ptr)`. What the handler leaves in the saved `rax` (x0 on AArch64) is the function's return value; the handler's own return value is ignored. |
 | `return` | Call handler when the function returns (intercepts RET). |
 
 ## Hook specification format
@@ -199,8 +201,9 @@ Truant can add AFL-compatible coverage instrumentation for fuzzing:
 ```sh
 # Coverage rewrite (includes forkserver by default)
 truant target_binary -o target_instrumented
+afl-fuzz -i corpus -o findings -- ./target_instrumented
 
-# Persistent mode (faster — reuses process across inputs)
+# Persistent mode (faster -- reuses the process across inputs)
 truant target_binary -o target_instrumented \
   --persistent-addr 0x401234 \
   --persistent-count 10000
@@ -210,6 +213,40 @@ truant target_binary -o target_instrumented \
   --persistent-addr 0x401234
   # (deferred by default when persistent-addr is set)
 ```
+
+The output carries the strings afl-fuzz searches for (`__AFL_SHM_ID`, and in persistent mode
+`##SIG_AFL_PERSISTENT##` and `##SIG_AFL_DEFER_FORKSRV##`), so it is accepted without
+`AFL_SKIP_BIN_CHECK=1`. `truant --validate` rewrites to a temporary file, runs it once and reports
+the number of edges seen.
+
+How persistent mode behaves:
+
+- `--persistent-addr` names the function that is run in a loop, by the address of its first
+  instruction (the first five or more bytes are overwritten, so nothing else may branch into them;
+  truant checks this). `--persistent-count` (1 to 4294967295, default 1000) is the number of
+  executions served by one process. Registers, `xmm0`-`xmm7` and `MXCSR` are restored for every
+  iteration, the previous-location state is reset for every iteration, the coverage bitmap is
+  cleared when the loop is first entered (as afl-fuzz's own `__AFL_LOOP` does), and after the last
+  iteration the process exits and the forkserver starts a new one.
+- It only loops while a fuzzer is driving it. Run by hand, under `--validate` or under `afl-showmap`,
+  the function runs once and the program carries on as normal.
+- `--no-defer` puts the forkserver at the entry point instead of at the persistent address, and
+  `--no-forkserver` leaves it out (persistent mode then cannot loop, so the function simply runs once).
+- When the fuzzer closes the control pipe the forkserver exits (and kills a child that is parked
+  between iterations); it does not run the program itself.
+
+Things to know:
+
+- Run truant on the original binary with every option you want at once. The output of a rewrite
+  cannot be rewritten again (the second analysis does not see the code reached from the first one's
+  trampolines), and truant refuses it with an error.
+- An ELF without a spare program header entry has its program header table moved into the new
+  segment. Such a binary needs Linux 5.18 or later to run (earlier kernels pass the loader a wrong
+  address for the table); truant warns when it does this.
+- Some basic blocks are skipped on purpose: a block whose patched bytes would contain a `call` that
+  is not the last instruction of the window, and, in a function with an indirect jump whose targets
+  cannot be worked out, any block whose first instruction is shorter than the 5-byte jump (a patch
+  that covers several instructions could swallow a jump target). The skipped count is reported.
 
 ### Heap sanitiser
 
@@ -324,20 +361,27 @@ src/
 
 ```sh
 cargo build              # debug build
-cargo test -- --test-threads=1   # 431+ tests across 6 test suites
+cargo test -- --test-threads=1   # everything; takes about six minutes
 cargo build --release    # optimised build
 ```
 
 ### Test suites
 
-| Suite | Tests | What it covers |
-|-------|-------|----------------|
-| Unit tests (`--lib`) | 308 | Trampoline codegen, hook resolution, parsing, PC-relative relocation, format detection, PE import injection, binary patching |
-| `feature_parity` | 47 | Code generator parity across x86_64/AArch64, ELF/Mach-O |
-| `hook_e2e` | 20 | Live hook verification: pre/post/replace/return/conditional/toggle/chained/library |
-| `hook_unit` | 13 | Hook modes, coverage exclusion, symbol resolution |
-| `corpus_e2e` | 11 | 24 binary shapes x 7 hook types (~170 combos), multiple optimisation levels |
-| `pe_e2e` | 32 | PE32/PE64 structural validation, headers, entry points, hooks, heap/sidecar sanitiser, auto-strip, DLL .reloc |
+| Suite | What it covers |
+|-------|----------------|
+| Unit tests (`--lib`) | Trampoline codegen, hook resolution, parsing, PC-relative relocation, format detection, PE import injection, binary patching, the block builder and patch-plan logic |
+| `feature_parity` | Code generator parity across x86_64/AArch64, ELF/Mach-O |
+| `hook_e2e`, `hook_unit` | Live hook verification (pre/post/replace/return/conditional/toggle/chained/library), modes, symbol resolution |
+| `corpus_e2e` | 24 binary shapes x 7 hook types (~170 combos), multiple optimisation levels, rewrites of system binaries |
+| `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, hooks combined with coverage and persistent mode |
+| `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output, binaries without a `PT_NOTE`, rewriting an already rewritten binary, command-line behaviour |
+| `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++ |
+| `heap_san_inline_e2e` | The inline heap sanitiser of static binaries |
+| `pe_e2e` | PE32/PE64 structural validation, headers, entry points, hooks, heap/sidecar sanitiser, auto-strip, DLL .reloc |
+
+Tests that need a tool that is not installed (g++, musl-gcc, MinGW, Wine, AFL++, a Rust compiler)
+print `SKIP` and pass. The AFL++ campaign that looks for a planted crash (about a minute) and the
+Wine runtime tests are `#[ignore]`d: run them with `cargo test -- --ignored`.
 
 ### CI matrix
 

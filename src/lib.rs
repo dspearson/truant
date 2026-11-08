@@ -77,8 +77,11 @@ pub struct RewriteConfig {
     /// Target runs all init code (dlopen, etc.) before forking — forked children
     /// inherit loaded libraries with zero re-init overhead.
     pub defer: bool,
-    /// Post-rewrite validation: run binary with a trivial input, check edge count > 50.
-    /// When true, output is NOT written; only validation result is returned.
+    /// Ask for post-rewrite validation: run the rewritten binary once on a trivial input and
+    /// require that it recorded at least one coverage edge (edge count > 0) and was not killed
+    /// by a signal. The command-line tool calls [`validate`] when this is set and writes no
+    /// output file; [`rewrite`] itself ignores the field, and [`validate`] works whatever it
+    /// says.
     #[cfg(feature = "coverage")]
     pub validate: bool,
     /// Restrict coverage instrumentation to functions matching these module name substrings.
