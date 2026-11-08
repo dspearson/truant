@@ -139,30 +139,32 @@ fn red_zone_size(windows_abi: bool) -> i32 {
     if windows_abi { RED_ZONE_NONE } else { RED_ZONE }
 }
 
-/// Relocate displaced instructions from `orig_ip` to `new_ip`.
+/// Relocate displaced instructions from `orig_ip` to `new_ip`, for trampolines where
+/// only a jump back to the original code follows them.
+///
+/// A trailing `call` is rewritten so the callee returns into the original code rather
+/// than into the trampoline (see [`crate::x86_reloc`]).
 fn relocate_instructions(bytes: &[u8], orig_ip: u64, new_ip: u64) -> Result<Vec<u8>> {
-    use iced_x86::{BlockEncoder, BlockEncoderOptions, Decoder, DecoderOptions, InstructionBlock};
+    crate::x86_reloc::relocate_displaced(
+        bytes,
+        orig_ip,
+        new_ip,
+        64,
+        crate::x86_reloc::CallPolicy::Transform,
+    )
+}
 
-    let mut decoder = Decoder::with_ip(64, bytes, orig_ip, DecoderOptions::NONE);
-    let mut instructions = Vec::new();
-
-    while decoder.can_decode() {
-        let instr = decoder.decode();
-        if instr.is_invalid() {
-            break;
-        }
-        instructions.push(instr);
-    }
-
-    if instructions.is_empty() {
-        anyhow::bail!("no valid instructions to relocate");
-    }
-
-    let block = InstructionBlock::new(&instructions, new_ip);
-    let result = BlockEncoder::encode(64, block, BlockEncoderOptions::NONE)
-        .context("iced-x86 BlockEncoder failed")?;
-
-    Ok(result.code_buffer)
+/// As [`relocate_instructions`], for trampolines that run more code (a post-hook
+/// handler) after the displaced instructions. A `call` there is an error, because a
+/// rewritten call never returns to the trampoline.
+fn relocate_instructions_then_continue(bytes: &[u8], orig_ip: u64, new_ip: u64) -> Result<Vec<u8>> {
+    crate::x86_reloc::relocate_displaced(
+        bytes,
+        orig_ip,
+        new_ip,
+        64,
+        crate::x86_reloc::CallPolicy::Reject,
+    )
 }
 
 /// Generate a hook trampoline for the given resolved hook.
@@ -433,9 +435,12 @@ fn generate_x86_64_chained_hook_trampoline(
     // For post mode, displaced instructions come first.
     if mode == HookMode::Post {
         let displaced_va = trampoline_va + code.len() as u64;
-        let relocated =
-            relocate_instructions(&hook0.displaced_bytes, hook0.target_va, displaced_va)
-                .context("failed to relocate displaced instructions for chained hook")?;
+        let relocated = relocate_instructions_then_continue(
+            &hook0.displaced_bytes,
+            hook0.target_va,
+            displaced_va,
+        )
+        .context("failed to relocate displaced instructions for chained hook")?;
         code.extend_from_slice(&relocated);
     }
 
@@ -667,8 +672,9 @@ fn generate_x86_64_mixed_chain_trampoline(
 
     // === Displaced instructions ===
     let displaced_va = trampoline_va + code.len() as u64;
-    let relocated = relocate_instructions(&hook0.displaced_bytes, hook0.target_va, displaced_va)
-        .context("failed to relocate displaced instructions for mixed chain hook")?;
+    let relocated =
+        relocate_instructions_then_continue(&hook0.displaced_bytes, hook0.target_va, displaced_va)
+            .context("failed to relocate displaced instructions for mixed chain hook")?;
     code.extend_from_slice(&relocated);
 
     // === Post hooks ===
@@ -1271,13 +1277,14 @@ fn generate_post_hook_trampoline(
 
     // 1. Execute relocated displaced instructions FIRST
     let displaced_va = trampoline_va + code.len() as u64;
-    let relocated = relocate_instructions(&hook.displaced_bytes, hook.target_va, displaced_va)
-        .with_context(|| {
-            format!(
-                "failed to relocate displaced instructions for hook at 0x{:x}",
-                hook.target_va,
-            )
-        })?;
+    let relocated =
+        relocate_instructions_then_continue(&hook.displaced_bytes, hook.target_va, displaced_va)
+            .with_context(|| {
+                format!(
+                    "failed to relocate displaced instructions for hook at 0x{:x}",
+                    hook.target_va,
+                )
+            })?;
     code.extend_from_slice(&relocated);
 
     // 2. Skip red zone
@@ -1701,30 +1708,30 @@ fn generate_return_hook_trampolines_x86_64(
 // PE32 (32-bit x86) hook trampoline generation
 // ===========================================================================
 
-/// Relocate displaced instructions from `orig_ip` to `new_ip` using 32-bit decoding.
+/// 32-bit counterpart of [`relocate_instructions`].
 fn relocate_instructions_pe32(bytes: &[u8], orig_ip: u64, new_ip: u64) -> Result<Vec<u8>> {
-    use iced_x86::{BlockEncoder, BlockEncoderOptions, Decoder, DecoderOptions, InstructionBlock};
+    crate::x86_reloc::relocate_displaced(
+        bytes,
+        orig_ip,
+        new_ip,
+        32,
+        crate::x86_reloc::CallPolicy::Transform,
+    )
+}
 
-    let mut decoder = Decoder::with_ip(32, bytes, orig_ip, DecoderOptions::NONE);
-    let mut instructions = Vec::new();
-
-    while decoder.can_decode() {
-        let instr = decoder.decode();
-        if instr.is_invalid() {
-            break;
-        }
-        instructions.push(instr);
-    }
-
-    if instructions.is_empty() {
-        anyhow::bail!("no valid 32-bit instructions to relocate");
-    }
-
-    let block = InstructionBlock::new(&instructions, new_ip);
-    let result = BlockEncoder::encode(32, block, BlockEncoderOptions::NONE)
-        .context("iced-x86 BlockEncoder failed (32-bit)")?;
-
-    Ok(result.code_buffer)
+/// 32-bit counterpart of [`relocate_instructions_then_continue`].
+fn relocate_instructions_pe32_then_continue(
+    bytes: &[u8],
+    orig_ip: u64,
+    new_ip: u64,
+) -> Result<Vec<u8>> {
+    crate::x86_reloc::relocate_displaced(
+        bytes,
+        orig_ip,
+        new_ip,
+        32,
+        crate::x86_reloc::CallPolicy::Reject,
+    )
 }
 
 /// Map an x86 (32-bit) register name to its byte offset in the PE32 RegContext struct.
@@ -2035,13 +2042,17 @@ fn generate_pe32_post_hook_trampoline(
 
     // 1. Displaced instructions first
     let displaced_va = trampoline_va + code.len() as u64;
-    let relocated = relocate_instructions_pe32(&hook.displaced_bytes, hook.target_va, displaced_va)
-        .with_context(|| {
-            format!(
-                "failed to relocate 32-bit displaced instructions for post-hook at 0x{:x}",
-                hook.target_va,
-            )
-        })?;
+    let relocated = relocate_instructions_pe32_then_continue(
+        &hook.displaced_bytes,
+        hook.target_va,
+        displaced_va,
+    )
+    .with_context(|| {
+        format!(
+            "failed to relocate 32-bit displaced instructions for post-hook at 0x{:x}",
+            hook.target_va,
+        )
+    })?;
     code.extend_from_slice(&relocated);
 
     // 2. Save registers
@@ -2226,9 +2237,12 @@ fn generate_pe32_chained_hook_trampoline(
     // For post mode, displaced instructions come first.
     if mode == HookMode::Post {
         let displaced_va = trampoline_va + code.len() as u64;
-        let relocated =
-            relocate_instructions_pe32(&hook0.displaced_bytes, hook0.target_va, displaced_va)
-                .context("failed to relocate 32-bit displaced instructions for chained hook")?;
+        let relocated = relocate_instructions_pe32_then_continue(
+            &hook0.displaced_bytes,
+            hook0.target_va,
+            displaced_va,
+        )
+        .context("failed to relocate 32-bit displaced instructions for chained hook")?;
         code.extend_from_slice(&relocated);
     }
 

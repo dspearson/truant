@@ -7,8 +7,9 @@ use anyhow::Result;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::BTreeSet;
 
-use crate::disasm::{BasicBlock, DisassemblyResult};
+use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason};
 use crate::macho::{MachOContext, is_in_stubs, va_to_file_offset_macho};
+use crate::x86_reloc::{CallShape, classify_window};
 
 /// Detect basic blocks in the __text section of a Mach-O binary.
 ///
@@ -184,6 +185,7 @@ pub fn find_basic_blocks_macho(
 
     // Phase 2: build BasicBlock list.
     let mut blocks = Vec::new();
+    let mut skipped: Vec<(u64, SkipReason)> = Vec::new();
     let mut instr_idx = 0;
     let targets_vec: Vec<u64> = branch_targets.iter().copied().collect();
 
@@ -237,6 +239,14 @@ pub fn find_basic_blocks_macho(
 
         let file_start = (block_start - text_va) as usize + text.offset as usize;
         let displaced_bytes = data[file_start..file_start + total_bytes].to_vec();
+
+        // A call that is not the last displaced instruction cannot be relocated into a
+        // trampoline (see `x86_reloc`); leave such blocks uninstrumented.
+        if classify_window(&displaced_bytes, 64) == CallShape::Unsupported {
+            skipped.push((block_start, SkipReason::CallInWindow));
+            continue;
+        }
+
         let block_id = fnv_hash_u16(block_start);
 
         blocks.push(BasicBlock {
@@ -254,10 +264,7 @@ pub fn find_basic_blocks_macho(
         branch_targets.len(),
     );
 
-    Ok(DisassemblyResult {
-        blocks,
-        skipped: Vec::new(),
-    })
+    Ok(DisassemblyResult { blocks, skipped })
 }
 
 /// Extract displaced bytes at a given VA for Mach-O binaries.

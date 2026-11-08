@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use iced_x86::{BlockEncoder, BlockEncoderOptions, Decoder, DecoderOptions, InstructionBlock};
 
 use crate::disasm::BasicBlock;
 
@@ -171,28 +170,18 @@ pub fn generate_trampoline(
     })
 }
 
-/// Relocate displaced instructions from `orig_ip` to `new_ip` using iced-x86 BlockEncoder.
+/// Relocate displaced instructions from `orig_ip` to `new_ip`.
+///
+/// A trailing `call` is rewritten so the callee returns into the original code rather
+/// than into the trampoline; see [`crate::x86_reloc`].
 fn relocate_instructions(bytes: &[u8], orig_ip: u64, new_ip: u64) -> Result<Vec<u8>> {
-    let mut decoder = Decoder::with_ip(64, bytes, orig_ip, DecoderOptions::NONE);
-    let mut instructions = Vec::new();
-
-    while decoder.can_decode() {
-        let instr = decoder.decode();
-        if instr.is_invalid() {
-            break;
-        }
-        instructions.push(instr);
-    }
-
-    if instructions.is_empty() {
-        anyhow::bail!("no valid instructions to relocate");
-    }
-
-    let block = InstructionBlock::new(&instructions, new_ip);
-    let result = BlockEncoder::encode(64, block, BlockEncoderOptions::NONE)
-        .context("iced-x86 BlockEncoder failed")?;
-
-    Ok(result.code_buffer)
+    crate::x86_reloc::relocate_displaced(
+        bytes,
+        orig_ip,
+        new_ip,
+        64,
+        crate::x86_reloc::CallPolicy::Transform,
+    )
 }
 
 /// Generate the init + forkserver code.
@@ -2325,6 +2314,7 @@ fn emit_rallocx_wrapper(code: &mut Vec<u8>, base_va: u64, wrappers: &BTreeMap<&'
 mod tests {
     use super::*;
     use crate::disasm::BasicBlock;
+    use iced_x86::{Decoder, DecoderOptions};
 
     #[test]
     fn test_generate_trampoline_valid_code() {

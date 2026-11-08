@@ -867,6 +867,11 @@ pub fn patch(
     // would cause SIGILL on indirect branches into the new segment.
     strip_bti_property(&mut data);
 
+    // Same idea for x86-64: drop the CET (IBT/SHSTK) markings, see `strip_x86_cet_property`.
+    if ctx.e_machine == goblin::elf::header::EM_X86_64 {
+        strip_x86_cet_property(&mut data);
+    }
+
     let blocks_instrumented = trampolines.len();
 
     tracing::info!(
@@ -968,6 +973,101 @@ fn strip_bti_property(data: &mut [u8]) {
     }
 }
 
+/// `GNU_PROPERTY_X86_FEATURE_1_AND` property type, and its IBT and SHSTK bits.
+const GNU_PROPERTY_X86_FEATURE_1_AND: u32 = 0xc000_0002;
+const X86_FEATURE_1_IBT: u32 = 1 << 0;
+const X86_FEATURE_1_SHSTK: u32 = 1 << 1;
+
+/// Clear the IBT and SHSTK bits in every `GNU_PROPERTY_X86_FEATURE_1_AND` property found
+/// in `notes` (the bytes of a note segment or section). Returns how many were changed.
+///
+/// Trampolines return into original code by hand-built control flow (a displaced
+/// `call` becomes `call .L; add [rsp], delta; jmp target`, see `x86_reloc`), and patched
+/// entry points begin with a `jmp` rather than `endbr64`. A binary still marked as CET
+/// compatible would be run with shadow stacks or branch tracking switched on by the
+/// loader and fault on those. Unmarking it makes the loader leave them off.
+fn clear_x86_cet_bits(notes: &mut [u8]) -> usize {
+    const NT_GNU_PROPERTY_TYPE_0: u32 = 5;
+    let read_u32 =
+        |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"));
+    let mut changed = 0;
+    let mut pos = 0;
+    // Notes are 4-byte aligned; scan every candidate header position.
+    while pos + 16 <= notes.len() {
+        let namesz = read_u32(notes, pos);
+        let descsz = read_u32(notes, pos + 4) as usize;
+        let ntype = read_u32(notes, pos + 8);
+        if namesz == 4 && ntype == NT_GNU_PROPERTY_TYPE_0 && notes[pos + 12..pos + 16] == *b"GNU\0"
+        {
+            let desc_start = pos + 16;
+            let desc_end = desc_start.saturating_add(descsz).min(notes.len());
+            let mut pp = desc_start;
+            while pp + 8 <= desc_end {
+                let pr_type = read_u32(notes, pp);
+                let pr_datasz = read_u32(notes, pp + 4) as usize;
+                if pr_type == GNU_PROPERTY_X86_FEATURE_1_AND
+                    && pr_datasz >= 4
+                    && pp + 12 <= desc_end
+                {
+                    let flags = read_u32(notes, pp + 8);
+                    let cleared = flags & !(X86_FEATURE_1_IBT | X86_FEATURE_1_SHSTK);
+                    if cleared != flags {
+                        notes[pp + 8..pp + 12].copy_from_slice(&cleared.to_le_bytes());
+                        changed += 1;
+                    }
+                }
+                // Properties are padded to 8 bytes in ELF64 notes.
+                pp += 8 + ((pr_datasz + 7) & !7);
+            }
+            pos = desc_end.max(pos + 4);
+        } else {
+            pos += 4;
+        }
+    }
+    changed
+}
+
+/// Clear the CET bits from every GNU property note in an x86-64 ELF image.
+fn strip_x86_cet_property(data: &mut [u8]) {
+    const PT_GNU_PROPERTY: u32 = 0x6474_e553;
+    let ranges: Vec<(usize, usize)> = match goblin::elf::Elf::parse(data) {
+        Ok(elf) => {
+            let mut ranges = Vec::new();
+            for ph in &elf.program_headers {
+                if ph.p_type == PT_GNU_PROPERTY || ph.p_type == goblin::elf::program_header::PT_NOTE
+                {
+                    ranges.push((ph.p_offset as usize, ph.p_filesz as usize));
+                }
+            }
+            for sh in &elf.section_headers {
+                if elf.shdr_strtab.get_at(sh.sh_name) == Some(".note.gnu.property") {
+                    ranges.push((sh.sh_offset as usize, sh.sh_size as usize));
+                }
+            }
+            ranges
+        }
+        Err(e) => {
+            tracing::warn!("could not re-parse ELF to clear CET property bits: {e}");
+            return;
+        }
+    };
+
+    let mut cleared = 0;
+    for (start, len) in ranges {
+        let Some(end) = start.checked_add(len) else {
+            continue;
+        };
+        if end <= data.len() {
+            cleared += clear_x86_cet_bits(&mut data[start..end]);
+        }
+    }
+    if cleared > 0 {
+        tracing::info!(
+            "cleared IBT/SHSTK from {cleared} GNU property note(s): trampolines are not CET-compatible"
+        );
+    }
+}
+
 /// Overwrite a PT_NOTE program header entry to become PT_LOAD (public for tests).
 #[cfg(test)]
 pub(crate) fn patch_phdr_note_to_load_test(
@@ -1066,5 +1166,63 @@ mod tests {
             u64::from_le_bytes(phdr[32..40].try_into().expect("slice is 8 bytes")),
             0x2000
         );
+    }
+
+    /// A `.note.gnu.property` note holding the given (type, flags) 4-byte properties.
+    fn gnu_property_note(props: &[(u32, u32)]) -> Vec<u8> {
+        let mut desc = Vec::new();
+        for &(ty, flags) in props {
+            desc.extend_from_slice(&ty.to_le_bytes());
+            desc.extend_from_slice(&4u32.to_le_bytes());
+            desc.extend_from_slice(&flags.to_le_bytes());
+            desc.extend_from_slice(&[0; 4]); // pad to 8
+        }
+        let mut note = Vec::new();
+        note.extend_from_slice(&4u32.to_le_bytes()); // namesz
+        note.extend_from_slice(&(desc.len() as u32).to_le_bytes()); // descsz
+        note.extend_from_slice(&5u32.to_le_bytes()); // NT_GNU_PROPERTY_TYPE_0
+        note.extend_from_slice(b"GNU\0");
+        note.extend_from_slice(&desc);
+        note
+    }
+
+    fn flags_at(note: &[u8], prop_index: usize) -> u32 {
+        let at = 16 + prop_index * 16 + 8;
+        u32::from_le_bytes(note[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn clear_cet_bits_clears_ibt_and_shstk_only() {
+        // IBT | SHSTK | another feature bit (0x10)
+        let mut note = gnu_property_note(&[(GNU_PROPERTY_X86_FEATURE_1_AND, 0x13)]);
+        assert_eq!(clear_x86_cet_bits(&mut note), 1);
+        assert_eq!(flags_at(&note, 0), 0x10);
+    }
+
+    #[test]
+    fn clear_cet_bits_skips_other_properties_and_unmarked_notes() {
+        // An unrelated property first (AArch64 feature word), then the x86 one.
+        let mut note =
+            gnu_property_note(&[(0xc000_0000, 0x1), (GNU_PROPERTY_X86_FEATURE_1_AND, 0x3)]);
+        assert_eq!(clear_x86_cet_bits(&mut note), 1);
+        assert_eq!(
+            flags_at(&note, 0),
+            0x1,
+            "unrelated property must be untouched"
+        );
+        assert_eq!(flags_at(&note, 1), 0);
+
+        // Already unmarked: nothing to do.
+        assert_eq!(clear_x86_cet_bits(&mut note), 0);
+    }
+
+    #[test]
+    fn clear_cet_bits_tolerates_truncated_and_garbage_input() {
+        assert_eq!(clear_x86_cet_bits(&mut []), 0);
+        assert_eq!(clear_x86_cet_bits(&mut [0xff; 7]), 0);
+        // A note whose descsz claims far more than the buffer holds.
+        let mut note = gnu_property_note(&[(GNU_PROPERTY_X86_FEATURE_1_AND, 0x3)]);
+        note[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(clear_x86_cet_bits(&mut note), 1);
     }
 }

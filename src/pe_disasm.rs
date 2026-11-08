@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason};
 use crate::pe::{PeContext, va_to_file_offset_pe};
+use crate::x86_reloc::{CallShape, classify_window};
 
 /// Check if an instruction is a NOP variant (alignment padding between functions).
 fn is_nop(instr: &Instruction) -> bool {
@@ -284,6 +285,13 @@ pub fn find_basic_blocks_pe(
         // This catches data-in-text on stripped binaries where COFF symbols are absent.
         if displaced.iter().all(|&b| b == 0) {
             skipped.push((target, SkipReason::DataInText));
+            continue;
+        }
+
+        // A call that is not the last displaced instruction cannot be relocated into a
+        // trampoline (see `x86_reloc`); leave such blocks uninstrumented.
+        if classify_window(&displaced, bitness) == CallShape::Unsupported {
+            skipped.push((target, SkipReason::CallInWindow));
             continue;
         }
 

@@ -32,6 +32,7 @@ pub mod preload;
 pub mod sidecar_preload;
 pub mod traits;
 pub mod trampoline;
+pub mod x86_reloc;
 
 pub use arch::{X86_64Disassembler, X86_64TrampolineGenerator};
 pub use detect::{BinaryFormat, CpuArchitecture, detect_architecture, detect_format};

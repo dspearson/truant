@@ -3,6 +3,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKi
 use std::collections::BTreeSet;
 
 use crate::elf::ElfContext;
+use crate::x86_reloc::{CallShape, classify_window};
 
 /// Why a candidate block was skipped during disassembly.
 #[derive(Debug, Clone, Copy)]
@@ -15,6 +16,9 @@ pub enum SkipReason {
     PltOrStub,
     MidInstruction,
     DataInText,
+    /// The displaced window contains a call that cannot be relocated (it is not the last
+    /// instruction of the window, or it is a far call).
+    CallInWindow,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -28,6 +32,7 @@ impl std::fmt::Display for SkipReason {
             Self::PltOrStub => write!(f, "PLT/stub entry"),
             Self::MidInstruction => write!(f, "target is mid-instruction"),
             Self::DataInText => write!(f, "data symbol in .text section"),
+            Self::CallInWindow => write!(f, "call that cannot be relocated in displaced region"),
         }
     }
 }
@@ -276,6 +281,7 @@ pub fn find_basic_blocks(
 
     // Phase 2: walk instructions, split into blocks, keep only those >= 5 bytes.
     let mut blocks = Vec::new();
+    let mut skipped: Vec<(u64, SkipReason)> = Vec::new();
     let mut instr_idx = 0;
 
     let targets_vec: Vec<u64> = branch_targets.iter().copied().collect();
@@ -341,6 +347,13 @@ pub fn find_basic_blocks(
         let file_start = (block_start - text_va) as usize + text.offset as usize;
         let displaced_bytes = data[file_start..file_start + total_bytes].to_vec();
 
+        // A call that is not the last displaced instruction cannot be relocated into a
+        // trampoline (see `x86_reloc`); leave such blocks uninstrumented.
+        if classify_window(&displaced_bytes, 64) == CallShape::Unsupported {
+            skipped.push((block_start, SkipReason::CallInWindow));
+            continue;
+        }
+
         let block_id = fnv_hash_u16(block_start);
 
         blocks.push(BasicBlock {
@@ -358,10 +371,7 @@ pub fn find_basic_blocks(
         branch_targets.len(),
     );
 
-    Ok(DisassemblyResult {
-        blocks,
-        skipped: Vec::new(),
-    })
+    Ok(DisassemblyResult { blocks, skipped })
 }
 
 /// Check if an instruction is a NOP variant (alignment padding).
