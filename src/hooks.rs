@@ -434,7 +434,58 @@ fn resolve_hooks_generic(
         });
     }
 
+    check_shared_targets(config, &resolved)?;
     Ok(resolved)
+}
+
+/// Refuse hooks that cannot share a target.
+///
+/// Pre and post hooks on one address are chained into a single trampoline. A `replace`
+/// hook takes the place of the function, so it can neither be doubled (the later handler
+/// would overwrite the earlier one's result and the original would never run) nor be
+/// combined with a hook that expects the original to run; a `return` hook rewrites the
+/// return address and has no chained form. The chain generators refuse these too, but
+/// only with a message about trampoline generation, and the PE patcher only warned.
+fn check_shared_targets(config: &HookConfig, resolved: &[ResolvedHook]) -> Result<()> {
+    let mut by_address: std::collections::BTreeMap<u64, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (i, hook) in resolved.iter().enumerate() {
+        by_address.entry(hook.target_va).or_default().push(i);
+    }
+    let target = |i: usize| config.hook.get(i).map_or("?", |def| def.target.as_str());
+
+    for (va, group) in by_address.iter().filter(|(_, group)| group.len() > 1) {
+        let replaces: Vec<usize> = group
+            .iter()
+            .copied()
+            .filter(|&i| resolved[i].mode == HookMode::Replace)
+            .collect();
+        if let [first, second, ..] = replaces[..] {
+            bail!(
+                "hook[{first}] (target={}) and hook[{second}] (target={}) both replace 0x{va:x}: \
+                 a function can be replaced only once",
+                target(first),
+                target(second),
+            );
+        }
+        for (mode, name) in [(HookMode::Replace, "replace"), (HookMode::Return, "return")] {
+            if let Some(&i) = group.iter().find(|&&i| resolved[i].mode == mode) {
+                let other = group
+                    .iter()
+                    .copied()
+                    .find(|&j| j != i)
+                    .expect("a shared target has two hooks");
+                bail!(
+                    "hook[{i}] (target={}) is a {name} hook on 0x{va:x}, which hook[{other}] \
+                     (target={}) also hooks: a {name} hook cannot share its target with another \
+                     hook",
+                    target(i),
+                    target(other),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve hook definitions to concrete VAs and displaced bytes.
@@ -1516,7 +1567,7 @@ condition = {{ register = "rax", op = "{}", value = 1 }}"#,
     fn resolved(va: u64, mode: HookMode, source: HookSource) -> ResolvedHook {
         ResolvedHook {
             target_va: va,
-            file_offset: va - 0x400000,
+            file_offset: va.saturating_sub(0x400000),
             displaced_bytes: vec![0xFF, 0x25, 0xD2, 0x2F, 0x00, 0x00],
             displaced_len: 6,
             mode,
@@ -1525,6 +1576,57 @@ condition = {{ register = "rax", op = "{}", value = 1 }}"#,
             toggle_index: 0,
             initial_enabled: true,
             return_slot_index: None,
+        }
+    }
+
+    #[test]
+    fn test_shared_targets() {
+        let config = |modes: &[&str]| {
+            let text: String = modes
+                .iter()
+                .map(|m| format!("[[hook]]\ntarget = \"f\"\nmode = \"{m}\"\nshellcode = [0xC3]\n"))
+                .collect();
+            parse_text(&text).expect("config")
+        };
+        let hooks_for = |config: &HookConfig, vas: &[u64]| -> Vec<ResolvedHook> {
+            config
+                .hook
+                .iter()
+                .zip(vas)
+                .map(|(def, &va)| resolved(va, def.mode, HookSource::Shellcode(vec![0xC3])))
+                .collect()
+        };
+        let ok = |modes: &[&str], vas: &[u64]| {
+            let c = config(modes);
+            check_shared_targets(&c, &hooks_for(&c, vas)).is_ok()
+        };
+        let err = |modes: &[&str], vas: &[u64]| {
+            let c = config(modes);
+            check_shared_targets(&c, &hooks_for(&c, vas))
+                .expect_err("must be refused")
+                .to_string()
+        };
+
+        // Chains of pre and post hooks are fine, and hooks on different targets never share.
+        assert!(ok(&["pre", "pre", "post"], &[0x1000; 3]));
+        assert!(ok(&["replace", "pre", "return"], &[0x1000, 0x2000, 0x3000]));
+        assert!(ok(&["replace"], &[0x1000]));
+
+        let message = err(&["replace", "pre", "replace"], &[0x1000; 3]);
+        assert!(
+            message.contains("hook[0]") && message.contains("hook[2]"),
+            "{message}"
+        );
+        assert!(message.contains("0x1000"), "{message}");
+        assert!(message.contains("replaced only once"), "{message}");
+
+        for modes in [["replace", "pre"], ["pre", "replace"], ["post", "replace"]] {
+            let message = err(&modes, &[0x1000; 2]);
+            assert!(message.contains("replace hook cannot share"), "{message}");
+        }
+        for modes in [["return", "pre"], ["pre", "return"], ["return", "return"]] {
+            let message = err(&modes, &[0x1000; 2]);
+            assert!(message.contains("return hook cannot share"), "{message}");
         }
     }
 

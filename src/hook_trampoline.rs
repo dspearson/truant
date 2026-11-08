@@ -366,6 +366,19 @@ pub fn generate_chained_hook_trampoline(
         );
     }
 
+    // A function can be replaced only once: a second handler would overwrite the result of
+    // the first, and the original code would never run. (The hooks are checked when they
+    // are resolved; this guards the generators themselves, PE32 included.)
+    let replace_count = hooks.iter().filter(|h| h.mode == HookMode::Replace).count();
+    if replace_count > 1 {
+        anyhow::bail!(
+            "chained hooks at 0x{:x}: {} replace hooks on one target, but a function can be \
+             replaced only once",
+            hooks[0].target_va,
+            replace_count,
+        );
+    }
+
     // Check for replace mixed with pre/post.
     let has_replace = hooks.iter().any(|h| h.mode == HookMode::Replace);
     let has_pre_or_post = hooks
@@ -4056,6 +4069,77 @@ mod tests {
             err.contains("return mode"),
             "error should mention return mode: {}",
             err
+        );
+    }
+
+    #[test]
+    fn test_chain_rejects_several_replace_hooks_for_every_abi() {
+        for abi in [
+            TargetAbi::SysV64,
+            TargetAbi::Win64,
+            TargetAbi::Win32,
+            TargetAbi::Aarch64,
+        ] {
+            let hook = if abi == TargetAbi::Win32 {
+                make_test_hook_pe32(HookMode::Replace)
+            } else {
+                make_test_hook(HookMode::Replace)
+            };
+            let err = generate_chained_hook_trampoline(
+                0x600000,
+                &[&hook, &hook],
+                0x500000,
+                &[Some(0x500000); 2],
+                abi,
+                &[None; 2],
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{abi:?}: two replace hooks must be refused"));
+            let message = err.to_string();
+            assert!(
+                message.contains("replace") && message.contains("only once"),
+                "{abi:?}: {message}"
+            );
+        }
+        // A single replace hook and a chain of pre hooks are unaffected.
+        let replace = make_test_hook(HookMode::Replace);
+        assert!(
+            generate_chained_hook_trampoline(
+                0x600000,
+                &[&replace],
+                0x500000,
+                &[Some(0x500000)],
+                TargetAbi::SysV64,
+                &[None],
+            )
+            .is_ok()
+        );
+        let pre = make_test_hook(HookMode::Pre);
+        for abi in [TargetAbi::SysV64, TargetAbi::Win64] {
+            assert!(
+                generate_chained_hook_trampoline(
+                    0x600000,
+                    &[&pre, &pre],
+                    0x500000,
+                    &[Some(0x500000); 2],
+                    abi,
+                    &[None; 2],
+                )
+                .is_ok(),
+                "{abi:?}"
+            );
+        }
+        let pre32 = make_test_hook_pe32(HookMode::Pre);
+        assert!(
+            generate_chained_hook_trampoline(
+                0x600000,
+                &[&pre32, &pre32],
+                0x500000,
+                &[Some(0x500000); 2],
+                TargetAbi::Win32,
+                &[None; 2],
+            )
+            .is_ok()
         );
     }
 

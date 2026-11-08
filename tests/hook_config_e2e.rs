@@ -421,9 +421,9 @@ fn the_plan_describes_the_resolved_hooks() {
         "plan",
         &format!(
             "[[hook]]\ntarget = \"malloc\"\nmode = \"pre\"\nshellcode = [0xC3]\n\
-             [[hook]]\ntarget = \"f\"\nmode = \"return\"\nshellcode = [0xC3]\n\
+             [[hook]]\ntarget = \"f\"\nmode = \"pre\"\nshellcode = [0xC3]\n\
              condition = {{ register = \"rdi\", op = \"gte\", value = 65536 }}\n\
-             [[hook]]\ntarget = \"0x{f_va:x}\"\nmode = \"pre\"\nshellcode = [0x90, 0xC3]\n\
+             [[hook]]\ntarget = \"0x{f_va:x}\"\nmode = \"post\"\nshellcode = [0x90, 0xC3]\n\
              enabled = false\n"
         ),
     );
@@ -439,7 +439,7 @@ fn the_plan_describes_the_resolved_hooks() {
         format!("hook[0] malloc -> 0x{malloc_stub:x}"),
         "mode: pre".to_string(),
         format!("hook[1] f -> 0x{f_va:x}"),
-        "mode: return".to_string(),
+        "mode: post".to_string(),
         "condition: rdi gte 0x10000".to_string(),
         format!("hook[2] 0x{f_va:x} -> 0x{f_va:x}"),
         "starts disabled".to_string(),
