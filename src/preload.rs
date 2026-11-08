@@ -447,7 +447,7 @@ __attribute__((used)) static const interpose_t interpose_posix_memalign
 /// Writes a C source file next to `output_path`, compiles it with `cc`, and
 /// returns the path to the resulting `.so` (Linux) or `.dylib` (macOS).
 pub fn generate_preload_lib(output_path: &Path, is_macho: bool) -> Result<PathBuf> {
-    let lib_path = preload_lib_path(output_path, is_macho);
+    let lib_path = absolute_path(&preload_lib_path(output_path, is_macho))?;
     let src_path = lib_path.with_extension("c");
 
     let source = if is_macho {
@@ -458,46 +458,80 @@ pub fn generate_preload_lib(output_path: &Path, is_macho: bool) -> Result<PathBu
     std::fs::write(&src_path, source)
         .with_context(|| format!("failed to write {}", src_path.display()))?;
 
-    let compilers = ["cc", "gcc", "clang"];
-    let mut last_err = String::new();
-
     let compile_args: &[&str] = if is_macho {
         &["-dynamiclib", "-O2"]
     } else {
         &["-shared", "-fPIC", "-O2"]
     };
+    let compiled = compile_shared_library(
+        "heap san preload library",
+        compile_args,
+        &[],
+        &lib_path,
+        &src_path,
+    );
+    let _ = std::fs::remove_file(&src_path);
+    compiled?;
+    tracing::info!(
+        "heap san: compiled preload library {} ({} bytes)",
+        lib_path.display(),
+        std::fs::metadata(&lib_path).map(|m| m.len()).unwrap_or(0),
+    );
+    Ok(lib_path)
+}
 
-    for compiler in &compilers {
+/// `path` made absolute against the current directory (symbolic links are left alone).
+///
+/// The generated libraries are used through `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`, and the
+/// loader looks a bare file name up in the library path and a relative directory in the
+/// working directory, so a path that is only right from one directory is a trap for the
+/// user who copies the hint truant prints.
+pub(crate) fn absolute_path(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).with_context(|| format!("cannot make {} absolute", path.display()))
+}
+
+/// The C compilers tried for a preload library, in order.
+const C_COMPILERS: [&str; 3] = ["cc", "gcc", "clang"];
+
+/// Compile `src_path` into the shared library `lib_path` with the first of `cc`, `gcc` and
+/// `clang` that works. `before` goes in front of `-o <lib> <source>` and `after` behind the
+/// source (libraries have to follow the code that uses them). When no compiler works the error
+/// says what every one of them reported, so that a compiler that is not installed can be told
+/// apart from a source that does not compile.
+pub(crate) fn compile_shared_library(
+    what: &str,
+    before: &[&str],
+    after: &[&str],
+    lib_path: &Path,
+    src_path: &Path,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    for compiler in C_COMPILERS {
         let result = std::process::Command::new(compiler)
-            .args(compile_args)
-            .args(["-o", lib_path.to_str().unwrap_or("")])
-            .arg(src_path.to_str().unwrap_or(""))
+            .args(before)
+            .arg("-o")
+            .arg(lib_path)
+            .arg(src_path)
+            .args(after)
             .output();
-
         match result {
-            Ok(output) if output.status.success() => {
-                let _ = std::fs::remove_file(&src_path);
-                tracing::info!(
-                    "heap san: compiled preload library {} ({} bytes)",
-                    lib_path.display(),
-                    std::fs::metadata(&lib_path).map(|m| m.len()).unwrap_or(0),
-                );
-                return Ok(lib_path);
-            }
+            Ok(output) if output.status.success() => return Ok(()),
             Ok(output) => {
-                last_err = String::from_utf8_lossy(&output.stderr).into_owned();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let said = if stderr.trim().is_empty() {
+                    format!("exited with {}", output.status)
+                } else {
+                    // Keep a multi-line diagnostic readable under the compiler's name.
+                    stderr.trim_end().replace('\n', "\n    ")
+                };
+                failures.push(format!("{compiler}: {said}"));
             }
-            Err(e) => {
-                last_err = e.to_string();
-            }
+            Err(e) => failures.push(format!("{compiler}: {e}")),
         }
     }
-
-    let _ = std::fs::remove_file(&src_path);
     bail!(
-        "failed to compile heap san preload library (tried: {}): {}",
-        compilers.join(", "),
-        last_err,
+        "failed to compile the {what}; no C compiler worked:\n  {}",
+        failures.join("\n  ")
     );
 }
 
