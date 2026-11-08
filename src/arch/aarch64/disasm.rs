@@ -142,6 +142,28 @@ fn elf_function_extents(file: &[u8], text_va: u64, text_end: u64) -> Vec<(u64, u
         .collect()
 }
 
+/// How many instructions at most may lie between a load-exclusive and its store-exclusive
+/// for them to count as one sequence. Real sequences are a handful of instructions long
+/// (the architecture recommends keeping them short).
+const EXCLUSIVE_WINDOW: usize = 64;
+
+/// Load/store exclusive class: `size 001000 o2 L o1 Rs o0 Rt2 Rn Rt` with o2 = 0. (With
+/// o2 = 1 these are the ordered loads and stores and the compare-and-swap family, which have
+/// no exclusive monitor.)
+fn is_exclusive_access(word: u32) -> bool {
+    word & 0x3F80_0000 == 0x0800_0000
+}
+
+/// LDXR, LDXRB, LDXRH, LDXP, LDAXR, LDAXRB, LDAXRH, LDAXP.
+fn is_load_exclusive(word: u32) -> bool {
+    is_exclusive_access(word) && word & 0x0040_0000 != 0
+}
+
+/// STXR, STXRB, STXRH, STXP, STLXR, STLXRB, STLXRH, STLXP.
+fn is_store_exclusive(word: u32) -> bool {
+    is_exclusive_access(word) && word & 0x0040_0000 == 0
+}
+
 /// True for the pseudo-instruction capstone emits for a word it cannot decode (skipdata
 /// mode), and for `udf`, which is what zero padding and many small constants decode as.
 fn is_not_code(insn: &capstone::Insn) -> bool {
@@ -235,6 +257,12 @@ impl Disassembler for AArch64Disassembler {
         // Collect instructions as a Vec for jump-table detection (need look-ahead).
         let insn_vec: Vec<_> = insns.iter().collect();
 
+        // Exclusive load-store sequences: the index and address of the latest
+        // load-exclusive that has no store-exclusive yet, and the ranges found.
+        let mut open_exclusive: Option<usize> = None;
+        let mut exclusive_start = 0u64;
+        let mut exclusive: Vec<(u64, u64)> = Vec::new();
+
         for (idx, insn) in insn_vec.iter().enumerate() {
             let va = insn.address();
             // Literal pools and jump tables are data: their words are not instructions,
@@ -247,6 +275,30 @@ impl Disassembler for AArch64Disassembler {
                 continue;
             }
             let mnemonic = insn.mnemonic().unwrap_or("");
+
+            // Exclusive sequences: from a load-exclusive to the store-exclusive that
+            // follows it in the straight-line code.
+            let raw = u32::from_le_bytes([
+                insn.bytes()[0],
+                insn.bytes()[1],
+                insn.bytes()[2],
+                insn.bytes()[3],
+            ]);
+            if is_load_exclusive(raw) {
+                open_exclusive = Some(idx);
+                exclusive_start = va;
+            } else if is_store_exclusive(raw) {
+                if open_exclusive
+                    .take()
+                    .is_some_and(|l| idx - l <= EXCLUSIVE_WINDOW)
+                {
+                    // Everything behind the load, up to and including the store.
+                    exclusive.push((exclusive_start.saturating_add(4), va.saturating_add(4)));
+                }
+            } else if matches!(mnemonic, "b" | "br" | "ret" | "eret") {
+                // Control does not run on from here into the next word.
+                open_exclusive = None;
+            }
 
             // Classify instructions for block-start propagation.
             let is_unconditional_branch =
@@ -297,6 +349,14 @@ impl Disassembler for AArch64Disassembler {
                 }
             }
         }
+
+        // A block start inside an exclusive sequence would put the trampoline's own loads
+        // and stores between the load-exclusive and the store-exclusive. That clears the
+        // exclusive monitor on real cores, the store never succeeds, and the retry loop
+        // never ends. Such starts are dropped: the sequence stays in the block around it
+        // (the load-exclusive itself may still start a block: the trampoline runs it last).
+        let exclusive = Ranges::new(exclusive);
+        block_starts.retain(|&va| !exclusive.overlaps(va, va.saturating_add(1)));
 
         // Phase 2: Build BasicBlock list.
         let mut blocks: Vec<BasicBlock> = Vec::new();
@@ -488,6 +548,50 @@ mod tests {
         assert!(!r.overlaps(35, 40));
         assert!(!r.overlaps(50, 60));
         assert!(!Ranges::default().overlaps(0, u64::MAX));
+    }
+
+    #[test]
+    fn exclusive_accesses_are_told_from_their_look_alikes() {
+        // Assembled with llvm-mc.
+        let loads = [
+            0xC85F_7C01u32, // ldxr x1, [x0]
+            0x885F_7C01,    // ldxr w1, [x0]
+            0x085F_7C01,    // ldxrb w1, [x0]
+            0x485F_7C01,    // ldxrh w1, [x0]
+            0xC85F_FC01,    // ldaxr x1, [x0]
+            0x885F_FC01,    // ldaxr w1, [x0]
+            0xC87F_0801,    // ldxp x1, x2, [x0]
+            0xC87F_8801,    // ldaxp x1, x2, [x0]
+        ];
+        let stores = [
+            0xC803_7C04u32, // stxr w3, x4, [x0]
+            0x8803_7C04,    // stxr w3, w4, [x0]
+            0x0803_7C04,    // stxrb w3, w4, [x0]
+            0x4803_7C04,    // stxrh w3, w4, [x0]
+            0xC803_FC04,    // stlxr w3, x4, [x0]
+            0xC823_1404,    // stxp w3, x4, x5, [x0]
+            0xC823_9404,    // stlxp w3, x4, x5, [x0]
+        ];
+        let others = [
+            0xC8DF_FC01u32, // ldar x1, [x0]
+            0xC89F_FC01,    // stlr x1, [x0]
+            0xF821_0002,    // ldadd x1, x2, [x0]
+            0xC8A1_7C02,    // cas x1, x2, [x0]
+            0xF8BF_C001,    // ldapr x1, [x0]
+            0xC8DF_7C01,    // ldlar x1, [x0]
+            0xC89F_7C01,    // stllr x1, [x0]
+            0xD503_201F,    // nop
+            0xF940_0001,    // ldr x1, [x0]
+        ];
+        for w in loads {
+            assert!(is_load_exclusive(w) && !is_store_exclusive(w), "{w:#010x}");
+        }
+        for w in stores {
+            assert!(is_store_exclusive(w) && !is_load_exclusive(w), "{w:#010x}");
+        }
+        for w in others {
+            assert!(!is_load_exclusive(w) && !is_store_exclusive(w), "{w:#010x}");
+        }
     }
 
     #[test]
