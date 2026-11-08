@@ -8,6 +8,8 @@
 //! Centralised here to eliminate duplication and ensure fixes (e.g. range
 //! guards, masking) apply everywhere.
 
+use anyhow::Result;
+
 // ============================================================
 // Branch / control-flow instructions
 // ============================================================
@@ -18,6 +20,23 @@
 pub(crate) fn encode_b(offset_instructions: i32) -> [u8; 4] {
     let word = 0x1400_0000u32 | ((offset_instructions as u32) & 0x03FF_FFFF);
     word.to_le_bytes()
+}
+
+/// The instruction offset (byte delta / 4) of a `B` or `BL` at `from_va` that targets
+/// `to_va`, or an error when the destination is out of reach.
+///
+/// The 26-bit field spans -128 MiB ..= +128 MiB - 4, so +128 MiB itself is already out of
+/// range (it would encode as -128 MiB), and the target has to be 4-byte aligned.
+pub(crate) fn branch_offset(from_va: u64, to_va: u64) -> Result<i32> {
+    const REACH: i64 = 128 * 1024 * 1024;
+    let delta = i128::from(to_va) - i128::from(from_va);
+    if delta % 4 != 0 || delta < -i128::from(REACH) || delta >= i128::from(REACH) {
+        anyhow::bail!(
+            "branch out of range: from 0x{from_va:x} to 0x{to_va:x}, delta {delta} bytes \
+             (a B/BL reaches -128 MiB to +128 MiB - 4 and must be 4-byte aligned)"
+        );
+    }
+    Ok((delta / 4) as i32)
 }
 
 /// Encode BR xN (branch to register).
@@ -497,6 +516,25 @@ pub(crate) fn emit_adr_auto(code: &mut Vec<u8>, rd: u32, pc: u64, target: u64) {
     } else {
         code.extend_from_slice(&encode_adr_wide(rd, pc, target));
     }
+}
+
+/// Like [`emit_adr_auto`], but fails instead of wrapping when `target` is farther than the
+/// ±4 GiB that ADRP reaches.
+pub(crate) fn emit_adr_checked(code: &mut Vec<u8>, rd: u32, pc: u64, target: u64) -> Result<()> {
+    let offset = i128::from(target) - i128::from(pc);
+    if i64::try_from(offset).is_ok_and(adr_in_range) {
+        code.extend_from_slice(&encode_adr(rd, offset as i64));
+        return Ok(());
+    }
+    let pages = (i128::from(target & !0xFFF) - i128::from(pc & !0xFFF)) >> 12;
+    if !(-(1 << 20)..(1 << 20)).contains(&pages) {
+        anyhow::bail!(
+            "address 0x{target:x} is out of reach of an ADRP at 0x{pc:x} ({pages} pages, \
+             at most +-1M pages)"
+        );
+    }
+    code.extend_from_slice(&encode_adr_wide(rd, pc, target));
+    Ok(())
 }
 
 // ============================================================

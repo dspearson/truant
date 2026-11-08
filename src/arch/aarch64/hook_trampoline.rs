@@ -113,13 +113,18 @@ pub fn generate_return_hook_trampolines(
 
     // Relocated displaced instruction(s)
     let displaced_va = entry_va + entry.len() as u64;
-    let relocated = relocate_displaced_aarch64(&hook.displaced_bytes, hook.target_va, displaced_va)
-        .with_context(|| {
-            format!(
-                "failed to relocate displaced instructions for return hook entry at 0x{:x}",
-                hook.target_va,
-            )
-        })?;
+    let relocated = relocate_displaced_aarch64(
+        &hook.displaced_bytes,
+        hook.target_va,
+        displaced_va,
+        CallMode::Link,
+    )
+    .with_context(|| {
+        format!(
+            "failed to relocate displaced instructions for return hook entry at 0x{:x}",
+            hook.target_va,
+        )
+    })?;
     entry.extend_from_slice(&relocated);
 
     // B return_va (continue function body)
@@ -244,9 +249,13 @@ pub fn generate_chained_hook_trampoline(
     // For post mode, displaced instructions come first.
     if mode == HookMode::Post {
         let displaced_va = trampoline_va + code.len() as u64;
-        let relocated =
-            relocate_displaced_aarch64(&hook0.displaced_bytes, hook0.target_va, displaced_va)
-                .context("failed to relocate displaced instructions for chained hook")?;
+        let relocated = relocate_displaced_aarch64(
+            &hook0.displaced_bytes,
+            hook0.target_va,
+            displaced_va,
+            CallMode::Link,
+        )
+        .context("failed to relocate displaced instructions for chained hook")?;
         code.extend_from_slice(&relocated);
     }
 
@@ -316,9 +325,13 @@ pub fn generate_chained_hook_trampoline(
         HookMode::Pre => {
             // Displaced instructions + B return_va
             let displaced_va = trampoline_va + code.len() as u64;
-            let relocated =
-                relocate_displaced_aarch64(&hook0.displaced_bytes, hook0.target_va, displaced_va)
-                    .context("failed to relocate displaced instructions for chained pre-hook")?;
+            let relocated = relocate_displaced_aarch64(
+                &hook0.displaced_bytes,
+                hook0.target_va,
+                displaced_va,
+                CallMode::ReturnToOriginal,
+            )
+            .context("failed to relocate displaced instructions for chained pre-hook")?;
             code.extend_from_slice(&relocated);
 
             let b_va = trampoline_va + code.len() as u64;
@@ -350,9 +363,13 @@ pub fn generate_chained_hook_trampoline(
             }
 
             let displaced_va = trampoline_va + code.len() as u64;
-            let relocated =
-                relocate_displaced_aarch64(&hook0.displaced_bytes, hook0.target_va, displaced_va)
-                    .context("failed to relocate displaced instructions for chained replace hook")?;
+            let relocated = relocate_displaced_aarch64(
+                &hook0.displaced_bytes,
+                hook0.target_va,
+                displaced_va,
+                CallMode::Link,
+            )
+            .context("failed to relocate displaced instructions for chained replace hook")?;
             code.extend_from_slice(&relocated);
 
             let b2_va = trampoline_va + code.len() as u64;
@@ -522,7 +539,16 @@ fn emit_hook_call(
 /// Relocate displaced AArch64 instructions from their original VA to a new VA.
 ///
 /// Handles PC-relative encodings (ADR, ADRP, LDR literal, B, BL, B.cond, CBZ/CBNZ, TBZ/TBNZ).
-fn relocate_displaced_aarch64(bytes: &[u8], orig_va: u64, new_va: u64) -> Result<Vec<u8>> {
+///
+/// A call (`BL`, `BLR`) is kept as it is under [`CallMode::Link`], and becomes "x30 = the
+/// original code after the call; jump to the callee" under [`CallMode::ReturnToOriginal`];
+/// the latter must be the last instruction of the window, since nothing after it would run.
+fn relocate_displaced_aarch64(
+    bytes: &[u8],
+    orig_va: u64,
+    new_va: u64,
+    calls: CallMode,
+) -> Result<Vec<u8>> {
     // AArch64 instructions are 4 bytes each.
     if !bytes.len().is_multiple_of(4) {
         anyhow::bail!(
@@ -540,8 +566,18 @@ fn relocate_displaced_aarch64(bytes: &[u8], orig_va: u64, new_va: u64) -> Result
         let insn_orig_va = orig_va + off as u64;
         let insn_new_va = new_va + off as u64;
 
-        // Check if this is a PC-relative instruction.
-        if is_pc_relative(raw) {
+        if calls == CallMode::ReturnToOriginal
+            && let Some(call) = decode_call(raw, insn_orig_va)
+        {
+            if i + 1 != num_insns {
+                anyhow::bail!(
+                    "call at 0x{insn_orig_va:x} is not the last displaced instruction, so the \
+                     instructions after it would never run"
+                );
+            }
+            emit_call_as_jump(&mut result, call, insn_orig_va, insn_new_va)?;
+        } else if is_pc_relative(raw) {
+            // A PC-relative instruction (ADR, ADRP, LDR literal, B, BL, B.cond, ...).
             let relocated =
                 relocate_pc_relative(raw, insn_orig_va, insn_new_va).with_context(|| {
                     format!(
@@ -559,7 +595,9 @@ fn relocate_displaced_aarch64(bytes: &[u8], orig_va: u64, new_va: u64) -> Result
     Ok(result)
 }
 
-use super::relocation::{is_pc_relative, relocate_pc_relative};
+use super::relocation::{
+    CallMode, decode_call, emit_call_as_jump, is_pc_relative, relocate_pc_relative,
+};
 
 // ============================================================
 // Condition check (AArch64)
@@ -769,9 +807,13 @@ pub fn generate_mixed_chain_trampoline_aarch64(
 
     // === Displaced instructions ===
     let displaced_va = trampoline_va + code.len() as u64;
-    let relocated =
-        relocate_displaced_aarch64(&hook0.displaced_bytes, hook0.target_va, displaced_va)
-            .context("failed to relocate displaced instructions for mixed chain hook")?;
+    let relocated = relocate_displaced_aarch64(
+        &hook0.displaced_bytes,
+        hook0.target_va,
+        displaced_va,
+        CallMode::Link,
+    )
+    .context("failed to relocate displaced instructions for mixed chain hook")?;
     code.extend_from_slice(&relocated);
 
     // === Post hooks ===
@@ -910,15 +952,20 @@ fn generate_pre_hook(
     // 7. Deallocate RegContext
     code.extend_from_slice(&asm::encode_add_sp_imm(REG_CONTEXT_SIZE));
 
-    // 8. Relocated displaced instruction(s)
+    // 8. Relocated displaced instruction(s); a call there returns into the original code.
     let displaced_va = trampoline_va + code.len() as u64;
-    let relocated = relocate_displaced_aarch64(&hook.displaced_bytes, hook.target_va, displaced_va)
-        .with_context(|| {
-            format!(
-                "failed to relocate displaced instructions for hook at 0x{:x}",
-                hook.target_va,
-            )
-        })?;
+    let relocated = relocate_displaced_aarch64(
+        &hook.displaced_bytes,
+        hook.target_va,
+        displaced_va,
+        CallMode::ReturnToOriginal,
+    )
+    .with_context(|| {
+        format!(
+            "failed to relocate displaced instructions for hook at 0x{:x}",
+            hook.target_va,
+        )
+    })?;
     code.extend_from_slice(&relocated);
 
     // 9. B return_va
@@ -952,15 +999,21 @@ fn generate_post_hook(
     let return_va = hook.target_va + hook.displaced_len as u64;
     let mut code = Vec::with_capacity(512);
 
-    // 1. Relocated displaced instruction(s) FIRST
+    // 1. Relocated displaced instruction(s) FIRST. A call keeps linking to the trampoline:
+    // the handler has to run after the callee returns.
     let displaced_va = trampoline_va + code.len() as u64;
-    let relocated = relocate_displaced_aarch64(&hook.displaced_bytes, hook.target_va, displaced_va)
-        .with_context(|| {
-            format!(
-                "failed to relocate displaced instructions for hook at 0x{:x}",
-                hook.target_va,
-            )
-        })?;
+    let relocated = relocate_displaced_aarch64(
+        &hook.displaced_bytes,
+        hook.target_va,
+        displaced_va,
+        CallMode::Link,
+    )
+    .with_context(|| {
+        format!(
+            "failed to relocate displaced instructions for hook at 0x{:x}",
+            hook.target_va,
+        )
+    })?;
     code.extend_from_slice(&relocated);
 
     // 2. Allocate RegContext
@@ -1113,12 +1166,13 @@ fn generate_replace_hook(
         // Deallocate RegContext
         code.extend_from_slice(&asm::encode_add_sp_imm(REG_CONTEXT_SIZE));
 
-        // Execute displaced instruction(s)
+        // Execute displaced instruction(s); a call returns into the original code.
         let displaced_va = trampoline_va + code.len() as u64;
         let relocated = relocate_displaced_aarch64(
             &hook.displaced_bytes,
             hook.target_va,
             displaced_va,
+            CallMode::ReturnToOriginal,
         )
         .with_context(|| {
             format!(
@@ -1151,13 +1205,18 @@ fn generate_replace_hook(
 
     // Relocated displaced instruction(s)
     let displaced_va = trampoline_va + code.len() as u64;
-    let relocated = relocate_displaced_aarch64(&hook.displaced_bytes, hook.target_va, displaced_va)
-        .with_context(|| {
-            format!(
-                "failed to relocate displaced instructions for replace hook at 0x{:x}",
-                hook.target_va,
-            )
-        })?;
+    let relocated = relocate_displaced_aarch64(
+        &hook.displaced_bytes,
+        hook.target_va,
+        displaced_va,
+        CallMode::Link,
+    )
+    .with_context(|| {
+        format!(
+            "failed to relocate displaced instructions for replace hook at 0x{:x}",
+            hook.target_va,
+        )
+    })?;
     code.extend_from_slice(&relocated);
 
     // B to continue original function (target_va + displaced_len)
@@ -1302,7 +1361,7 @@ mod tests {
     fn test_relocate_nop() {
         // NOP is not PC-relative, should be unchanged
         let nop = vec![0x1F, 0x20, 0x03, 0xD5];
-        let result = relocate_displaced_aarch64(&nop, 0x1000, 0x2000)
+        let result = relocate_displaced_aarch64(&nop, 0x1000, 0x2000, CallMode::Link)
             .expect("NOP relocation should succeed");
         assert_eq!(result, nop);
     }
@@ -1314,7 +1373,7 @@ mod tests {
         let b_insn = 0x1400_0040u32.to_le_bytes().to_vec();
         // Relocate to VA 0x2000 → new offset = 0x1100 - 0x2000 = -0xF00
         // imm26 = -0xF00/4 = -0x3C0 → 0x14 | (-0x3C0 & 0x3FFFFFF) = 0x17FFFC40
-        let result = relocate_displaced_aarch64(&b_insn, 0x1000, 0x2000)
+        let result = relocate_displaced_aarch64(&b_insn, 0x1000, 0x2000, CallMode::Link)
             .expect("B relocation should succeed");
         let relocated = u32::from_le_bytes(result[0..4].try_into().expect("slice is 4 bytes"));
         // Verify it's still a B instruction

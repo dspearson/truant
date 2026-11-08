@@ -432,3 +432,106 @@ pub fn load_segments(file: &[u8]) -> Vec<(u64, u64, u64, u64)> {
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// A tiny symbolic evaluator for the instructions around a relocated call
+// ---------------------------------------------------------------------------
+
+/// A value in [`trace`]: either a known constant or "whatever register `n` held when the
+/// traced sequence began".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Val {
+    Const(u64),
+    Reg(u32),
+}
+
+/// How a traced sequence ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// `b <address>`
+    Direct(u64),
+    /// `br xN`, with the value of the register.
+    Indirect(Val),
+    /// The sequence ran out without a branch.
+    FallsThrough,
+}
+
+/// What a straight-line sequence did to x30 and where it jumped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trace {
+    /// The value of x30 when the sequence branched away (`Reg(30)` if never written).
+    pub x30: Val,
+    pub end: End,
+    /// Number of `bl` / `blr` instructions seen.
+    pub links: usize,
+}
+
+fn reg_num(name: &str) -> Option<u32> {
+    let n = name.trim().strip_prefix('x')?;
+    n.parse().ok().filter(|&n| n <= 30)
+}
+
+fn imm(text: &str) -> Option<u64> {
+    let t = text.trim().strip_prefix('#')?;
+    if let Some(hex) = t.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<i64>().ok().map(|v| v as u64)
+    }
+}
+
+/// Follow `insns` (all of them straight-line up to the first unconditional branch) and
+/// report the final x30 and the branch. Understands `mov xd, xs`, `adr`, `adrp`,
+/// `add xd, xn, #imm`, `b`, `br`, `bl` and `blr`; anything else panics, so a change in
+/// what the generator emits is noticed instead of silently ignored.
+pub fn trace(insns: &[Insn]) -> Trace {
+    let mut regs: [Val; 31] = std::array::from_fn(|n| Val::Reg(n as u32));
+    let mut links = 0;
+    for i in insns {
+        let ops: Vec<&str> = i.ops.split(", ").collect();
+        match i.mnemonic.as_str() {
+            "mov" => {
+                let (d, s) = (reg_num(ops[0]).unwrap(), reg_num(ops[1]).unwrap());
+                regs[d as usize] = regs[s as usize];
+            }
+            "adr" | "adrp" => {
+                regs[reg_num(ops[0]).unwrap() as usize] = Val::Const(imm(ops[1]).unwrap());
+            }
+            "add" => {
+                let (d, n) = (reg_num(ops[0]).unwrap(), reg_num(ops[1]).unwrap());
+                let Val::Const(c) = regs[n as usize] else {
+                    panic!("add on an unknown value: {}", i.text())
+                };
+                regs[d as usize] = Val::Const(c.wrapping_add(imm(ops[2]).unwrap()));
+            }
+            "b" => {
+                return Trace {
+                    x30: regs[30],
+                    end: End::Direct(branch_target(i).unwrap()),
+                    links,
+                };
+            }
+            "br" => {
+                return Trace {
+                    x30: regs[30],
+                    end: End::Indirect(regs[reg_num(ops[0]).unwrap() as usize]),
+                    links,
+                };
+            }
+            "bl" | "blr" => {
+                links += 1;
+                return Trace {
+                    x30: Val::Reg(30),
+                    end: End::FallsThrough,
+                    links,
+                };
+            }
+            other => panic!("trace: unexpected instruction `{}`", other),
+        }
+    }
+    Trace {
+        x30: regs[30],
+        end: End::FallsThrough,
+        links,
+    }
+}

@@ -9,6 +9,8 @@
 
 use anyhow::Result;
 
+use super::asm;
+
 /// Sign-extend a value from `bits` width to i64.
 pub(crate) fn sign_extend(val: u32, bits: u32) -> i64 {
     let shift = 64 - bits;
@@ -180,4 +182,88 @@ pub(crate) fn relocate_pc_relative(raw: u32, original_va: u64, new_va: u64) -> R
             raw
         );
     }
+}
+
+/// A call instruction among the displaced instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Call {
+    /// `BL`, with the absolute address of the callee.
+    Direct(u64),
+    /// `BLR xN`.
+    Indirect(u32),
+    /// `BLRAA`, `BLRAB`, `BLRAAZ` or `BLRABZ`: a call that authenticates its target.
+    Authenticated,
+}
+
+/// What to do with a call in a displaced window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallMode {
+    /// Keep the call as it is. The callee returns into the instruction after the relocated
+    /// call, which is what code that runs after the call (a post hook) needs.
+    Link,
+    /// Make x30 point at the original code after the call and jump to the callee, so that
+    /// the callee returns into the original code and an unwinder finds a frame described by
+    /// the original unwind tables. Nothing after the call in the window runs.
+    ReturnToOriginal,
+}
+
+/// Recognise a call instruction located at `va`.
+pub(crate) fn decode_call(raw: u32, va: u64) -> Option<Call> {
+    if raw & 0xFC00_0000 == 0x9400_0000 {
+        let offset = sign_extend(raw & 0x03FF_FFFF, 26) * 4;
+        return Some(Call::Direct(va.wrapping_add(offset as u64)));
+    }
+    if raw & 0xFFFF_FC1F == 0xD63F_0000 {
+        return Some(Call::Indirect((raw >> 5) & 0x1F));
+    }
+    // BLRAAZ/BLRABZ are D63F08xx/D63F0Cxx, BLRAA/BLRAB D73F08xx/D73F0Cxx.
+    if raw & 0xFEFF_F800 == 0xD63F_0800 {
+        return Some(Call::Authenticated);
+    }
+    None
+}
+
+/// Append `call` (found at `orig_va`, now placed at `new_va`) to `code` as `x30 = <the
+/// original code after the call>; jump to the callee`.
+///
+/// * `BL target` becomes `adr x30, <return>` (or `adrp` + `add` when it is more than 1 MiB
+///   away) followed by `b target`.
+/// * `BLR xN` becomes `mov x16, xN; adr x30, <return>; br x16`. The copy comes first because
+///   N may be 30 itself, and x16 (or x17, which needs no copy) rather than N makes the jump
+///   one that a BTI-guarded callee starting with `bti c` accepts. x16 and x17 are the
+///   intra-procedure-call scratch registers, which a call may clobber anyway.
+///
+/// A pointer-authenticating call is refused: reproducing it needs the modifier register
+/// preserved across the rewrite.
+pub(crate) fn emit_call_as_jump(
+    code: &mut Vec<u8>,
+    call: Call,
+    orig_va: u64,
+    new_va: u64,
+) -> Result<()> {
+    let start = code.len();
+    let here = |code: &Vec<u8>| new_va + (code.len() - start) as u64;
+    let return_va = orig_va.wrapping_add(4);
+    match call {
+        Call::Authenticated => anyhow::bail!(
+            "the pointer-authenticating call at 0x{orig_va:x} (BLRAA/BLRAB/BLRAAZ/BLRABZ) cannot \
+             be relocated"
+        ),
+        Call::Indirect(n) => {
+            let via = if n == 16 || n == 17 {
+                n
+            } else {
+                code.extend_from_slice(&asm::encode_mov_reg(16, n));
+                16
+            };
+            asm::emit_adr_checked(code, 30, here(code), return_va)?;
+            code.extend_from_slice(&asm::encode_br(via));
+        }
+        Call::Direct(target) => {
+            asm::emit_adr_checked(code, 30, here(code), return_va)?;
+            let offset = asm::branch_offset(here(code), target)?;
+            code.extend_from_slice(&asm::encode_b(offset));
+        }
+    }
+    Ok(())
 }

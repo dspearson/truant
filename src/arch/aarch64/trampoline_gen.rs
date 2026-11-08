@@ -54,7 +54,9 @@ const FORKSRV_FD: u32 = 198;
 const AT_FDCWD_U32: u32 = 0xFFFF_FF9C;
 
 use super::asm;
-use super::relocation::{is_pc_relative, relocate_pc_relative, sign_extend};
+use super::relocation::{
+    decode_call, emit_call_as_jump, is_pc_relative, relocate_pc_relative, sign_extend,
+};
 
 /// Extract the original branch target VA from a conditional branch instruction that can
 /// benefit from branch island synthesis.
@@ -268,7 +270,10 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
             let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             let displaced_insn_va = trampoline_va + code.len() as u64;
 
-            if is_pc_relative(raw) {
+            if let Some(call) = decode_call(raw, block.va) {
+                // A call must return into the original code (see `emit_call_as_jump`).
+                emit_call_as_jump(&mut code, call, block.va, displaced_insn_va)?;
+            } else if is_pc_relative(raw) {
                 match relocate_pc_relative(raw, block.va, displaced_insn_va) {
                     Ok(relocated) => {
                         code.extend_from_slice(&relocated.to_le_bytes());
@@ -324,7 +329,18 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
                 let original_insn_va = block.va + offset as u64;
                 let displaced_insn_va = pair_base_va + offset as u64;
 
-                if is_pc_relative(raw) {
+                if let Some(call) = decode_call(raw, original_insn_va) {
+                    // Only the last instruction of a window can be a call: nothing after
+                    // it would run.
+                    if i != 1 {
+                        return Err(anyhow::anyhow!(
+                            "call in the middle of the displaced pair at 0x{:x}",
+                            block.va
+                        ));
+                    }
+                    let call_va = trampoline_va + code.len() as u64;
+                    emit_call_as_jump(&mut code, call, original_insn_va, call_va)?;
+                } else if is_pc_relative(raw) {
                     match relocate_pc_relative(raw, original_insn_va, displaced_insn_va) {
                         Ok(relocated) => {
                             code.extend_from_slice(&relocated.to_le_bytes());
