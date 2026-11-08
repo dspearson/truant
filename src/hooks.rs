@@ -3,7 +3,7 @@
 //! Reads a TOML hook specification and resolves symbol names / hex VAs to
 //! concrete file offsets and displaced bytes, ready for trampoline generation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -290,6 +290,10 @@ trait HookResolver {
     fn handler_names_are_c_identifiers(&self) -> bool {
         false
     }
+    /// Why library handlers (`handler = ...`) cannot work for this binary, if they cannot.
+    fn library_handler_problem(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Generic hook resolution using a platform-specific `HookResolver`.
@@ -302,6 +306,16 @@ fn resolve_hooks_generic(
     let mut return_slot_counter = 0usize;
 
     for (i, hook) in config.hook.iter().enumerate() {
+        if hook.handler.is_some()
+            && let Some(problem) = resolver.library_handler_problem()
+        {
+            bail!(
+                "hook[{}] (target={}): 'handler' cannot be used: {}",
+                i,
+                hook.target,
+                problem,
+            );
+        }
         let target_va = match parse_target(&hook.target) {
             TargetSpec::Va(va) => va,
             TargetSpec::Symbol(name) => resolver.lookup_symbol(i, &name)?,
@@ -373,16 +387,18 @@ fn resolve_hooks_generic(
 
 /// Resolve hook definitions to concrete VAs and displaced bytes.
 ///
-/// Scans both `.symtab` and `.dynsym` for symbol name lookups.
+/// A symbol name is looked up among the symbols that `.symtab` and `.dynsym` define. A
+/// name that is an import (a function of another object) resolves to the PLT stub that the
+/// program calls it through, which is where the hook goes.
 pub fn resolve_hooks(
     config: &HookConfig,
     data: &[u8],
     ctx: &ElfContext,
     min_displaced_bytes: usize,
 ) -> Result<Vec<ResolvedHook>> {
-    let sym_map = build_symbol_map(data)?;
+    let symbols = ElfSymbols::parse(data)?;
     let resolver = ElfResolver {
-        sym_map,
+        symbols,
         data,
         ctx,
         min_displaced_bytes,
@@ -390,22 +406,303 @@ pub fn resolve_hooks(
     resolve_hooks_generic(config, &resolver)
 }
 
+/// A symbol that an ELF binary defines.
+#[derive(Debug, Clone, Copy)]
+struct SymbolDef {
+    va: u64,
+    /// `STB_LOCAL`, `STB_GLOBAL` or `STB_WEAK`.
+    binding: u8,
+    /// `STT_FUNC`, `STT_GNU_IFUNC`, ...
+    kind: u8,
+}
+
+/// The names that an ELF binary can be hooked by.
+#[derive(Debug, Default)]
+struct ElfSymbols {
+    /// Defined symbols by name, one entry per distinct address (a symbol that both
+    /// `.symtab` and `.dynsym` list is one entry).
+    defined: HashMap<String, Vec<SymbolDef>>,
+    /// Imported functions the program calls through a PLT stub, with the stub's address.
+    plt_stubs: HashMap<String, u64>,
+    /// Every imported name (undefined symbol), whether or not it has a stub.
+    imports: HashSet<String>,
+}
+
+impl ElfSymbols {
+    fn parse(data: &[u8]) -> Result<Self> {
+        use goblin::elf::Elf;
+
+        let elf = Elf::parse(data).context("failed to parse ELF for symbol resolution")?;
+        let mut symbols = ElfSymbols::default();
+        // A non-PIE executable that takes an imported function's address gets a canonical
+        // PLT entry, and the undefined dynamic symbol carries that entry's address.
+        let mut canonical: HashMap<String, u64> = HashMap::new();
+
+        for (table, strtab) in [(&elf.syms, &elf.strtab), (&elf.dynsyms, &elf.dynstrtab)] {
+            for sym in table.iter() {
+                let Some(name) = strtab.get_at(sym.st_name).filter(|n| !n.is_empty()) else {
+                    continue;
+                };
+                if sym.st_shndx == 0 {
+                    // SHN_UNDEF: defined by another object.
+                    symbols.imports.insert(name.to_string());
+                    if sym.st_value != 0 {
+                        canonical.entry(name.to_string()).or_insert(sym.st_value);
+                    }
+                    continue;
+                }
+                if sym.st_value == 0 {
+                    continue;
+                }
+                let defs = symbols.defined.entry(name.to_string()).or_default();
+                if defs.iter().all(|d| d.va != sym.st_value) {
+                    defs.push(SymbolDef {
+                        va: sym.st_value,
+                        binding: sym.st_bind(),
+                        kind: sym.st_type(),
+                    });
+                }
+            }
+        }
+
+        symbols.plt_stubs = find_plt_stubs(&elf, data);
+        for (name, va) in canonical {
+            symbols.plt_stubs.entry(name).or_insert(va);
+        }
+        Ok(symbols)
+    }
+}
+
+/// The PLT stub of every imported function that the binary calls through one.
+///
+/// A stub is a few instructions that jump through a GOT slot, and the relocation of that
+/// slot names the import. So decode the PLT sections for the jumps through the GOT, then map
+/// the slot of each to the name its relocation (`JUMP_SLOT` or `GLOB_DAT`) gives. This
+/// covers the classic lazy `.plt`, the `endbr64` stubs of `.plt.sec` and `.plt.got`,
+/// without relying on any entry size or the order of the relocations.
+fn find_plt_stubs(elf: &goblin::elf::Elf, data: &[u8]) -> HashMap<String, u64> {
+    use goblin::elf::{header::EM_AARCH64, reloc};
+
+    let aarch64 = elf.header.e_machine == EM_AARCH64;
+    let (jump_slot, glob_dat) = if aarch64 {
+        (reloc::R_AARCH64_JUMP_SLOT, reloc::R_AARCH64_GLOB_DAT)
+    } else {
+        (reloc::R_X86_64_JUMP_SLOT, reloc::R_X86_64_GLOB_DAT)
+    };
+
+    // GOT slot -> the import that fills it.
+    let mut slots: HashMap<u64, &str> = HashMap::new();
+    for r in elf.pltrelocs.iter().chain(elf.dynrelas.iter()) {
+        if r.r_type != jump_slot && r.r_type != glob_dat {
+            continue;
+        }
+        let Some(sym) = elf.dynsyms.get(r.r_sym) else {
+            continue;
+        };
+        if sym.st_shndx != 0 {
+            continue;
+        }
+        if let Some(name) = elf.dynstrtab.get_at(sym.st_name).filter(|n| !n.is_empty()) {
+            slots.entry(r.r_offset).or_insert(name);
+        }
+    }
+
+    // name -> (section rank, stub); a better-ranked section wins.
+    let mut found: HashMap<&str, (u8, u64)> = HashMap::new();
+    for sh in &elf.section_headers {
+        let rank = match elf.shdr_strtab.get_at(sh.sh_name) {
+            Some(".plt.sec") => 0,
+            Some(".plt") => 1,
+            Some(".plt.got") => 2,
+            _ => continue,
+        };
+        let Some(bytes) = file_range(data, sh.sh_offset, sh.sh_size) else {
+            continue;
+        };
+        let stubs = if aarch64 {
+            aarch64_plt_stubs(bytes, sh.sh_addr)
+        } else {
+            x86_64_plt_stubs(bytes, sh.sh_addr)
+        };
+        for (stub_va, slot_va) in stubs {
+            if let Some(&name) = slots.get(&slot_va)
+                && found.get(name).is_none_or(|&(best, _)| rank < best)
+            {
+                found.insert(name, (rank, stub_va));
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(name, (_, va))| (name.to_string(), va))
+        .collect()
+}
+
+/// `data[offset..offset + size]`, or `None` when the range is not inside the file.
+fn file_range(data: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(usize::try_from(size).ok()?)?;
+    data.get(start..end)
+}
+
+/// The stubs of an x86-64 PLT section at `va`, as (address of the stub, GOT slot it jumps
+/// through). A stub is `[endbr64] [bnd] jmp qword [rip + disp]`; the address is that of the
+/// `endbr64` when there is one, because that is where a call lands.
+fn x86_64_plt_stubs(bytes: &[u8], va: u64) -> Vec<(u64, u64)> {
+    use iced_x86::{Code, Decoder, DecoderOptions};
+
+    let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+    let mut stubs = Vec::new();
+    let mut endbr: Option<u64> = None;
+    while decoder.can_decode() {
+        let insn = decoder.decode();
+        if insn.code() == Code::Endbr64 {
+            endbr = Some(insn.ip());
+            continue;
+        }
+        if insn.code() == Code::Jmp_rm64 && insn.is_ip_rel_memory_operand() {
+            let start = endbr.filter(|&ip| ip + 4 == insn.ip()).unwrap_or(insn.ip());
+            stubs.push((start, insn.ip_rel_memory_address()));
+        }
+        endbr = None;
+    }
+    stubs
+}
+
+/// The stubs of an AArch64 PLT section at `va`, as (address of the stub, GOT slot it loads
+/// from). A stub is `[bti] adrp x16, page; ldr x17, [x16, #off]; add x16, x16, #off; br x17`;
+/// the address is that of the `bti` when there is one, because that is where a call lands
+/// (and it is a position-independent instruction to displace).
+fn aarch64_plt_stubs(bytes: &[u8], va: u64) -> Vec<(u64, u64)> {
+    const BTI_C: u32 = 0xD503_245F;
+    const BTI_J: u32 = 0xD503_249F;
+    const BTI_JC: u32 = 0xD503_24DF;
+
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mut stubs = Vec::new();
+    for i in 0..words.len().saturating_sub(1) {
+        let (adrp, ldr) = (words[i], words[i + 1]);
+        // adrp x16, <page>   and   ldr x17, [x16, #imm]
+        if adrp & 0x9F00_001F != 0x9000_0010 || ldr & 0xFFC0_03FF != 0xF940_0211 {
+            continue;
+        }
+        let pc = va.wrapping_add(4 * i as u64);
+        let imm21 = (((adrp >> 5) & 0x7_FFFF) << 2) | ((adrp >> 29) & 3);
+        let imm21 = ((imm21 as i32) << 11) >> 11; // sign-extend 21 bits
+        let page = (pc & !0xFFF).wrapping_add((i64::from(imm21) << 12) as u64);
+        let slot = page.wrapping_add(u64::from((ldr >> 10) & 0xFFF) * 8);
+        let start = if i > 0 && matches!(words[i - 1], BTI_C | BTI_J | BTI_JC) {
+            pc - 4
+        } else {
+            pc
+        };
+        stubs.push((start, slot));
+    }
+    stubs
+}
+
 struct ElfResolver<'a> {
-    sym_map: HashMap<String, u64>,
+    symbols: ElfSymbols,
     data: &'a [u8],
     ctx: &'a ElfContext,
     min_displaced_bytes: usize,
 }
 
-impl HookResolver for ElfResolver<'_> {
-    fn lookup_symbol(&self, index: usize, name: &str) -> Result<u64> {
-        self.sym_map.get(name).copied().ok_or_else(|| {
-            anyhow::anyhow!(
-                "hook[{}]: symbol '{}' not found in binary (searched .symtab and .dynsym)",
+impl ElfResolver<'_> {
+    /// The address for a name that has definitions: the one definition, or an error that
+    /// says why the name cannot be hooked.
+    fn pick_definition(&self, index: usize, name: &str, defs: &[SymbolDef]) -> Result<u64> {
+        let mut candidates = defs.to_vec();
+        candidates.sort_by_key(|d| d.va);
+        if candidates.len() > 1 {
+            // A variable that shares its name with a function does not make it ambiguous.
+            let code: Vec<SymbolDef> = candidates
+                .iter()
+                .copied()
+                .filter(|d| self.ctx.exec_section_for_va(d.va).is_some())
+                .collect();
+            if !code.is_empty() {
+                candidates = code;
+            }
+        }
+        if candidates.len() > 1 {
+            let list: Vec<String> = candidates
+                .iter()
+                .map(|d| {
+                    let binding = match d.binding {
+                        goblin::elf::sym::STB_LOCAL => "local",
+                        goblin::elf::sym::STB_WEAK => "weak",
+                        _ => "global",
+                    };
+                    format!("0x{:x} ({binding})", d.va)
+                })
+                .collect();
+            bail!(
+                "hook[{}]: symbol '{}' is ambiguous, it is defined {} times: {}; use one of these \
+                 addresses as the target instead (for example target = \"0x{:x}\")",
                 index,
                 name,
-            )
-        })
+                candidates.len(),
+                list.join(", "),
+                candidates[0].va,
+            );
+        }
+        let def = candidates[0];
+        if def.kind == goblin::elf::sym::STT_GNU_IFUNC {
+            bail!(
+                "hook[{}]: '{}' is a GNU indirect function (ifunc): its symbol (0x{:x}) is the \
+                 resolver that the dynamic loader runs while it processes relocations, not the \
+                 function the program calls. Hook the implementation that the resolver selects \
+                 (find it with nm or a debugger) by its address instead",
+                index,
+                name,
+                def.va,
+            );
+        }
+        Ok(def.va)
+    }
+}
+
+impl HookResolver for ElfResolver<'_> {
+    fn lookup_symbol(&self, index: usize, name: &str) -> Result<u64> {
+        if let Some(defs) = self.symbols.defined.get(name) {
+            return self.pick_definition(index, name, defs);
+        }
+        if let Some(&stub) = self.symbols.plt_stubs.get(name) {
+            tracing::info!(
+                "hook[{}]: '{}' is imported; hooking its PLT stub at 0x{:x}",
+                index,
+                name,
+                stub,
+            );
+            return Ok(stub);
+        }
+        if self.symbols.imports.contains(name) {
+            bail!(
+                "hook[{}]: '{}' is imported from another object, but the binary has no PLT stub \
+                 for it (calls go through the GOT directly, as when built with -fno-plt), so \
+                 there is no code of its own to hook; use the address of a caller instead",
+                index,
+                name,
+            );
+        }
+        bail!(
+            "hook[{}]: symbol '{}' not found in binary (searched .symtab, .dynsym and the PLT \
+             stubs of imported functions)",
+            index,
+            name,
+        )
+    }
+
+    fn library_handler_problem(&self) -> Option<&'static str> {
+        (!self.ctx.is_dynamic && !self.ctx.is_shared_object).then_some(
+            "the binary is statically linked, and the handler library is loaded into the \
+             program through LD_PRELOAD, which a statically linked executable ignores (the \
+             hook would call address 0); use 'shellcode' for this binary",
+        )
     }
 
     fn verify_executable(&self, index: usize, target: &str, va: u64) -> Result<(u64, u64)> {
@@ -437,36 +734,6 @@ impl HookResolver for ElfResolver<'_> {
     fn handler_names_are_c_identifiers(&self) -> bool {
         true
     }
-}
-
-/// Build a symbol name → VA map from the ELF's .symtab and .dynsym.
-fn build_symbol_map(data: &[u8]) -> Result<std::collections::HashMap<String, u64>> {
-    use goblin::elf::Elf;
-
-    let elf = Elf::parse(data).context("failed to parse ELF for symbol resolution")?;
-    let mut map = std::collections::HashMap::new();
-
-    // .symtab
-    for sym in &elf.syms {
-        if sym.st_value != 0
-            && let Some(name) = elf.strtab.get_at(sym.st_name)
-            && !name.is_empty()
-        {
-            map.entry(name.to_string()).or_insert(sym.st_value);
-        }
-    }
-
-    // .dynsym (override symtab if present in both)
-    for sym in &elf.dynsyms {
-        if sym.st_value != 0
-            && let Some(name) = elf.dynstrtab.get_at(sym.st_name)
-            && !name.is_empty()
-        {
-            map.insert(name.to_string(), sym.st_value);
-        }
-    }
-
-    Ok(map)
 }
 
 /// Resolve hook definitions for Mach-O binaries.
@@ -1082,5 +1349,151 @@ handler = "post_fn"
             }
         }
         assert_eq!(slots, vec![None, Some(0), Some(1), None]);
+    }
+
+    // -----------------------------------------------------------------------
+    // PLT stubs of imports (B6)
+    // -----------------------------------------------------------------------
+
+    /// `jmp qword [rip + disp]` at `ip`, jumping through the GOT slot `slot`.
+    fn jmp_through(ip: u64, slot: u64) -> Vec<u8> {
+        let mut v = vec![0xFF, 0x25];
+        v.extend_from_slice(&((slot as i64 - (ip as i64 + 6)) as i32).to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn test_x86_64_plt_stubs_classic_lazy_plt() {
+        // PLT0 (push GOT+8; jmp *GOT+16), then 16-byte entries: jmp *slot; push n; jmp PLT0.
+        let va = 0x401020u64;
+        let mut code = vec![0xFF, 0x35, 0, 0, 0, 0];
+        code.extend(jmp_through(va + 6, 0x404010));
+        code.extend([0x0F, 0x1F, 0x40, 0x00]); // nop padding to 16
+        for (n, slot) in [0x404018u64, 0x404020].into_iter().enumerate() {
+            let at = va + code.len() as u64;
+            code.extend(jmp_through(at, slot));
+            code.push(0x68); // push n
+            code.extend((n as u32).to_le_bytes());
+            code.push(0xE9); // jmp PLT0
+            code.extend(((va as i64 - (at as i64 + 16)) as i32).to_le_bytes());
+        }
+        let stubs = x86_64_plt_stubs(&code, va);
+        // PLT0 also jumps through the GOT (slot 0x404010); the caller maps slots to names,
+        // and no relocation fills that one.
+        assert_eq!(
+            stubs,
+            [(va + 6, 0x404010), (va + 16, 0x404018), (va + 32, 0x404020)]
+        );
+    }
+
+    #[test]
+    fn test_x86_64_plt_stubs_ibt_stub_starts_at_the_endbr() {
+        // .plt.sec entry: endbr64; bnd jmp *slot(%rip); nopw
+        let va = 0x401070u64;
+        let mut code = vec![0xF3, 0x0F, 0x1E, 0xFA, 0xF2];
+        code.extend(jmp_through(va + 5, 0x404000));
+        code.extend([0x0F, 0x1F, 0x44, 0x00, 0x00]);
+        // .plt.got entry without IBT: jmp *slot; xchg ax, ax
+        let second = va + code.len() as u64;
+        code.extend(jmp_through(second, 0x403fe0));
+        code.extend([0x66, 0x90]);
+        let stubs = x86_64_plt_stubs(&code, va);
+        assert_eq!(stubs, [(va, 0x404000), (second, 0x403fe0)]);
+    }
+
+    #[test]
+    fn test_x86_64_plt_stubs_garbage_and_empty_sections() {
+        assert!(x86_64_plt_stubs(&[], 0x1000).is_empty());
+        assert!(x86_64_plt_stubs(&[0xFF; 33], 0x1000).is_empty());
+        // A jump through a register or an absolute address is not a GOT stub.
+        assert!(x86_64_plt_stubs(&[0xFF, 0xE0, 0xCC, 0xCC], 0x1000).is_empty());
+    }
+
+    /// `adrp x16, page` at `pc`.
+    fn adrp_x16(pc: u64, target_page: u64) -> u32 {
+        let imm21 =
+            (((target_page & !0xFFF) as i64 - (pc & !0xFFF) as i64) >> 12) as u32 & 0x1F_FFFF;
+        0x9000_0010 | ((imm21 & 3) << 29) | ((imm21 >> 2) << 5)
+    }
+
+    /// `ldr x17, [x16, #offset]`
+    fn ldr_x17(offset: u32) -> u32 {
+        0xF940_0211 | ((offset / 8) << 10)
+    }
+
+    fn words(w: &[u32]) -> Vec<u8> {
+        w.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn test_aarch64_plt_stubs() {
+        const BR_X17: u32 = 0xD61F_0220;
+        const ADD_X16: u32 = 0x9100_0210;
+        const BTI_C: u32 = 0xD503_245F;
+        let va = 0x400400u64;
+        // PLT0 (stp; adrp x16; ldr x17 [GOT+16]; add; br), a stub without bti, one with.
+        let plt0 = [
+            0xA9BF_7BF0u32,
+            adrp_x16(va + 4, 0x412000),
+            ldr_x17(0x10),
+            ADD_X16,
+            BR_X17,
+        ];
+        let plain = [adrp_x16(va + 20, 0x412000), ldr_x17(0x18), ADD_X16, BR_X17];
+        let with_bti = [
+            BTI_C,
+            adrp_x16(va + 40, 0x412000),
+            ldr_x17(0x20),
+            ADD_X16,
+            BR_X17,
+        ];
+        let before = [adrp_x16(va + 56, 0x3FF000), ldr_x17(0x8), ADD_X16, BR_X17];
+        let mut all = Vec::new();
+        all.extend(plt0);
+        all.extend(plain);
+        all.extend(with_bti);
+        all.extend(before);
+        let stubs = aarch64_plt_stubs(&words(&all), va);
+        assert_eq!(
+            stubs,
+            [
+                (va + 4, 0x412010),  // PLT0 loads GOT[2]; no relocation fills it
+                (va + 20, 0x412018), // plain stub
+                (va + 36, 0x412020), // starts at the bti, not at the adrp
+                (va + 56, 0x3FF008), // a GOT before the PLT: negative page offset
+            ]
+        );
+        assert!(aarch64_plt_stubs(&[], va).is_empty());
+        assert!(aarch64_plt_stubs(&[1, 2, 3], va).is_empty());
+    }
+
+    /// The words above are what a disassembler calls `adrp x16`, `ldr x17, [x16, #n]`.
+    #[cfg(feature = "aarch64")]
+    #[test]
+    fn test_aarch64_plt_encodings_match_capstone() {
+        use capstone::prelude::*;
+        let cs = Capstone::new()
+            .arm64()
+            .mode(arch::arm64::ArchMode::Arm)
+            .build()
+            .expect("capstone");
+        let text = |w: u32, addr: u64| {
+            let insns = cs.disasm_all(&w.to_le_bytes(), addr).expect("disasm");
+            let i = insns.iter().next().expect("one instruction");
+            format!(
+                "{} {}",
+                i.mnemonic().unwrap_or(""),
+                i.op_str().unwrap_or("")
+            )
+        };
+        assert_eq!(
+            text(adrp_x16(0x400414, 0x412000), 0x400414),
+            "adrp x16, #0x412000"
+        );
+        assert_eq!(
+            text(adrp_x16(0x400414, 0x3FF000), 0x400414),
+            "adrp x16, #0x3ff000"
+        );
+        assert_eq!(text(ldr_x17(0x18), 0), "ldr x17, [x16, #0x18]");
     }
 }
