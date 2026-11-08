@@ -1,7 +1,8 @@
 //! LD_PRELOAD guard-page heap sanitiser for dynamically linked binaries.
 //!
 //! Generates a small C source file and compiles it into a shared library that
-//! overrides malloc/free/calloc/realloc/memalign/aligned_alloc/posix_memalign.
+//! overrides malloc/free/calloc/realloc/reallocarray/memalign/aligned_alloc/posix_memalign/
+//! valloc/pvalloc/malloc_usable_size.
 //! Every allocation uses mmap + a trailing PROT_NONE guard page; free marks
 //! the entire region PROT_NONE. This catches heap-buffer-overflow, use-after-free,
 //! and double-free via SIGSEGV.
@@ -27,6 +28,7 @@ const PRELOAD_SOURCE: &str = r#"/* truant heap sanitiser -- LD_PRELOAD guard-pag
  *   TRUANT_HEAP_SAN_QUARANTINE_BYTES    mapped bytes kept (default 64M; K, M and G suffixes)
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -164,9 +166,23 @@ static void *guard_alloc(size_t size, size_t alignment) {
     return (void *)user_ptr;
 }
 
+/* The header of one of our blocks, or NULL for a pointer that is not ours. The header is the
+ * 32 bytes before the pointer. For a pointer from another allocator those bytes can lie on a
+ * page that is not mapped (the first chunk of a heap, a big block that is a mapping of its
+ * own), and reading them would fault; a page other than the pointer's own is therefore
+ * probed with mincore first, which reports an unmapped page as an error. A page of one of
+ * our freed blocks is mapped (without access), so reading its header still faults: that is
+ * how a double free is noticed. */
 static struct heap_meta *get_meta(void *ptr) {
     if (!ptr || (uintptr_t)ptr < PAGE_SIZE) return (void *)0;
-    struct heap_meta *m = (struct heap_meta *)((uintptr_t)ptr - 32);
+    uintptr_t hdr = (uintptr_t)ptr - 32;
+    uintptr_t page = hdr & ~(uintptr_t)(PAGE_SIZE - 1);
+    if (page != ((uintptr_t)ptr & ~(uintptr_t)(PAGE_SIZE - 1))) {
+        unsigned char vec;
+        if (syscall(SYS_mincore, page, (size_t)PAGE_SIZE, &vec) != 0)
+            return (void *)0;
+    }
+    struct heap_meta *m = (struct heap_meta *)hdr;
     if (m->magic != MAGIC) return (void *)0;
     return m;
 }
@@ -287,13 +303,45 @@ static void release(struct heap_meta *meta) {
     quarantine_add(base, total);
 }
 
+/* ---- Blocks this library did not allocate ----
+ * A pointer without our header belongs to whoever made it: memory from before the library
+ * took effect, from a function it does not replace, from another allocator. It goes back to
+ * the allocator behind this library, found lazily with dlsym(RTLD_NEXT, ...) (dlsym may call
+ * calloc, which needs none of this). realloc used to give such a block a size of 0, copy
+ * nothing, and leave the old block alone. */
+static void  (*orig_free)(void *);
+static void *(*orig_realloc)(void *, size_t);
+static size_t (*orig_usable_size)(void *);
+
+static void resolve_foreign(void) {
+    if (!orig_free) orig_free = (void (*)(void *))dlsym(RTLD_NEXT, "free");
+    if (!orig_realloc) orig_realloc = (void *(*)(void *, size_t))dlsym(RTLD_NEXT, "realloc");
+    if (!orig_usable_size)
+        orig_usable_size = (size_t (*)(void *))dlsym(RTLD_NEXT, "malloc_usable_size");
+}
+
+static void foreign_free(void *ptr) {
+    resolve_foreign();
+    if (orig_free) orig_free(ptr);
+}
+
+static void *foreign_realloc(void *ptr, size_t new_size) {
+    resolve_foreign();
+    if (!orig_realloc) {
+        errno = ENOMEM;     /* cannot move it without losing it: fail, the block stays valid */
+        return (void *)0;
+    }
+    return orig_realloc(ptr, new_size);
+}
+
 void *malloc(size_t size) {
     return guard_alloc(size, 16);
 }
 
 void free(void *ptr) {
+    if (!ptr) return;
     struct heap_meta *meta = get_meta(ptr);
-    if (!meta) return;
+    if (!meta) { foreign_free(ptr); return; }
     check_canary(meta, ptr, "free");
     release(meta);
 }
@@ -310,26 +358,59 @@ void *calloc(size_t count, size_t size) {
 
 void *realloc(void *ptr, size_t new_size) {
     if (!ptr) return guard_alloc(new_size, 16);
-    if (!new_size) { free(ptr); return (void *)0; }
 
     struct heap_meta *meta = get_meta(ptr);
-    size_t old_size = 0;
-    if (meta) {
-        check_canary(meta, ptr, "realloc");
-        old_size = meta->requested_size;
-    }
+    if (!meta) return foreign_realloc(ptr, new_size);
+    if (!new_size) { free(ptr); return (void *)0; }
+    check_canary(meta, ptr, "realloc");
+    size_t old_size = meta->requested_size;
 
     void *new_ptr = guard_alloc(new_size, 16);
     if (!new_ptr) return (void *)0;
 
-    if (meta) {
-        size_t n = old_size < new_size ? old_size : new_size;
-        const char *s = (const char *)ptr;
-        char *d = (char *)new_ptr;
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-        release(meta);
-    }
+    size_t n = old_size < new_size ? old_size : new_size;
+    const char *s = (const char *)ptr;
+    char *d = (char *)new_ptr;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    release(meta);
     return new_ptr;
+}
+
+void *reallocarray(void *ptr, size_t nmemb, size_t size) {
+    size_t total;
+    if (__builtin_mul_overflow(nmemb, size, &total)) {
+        errno = ENOMEM;
+        return (void *)0;
+    }
+    return realloc(ptr, total);
+}
+
+/* What the caller may use: exactly what was asked for (the padding behind it is the canary). */
+size_t malloc_usable_size(void *ptr) {
+    if (!ptr) return 0;
+    struct heap_meta *meta = get_meta(ptr);
+    if (meta) return meta->requested_size;
+    resolve_foreign();
+    return orig_usable_size ? orig_usable_size(ptr) : 0;
+}
+
+void *valloc(size_t size) {
+    return guard_alloc(size, PAGE_SIZE);
+}
+
+/* Like valloc, with the size rounded up to a whole number of pages (at least one). */
+void *pvalloc(size_t size) {
+    size_t rounded;
+    if (size == 0) {
+        rounded = PAGE_SIZE;
+    } else {
+        if (__builtin_add_overflow(size, (size_t)(PAGE_SIZE - 1), &rounded)) {
+            errno = ENOMEM;
+            return (void *)0;
+        }
+        rounded &= ~(size_t)(PAGE_SIZE - 1);
+    }
+    return guard_alloc(rounded, PAGE_SIZE);
 }
 
 void *memalign(size_t alignment, size_t size) {
@@ -493,9 +574,23 @@ static void *guard_alloc(size_t size, size_t alignment) {
     return (void *)user_ptr;
 }
 
+/* The header of one of our blocks, or NULL for a pointer that is not ours. The header is the
+ * 32 bytes before the pointer. For a pointer from another allocator those bytes can lie on a
+ * page that is not mapped (the first chunk of a heap, a big block that is a mapping of its
+ * own), and reading them would fault; a page other than the pointer's own is therefore
+ * probed with mincore first, which reports an unmapped page as an error. A page of one of
+ * our freed blocks is mapped (without access), so reading its header still faults: that is
+ * how a double free is noticed. */
 static struct heap_meta *get_meta(void *ptr) {
     if (!ptr || (uintptr_t)ptr < PAGE_SIZE) return (void *)0;
-    struct heap_meta *m = (struct heap_meta *)((uintptr_t)ptr - 32);
+    uintptr_t hdr = (uintptr_t)ptr - 32;
+    uintptr_t page = hdr & ~(uintptr_t)(PAGE_SIZE - 1);
+    if (page != ((uintptr_t)ptr & ~(uintptr_t)(PAGE_SIZE - 1))) {
+        char vec;
+        if (mincore((void *)page, (size_t)PAGE_SIZE, (void *)&vec) != 0)
+            return (void *)0;
+    }
+    struct heap_meta *m = (struct heap_meta *)hdr;
     if (m->magic != MAGIC) return (void *)0;
     return m;
 }
@@ -617,9 +712,13 @@ void *truant_malloc(size_t size) {
     return guard_alloc(size, 16);
 }
 
+/* A pointer without our header belongs to whoever made it (memory from before the library took
+ * effect, from a function dyld does not interpose, from another allocator): it goes back to
+ * libc. Calls made inside this library are not interposed, so free and realloc here are
+ * libc's. realloc used to give such a block a size of 0, copy nothing and leave it alone. */
 void truant_free(void *ptr) {
     struct heap_meta *meta = get_meta(ptr);
-    if (!meta) return;
+    if (!meta) { free(ptr); return; }
     check_canary(meta, ptr, "free");
     release(meta);
 }
@@ -638,23 +737,23 @@ void *truant_realloc(void *ptr, size_t new_size) {
     if (!new_size) { truant_free(ptr); return (void *)0; }
 
     struct heap_meta *meta = get_meta(ptr);
-    size_t old_size = 0;
-    if (meta) {
-        check_canary(meta, ptr, "realloc");
-        old_size = meta->requested_size;
-    }
+    if (!meta) return realloc(ptr, new_size);
+    check_canary(meta, ptr, "realloc");
+    size_t old_size = meta->requested_size;
 
     void *new_ptr = guard_alloc(new_size, 16);
     if (!new_ptr) return (void *)0;
 
-    if (meta) {
-        size_t n = old_size < new_size ? old_size : new_size;
-        const char *s = (const char *)ptr;
-        char *d = (char *)new_ptr;
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-        release(meta);
-    }
+    size_t n = old_size < new_size ? old_size : new_size;
+    const char *s = (const char *)ptr;
+    char *d = (char *)new_ptr;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    release(meta);
     return new_ptr;
+}
+
+void *truant_valloc(size_t size) {
+    return guard_alloc(size, PAGE_SIZE);
 }
 
 void *truant_memalign(size_t alignment, size_t size) {
@@ -681,6 +780,8 @@ __attribute__((used)) static const interpose_t interpose_calloc
     __attribute__((section("__DATA,__interpose"))) = { (void *)truant_calloc, (void *)calloc };
 __attribute__((used)) static const interpose_t interpose_realloc
     __attribute__((section("__DATA,__interpose"))) = { (void *)truant_realloc, (void *)realloc };
+__attribute__((used)) static const interpose_t interpose_valloc
+    __attribute__((section("__DATA,__interpose"))) = { (void *)truant_valloc, (void *)valloc };
 __attribute__((used)) static const interpose_t interpose_posix_memalign
     __attribute__((section("__DATA,__interpose"))) = { (void *)truant_posix_memalign, (void *)posix_memalign };
 #endif
@@ -707,10 +808,11 @@ pub fn generate_preload_lib(output_path: &Path, is_macho: bool) -> Result<PathBu
     } else {
         &["-shared", "-fPIC", "-O2"]
     };
+    // dlsym lives in libdl on older glibc; a library only counts when it follows the source.
     let compiled = compile_shared_library(
         "heap san preload library",
         compile_args,
-        &[],
+        &["-ldl"],
         &lib_path,
         &src_path,
     );
@@ -917,9 +1019,21 @@ static void *guard_alloc(size_t size, size_t alignment) {
     return (void *)user_ptr;
 }
 
+/* The header of one of our blocks, or NULL for a pointer that is not ours. The header is the
+ * 32 bytes before the pointer. For a pointer from another allocator those bytes can lie on a
+ * page that is not committed, and reading them would fault; a page other than the pointer's
+ * own is therefore checked with VirtualQuery first. A page of one of our freed blocks is
+ * committed (without access), so reading its header still faults: that is how a double free
+ * is noticed. */
 static struct heap_meta *get_meta(void *ptr) {
     if (!ptr || (uintptr_t)ptr < PAGE_SIZE) return NULL;
-    struct heap_meta *m = (struct heap_meta *)((uintptr_t)ptr - 32);
+    uintptr_t hdr = (uintptr_t)ptr - 32;
+    if ((hdr & ~(uintptr_t)(PAGE_SIZE - 1)) != ((uintptr_t)ptr & ~(uintptr_t)(PAGE_SIZE - 1))) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((void *)hdr, &mbi, sizeof mbi) == 0 || mbi.State != MEM_COMMIT)
+            return NULL;
+    }
+    struct heap_meta *m = (struct heap_meta *)hdr;
     if (m->magic != MAGIC) return NULL;
     return m;
 }
@@ -1091,20 +1205,22 @@ __declspec(dllexport) void *truant_realloc(void *ptr, size_t new_size) {
     if (!new_size) { truant_free(ptr); return NULL; }
 
     struct heap_meta *meta = get_meta(ptr);
-    size_t old_size = 0;
-    if (meta) {
-        check_canary(meta, ptr, "realloc");
-        old_size = (size_t)meta->requested_size;
+    if (!meta) {
+        /* Not our allocation (memory from a runtime function the DLL does not replace, from
+         * before it took effect): the runtime it came from resizes it, contents and all. */
+        if (orig_realloc) return orig_realloc(ptr, new_size);
+        errno = ENOMEM;     /* cannot move it without losing it: fail, the block stays valid */
+        return NULL;
     }
+    check_canary(meta, ptr, "realloc");
+    size_t old_size = (size_t)meta->requested_size;
 
     void *new_ptr = guard_alloc(new_size, 16);
     if (!new_ptr) return NULL;
 
-    if (meta) {
-        size_t n = old_size < new_size ? old_size : new_size;
-        memcpy(new_ptr, ptr, n);
-        release(meta);
-    }
+    size_t n = old_size < new_size ? old_size : new_size;
+    memcpy(new_ptr, ptr, n);
+    release(meta);
     return new_ptr;
 }
 
@@ -1470,11 +1586,13 @@ void *truant_malloc(size_t);
 void truant_free(void *);
 void *truant_calloc(size_t, size_t);
 void *truant_realloc(void *, size_t);
+void *truant_valloc(size_t);
 int truant_posix_memalign(void **, size_t, size_t);
 #define malloc truant_malloc
 #define free truant_free
 #define calloc truant_calloc
 #define realloc truant_realloc
+#define valloc truant_valloc
 #define posix_memalign truant_posix_memalign
 "#;
 
@@ -1588,6 +1706,38 @@ int truant_posix_memalign(void **, size_t, size_t);
     /// Exit code of the canary fixture's SIGSEGV handler.
     #[cfg(target_os = "linux")]
     const CRASHED: i32 = 139;
+
+    /// macOS has valloc, but pvalloc and malloc_usable_size are glibc's, and reallocarray is
+    /// not interposed there (it is not in every SDK), so the fixture leaves those out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn macos_variant_covers_valloc_and_keeps_foreign_blocks() {
+        let Some(harness) = MacosHarness::build(
+            include_str!("../tests/fixtures/sanitiser_interposers.c"),
+            &["-DNO_PVALLOC", "-DNO_REALLOCARRAY", "-DNO_USABLE_SIZE"],
+        ) else {
+            return;
+        };
+        // Blocks of the system allocator survive realloc and can be freed.
+        let out = harness.run(&[]);
+        assert!(
+            out.status.success() && out.stdout == b"foreign ok\nOK\n",
+            "macOS variant failed: {:?}\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // A valloc block has a guard page like any other.
+        for size in ["100", "4096"] {
+            let out = harness.run(&["valloc", size]);
+            assert_eq!(
+                out.status.code(),
+                Some(CRASHED),
+                "an overflow of a valloc({size}) block went unnoticed: {:?}",
+                out
+            );
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

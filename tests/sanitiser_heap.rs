@@ -396,3 +396,49 @@ int main(void) {
     );
     assert_eq!(got.signal, Some(11), "{}", got.describe());
 }
+
+// ---------------------------------------------------------------------------------------
+// C4: the other allocation functions, and blocks the library did not allocate
+// ---------------------------------------------------------------------------------------
+
+const INTERPOSERS: &str = include_str!("fixtures/sanitiser_interposers.c");
+
+#[test]
+fn every_allocation_function_is_covered_and_foreign_blocks_keep_their_data() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let got = build_and_run("interposers", INTERPOSERS, &[]);
+    assert_eq!(got.code, Some(0), "{}", got.describe());
+    let stdout = String::from_utf8_lossy(&got.stdout);
+    // "foreign ok" proves the foreign-block checks ran (they skip when libc.so.6 is missing).
+    assert_eq!(stdout, "foreign ok\nOK\n", "{}", got.describe());
+}
+
+#[test]
+fn overflowing_a_valloc_pvalloc_or_reallocarray_block_is_reported() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let bin = compile_bin_flags(dir.path(), "interposers", INTERPOSERS, &["-O0"]);
+    let lib = preload_lib(dir.path());
+    for (function, size) in [
+        ("valloc", 100),
+        ("valloc", 4096),
+        ("pvalloc", 100),
+        ("pvalloc", 4096),
+        ("pvalloc", 5000),
+        ("reallocarray", 100),
+        ("reallocarray", 16),
+    ] {
+        let size_arg = size.to_string();
+        let got = run_preloaded(&bin, &lib, &[function, &size_arg]);
+        assert_eq!(
+            got.code,
+            Some(CRASHED),
+            "an overflow of {function}({size}) went unnoticed: {}",
+            got.describe()
+        );
+    }
+}

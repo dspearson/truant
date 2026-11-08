@@ -20,6 +20,7 @@ const RUNNER: &str = include_str!("fixtures/sanitiser_win_runner.c");
 const HUGE: &str = include_str!("fixtures/sanitiser_huge.c");
 const CANARY: &str = include_str!("fixtures/sanitiser_canary.c");
 const QUARANTINE: &str = include_str!("fixtures/sanitiser_win_quarantine.c");
+const FOREIGN: &str = include_str!("fixtures/sanitiser_win_foreign.c");
 
 /// Calls the Windows DLL does not have.
 const NO_ALIGNED: [&str; 3] = ["-DNO_MEMALIGN", "-DNO_ALIGNED_ALLOC", "-DNO_POSIX_MEMALIGN"];
@@ -183,6 +184,14 @@ fn assert_ok(got: &Outcome) {
 #[test]
 fn windows_huge_requests_fail_with_enomem() {
     if let Some(fixture) = WindowsFixture::build(HUGE, &NO_ALIGNED) {
+        assert_ok(&fixture.run());
+    }
+}
+
+/// Blocks from the C runtime's own functions (`_strdup`) reach the DLL's realloc and free.
+#[test]
+fn windows_blocks_of_the_c_runtime_keep_their_data_in_realloc() {
+    if let Some(fixture) = WindowsFixture::build(FOREIGN, &[]) {
         assert_ok(&fixture.run());
     }
 }
