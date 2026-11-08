@@ -168,8 +168,7 @@ fn check_op(op: Op, values: &[u64]) {
     let input = compile_bin_flags(td.path(), "cond_prog", PROGRAM, &["-O1"]);
     let mut failures = Vec::new();
     for &value in values {
-        // TOML integers are signed 64-bit: larger conditions cannot be written.
-        assert!(value <= i64::MAX as u64);
+        // The TOML parser delivers integers up to u64::MAX as written (`value = 1844...`).
         let args = interesting_values(value, 64);
         assert!(args.len() <= 64);
         let fired = fired_with(&input, td.path(), op, value, &args);
@@ -187,8 +186,8 @@ fn check_op(op: Op, values: &[u64]) {
     assert!(failures.is_empty(), "{:#?}", failures);
 }
 
-/// Masks: none, single bits (low, byte, the 31st, the 32nd, the 63rd), several bits,
-/// masks that a sign-extended imm32 would corrupt, and all of the 63 bits TOML can spell.
+/// Masks: none, single bits (low, byte, the 31st, the 32nd, the 62nd, the 63rd), several
+/// bits, masks that a sign-extended imm32 would corrupt, and all 64 bits.
 const MASKS: &[u64] = &[
     0,
     1,
@@ -204,6 +203,11 @@ const MASKS: &[u64] = &[
     0x1234_5678_9ABC_DEF0,
     0x4000_0000_0000_0000,
     0x7FFF_FFFF_FFFF_FFFF,
+    // The top bit and everything above the sign-extension boundary of an imm32.
+    0x8000_0000_0000_0000,
+    0x8000_0000_0000_0001,
+    0xFFFF_FFFF_8000_0000,
+    0xFFFF_FFFF_FFFF_FFFF,
 ];
 
 #[test]
@@ -218,7 +222,14 @@ fn bit_clear_needs_every_bit_of_the_mask_clear() {
 
 #[test]
 fn comparisons_are_unsigned_and_64_bit() {
-    let values = [0, 0x7FFF_FFFF, 0x8000_0000, 0x1_0000_0000];
+    let values = [
+        0,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0x1_0000_0000,
+        0x8000_0000_0000_0000,
+        u64::MAX,
+    ];
     for op in [Op::Eq, Op::Ne, Op::Gt, Op::Gte, Op::Lt, Op::Lte] {
         check_op(op, &values);
     }
@@ -297,11 +308,18 @@ fn run_windows(bits32: bool) {
     };
     // Each mask costs two wine starts; keep the list to the shapes that matter: several
     // bits, the bit that a sign-extended imm32 would smear, all 32 bits, and (x64) bits
-    // above 32.
+    // above 32, up to all 64.
     let masks: &[u64] = if bits32 {
         &[0xF0, 0x8000_0000, 0xFFFF_FFFF]
     } else {
-        &[0xF0, 0x8000_0000, 0xFFFF_FFFF, 0x1_0000_0000]
+        &[
+            0xF0,
+            0x8000_0000,
+            0xFFFF_FFFF,
+            0x1_0000_0000,
+            0x8000_0000_0000_0001,
+            u64::MAX,
+        ]
     };
     let mut failures = Vec::new();
     for op in [Op::BitSet, Op::BitClear] {
