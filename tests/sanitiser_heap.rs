@@ -208,3 +208,191 @@ fn correct_programs_are_left_alone() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// C3: the quarantine of freed blocks is bounded
+// ---------------------------------------------------------------------------------------
+
+const CHURN: &str = include_str!("fixtures/sanitiser_churn.c");
+const QUARANTINE: &str = include_str!("fixtures/sanitiser_quarantine.c");
+
+/// One "mid" or "end" line of the churn program.
+#[derive(Debug)]
+struct Snapshot {
+    rss_kb: i64,
+    vsize_kb: i64,
+    maps: i64,
+}
+
+fn snapshot(stdout: &str, name: &str) -> Snapshot {
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with(name))
+        .unwrap_or_else(|| panic!("no {name} line in {stdout:?}"));
+    let field = |key: &str| -> i64 {
+        line.split_whitespace()
+            .find_map(|w| w.strip_prefix(key))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("no {key} in {line:?}"))
+    };
+    Snapshot {
+        rss_kb: field("rss_kb="),
+        vsize_kb: field("vsize_kb="),
+        maps: field("maps="),
+    }
+}
+
+#[test]
+fn churning_allocations_keep_memory_and_mappings_flat() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let bin = compile_bin_flags(dir.path(), "churn", CHURN, &["-O0"]);
+    let lib = preload_lib(dir.path());
+
+    // 150000 blocks of 100 bytes, 16 of them live at a time. Without a bound every freed
+    // block stays mapped: 2 pages of address space and one resident page each, 1.2 GB of
+    // address space and 600 MB resident at the end, and a mapping per freed block.
+    let got = run_preloaded(&bin, &lib, &["150000", "100", "16"]);
+    assert_eq!(got.code, Some(0), "{}", got.describe());
+    let stdout = String::from_utf8_lossy(&got.stdout);
+    let mid = snapshot(&stdout, "mid");
+    let end = snapshot(&stdout, "end");
+
+    // By the "mid" line (30000 blocks in) the quarantine is full; from there on nothing grows.
+    assert!(
+        end.rss_kb <= mid.rss_kb + 4096,
+        "resident memory keeps growing: {mid:?} -> {end:?}"
+    );
+    assert!(
+        end.vsize_kb <= mid.vsize_kb + 4096,
+        "address space keeps growing: {mid:?} -> {end:?}"
+    );
+    assert!(
+        end.maps <= mid.maps + 64,
+        "the number of mappings keeps growing: {mid:?} -> {end:?}"
+    );
+    // And the plateau itself is modest: 4096 quarantined blocks of 2 pages (plus the live ones).
+    assert!(end.maps < 12_000, "too many mappings at the end: {end:?}");
+    assert!(
+        end.vsize_kb < 128 * 1024,
+        "too much address space at the end: {end:?}"
+    );
+}
+
+/// Run the quarantine program (`count` blocks of `size` bytes, the last one `last_size`) and
+/// return its verdict string, one character per block: M = still mapped, - = gone.
+fn quarantine_verdict_with_last(
+    count: usize,
+    size: usize,
+    last_size: usize,
+    env: &[(&str, &str)],
+) -> String {
+    let dir = test_dir();
+    let bin = compile_bin_flags(dir.path(), "quarantine", QUARANTINE, &["-O0"]);
+    let lib = preload_lib(dir.path());
+    let (count, size, last_size) = (count.to_string(), size.to_string(), last_size.to_string());
+    let got = run_preloaded_env(&bin, &lib, &[&count, &size, &last_size], env);
+    assert_eq!(got.code, Some(0), "{}", got.describe());
+    String::from_utf8_lossy(&got.stdout).trim_end().to_string()
+}
+
+fn quarantine_verdict(count: usize, size: usize, env: &[(&str, &str)]) -> String {
+    quarantine_verdict_with_last(count, size, size, env)
+}
+
+#[test]
+fn recently_freed_blocks_stay_in_the_quarantine_by_default() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    assert_eq!(quarantine_verdict(20, 100, &[]), "M".repeat(20));
+}
+
+#[test]
+fn the_oldest_freed_blocks_are_unmapped_when_the_entry_limit_is_reached() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let got = quarantine_verdict(20, 100, &[("TRUANT_HEAP_SAN_QUARANTINE_ENTRIES", "4")]);
+    assert_eq!(got, format!("{}{}", "-".repeat(16), "M".repeat(4)));
+}
+
+#[test]
+fn the_oldest_freed_blocks_are_unmapped_when_the_byte_limit_is_reached() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    // Blocks of 1 MiB map 258 pages each; 2560 KiB holds two of them but not three.
+    let got = quarantine_verdict(6, 1 << 20, &[("TRUANT_HEAP_SAN_QUARANTINE_BYTES", "2560K")]);
+    assert_eq!(got, "----MM");
+}
+
+#[test]
+fn a_block_larger_than_the_byte_limit_is_released_without_flushing_the_others() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    // Five 100-byte blocks map 8 KiB each, 40 KiB in all, which fits in 64 KiB. The sixth
+    // block is 1 MiB: bigger than the whole quarantine, so it is unmapped at once, and the
+    // five small ones stay.
+    let got = quarantine_verdict_with_last(
+        6,
+        100,
+        1 << 20,
+        &[("TRUANT_HEAP_SAN_QUARANTINE_BYTES", "64K")],
+    );
+    assert_eq!(got, "MMMMM-");
+}
+
+#[test]
+fn a_limit_below_the_size_of_one_block_holds_nothing() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    // A 100-byte block maps 8192 bytes.
+    let got = quarantine_verdict(3, 100, &[("TRUANT_HEAP_SAN_QUARANTINE_BYTES", "4096")]);
+    assert_eq!(got, "---");
+}
+
+#[test]
+fn zero_entries_release_every_block_at_once() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let got = quarantine_verdict(5, 100, &[("TRUANT_HEAP_SAN_QUARANTINE_ENTRIES", "0")]);
+    assert_eq!(got, "-----");
+}
+
+#[test]
+fn a_use_after_free_is_still_caught_with_the_quarantine_in_place() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    // The block that was freed last is in the quarantine, whatever the limits are.
+    let src = r#"
+#include <stdlib.h>
+#include <string.h>
+int main(void) {
+    for (int i = 0; i < 50; i++) {
+        char *p = malloc(64);
+        memset(p, 1, 64);
+        free(p);
+        if (i == 49)
+            p[0] = 'X'; /* the newest freed block */
+    }
+    return 0;
+}
+"#;
+    let dir = test_dir();
+    let bin = compile_bin_flags(dir.path(), "uaf", src, &["-O0"]);
+    let lib = preload_lib(dir.path());
+    let got = run_preloaded_env(
+        &bin,
+        &lib,
+        &[],
+        &[("TRUANT_HEAP_SAN_QUARANTINE_ENTRIES", "3")],
+    );
+    assert_eq!(got.signal, Some(11), "{}", got.describe());
+}

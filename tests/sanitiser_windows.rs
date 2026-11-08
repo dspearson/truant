@@ -19,6 +19,7 @@ const PRELUDE: &str = include_str!("fixtures/sanitiser_win_prelude.h");
 const RUNNER: &str = include_str!("fixtures/sanitiser_win_runner.c");
 const HUGE: &str = include_str!("fixtures/sanitiser_huge.c");
 const CANARY: &str = include_str!("fixtures/sanitiser_canary.c");
+const QUARANTINE: &str = include_str!("fixtures/sanitiser_win_quarantine.c");
 
 /// Calls the Windows DLL does not have.
 const NO_ALIGNED: [&str; 3] = ["-DNO_MEMALIGN", "-DNO_ALIGNED_ALLOC", "-DNO_POSIX_MEMALIGN"];
@@ -73,20 +74,32 @@ impl WindowsFixture {
         self.dir.path()
     }
 
-    /// Run `wine64 args...` in the directory. A crash under wine can leave it waiting for a
-    /// debugger, so the run has a time limit.
-    fn wine(&self, args: &[String]) -> Outcome {
+    /// Run `wine64 args...` in the directory with `env` added to the environment. A crash
+    /// under wine can leave it waiting for a debugger, so the run has a time limit.
+    fn wine_env(&self, args: &[String], env: &[(&str, &str)]) -> Outcome {
         let mut cmd = Command::new("wine64");
         cmd.args(args)
             .current_dir(self.path())
             .stdin(Stdio::null())
-            .env("WINEDEBUG", "-all");
+            .env("WINEDEBUG", "-all")
+            .envs(env.iter().copied());
         run_command_with_limit(cmd, Duration::from_secs(180))
+    }
+
+    fn wine(&self, args: &[String]) -> Outcome {
+        self.wine_env(args, &[])
     }
 
     /// Run the program once.
     fn run(&self) -> Outcome {
-        self.wine(&["prog.exe".to_string()])
+        self.run_with(&[], &[])
+    }
+
+    /// Run the program once with arguments and extra environment variables.
+    fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> Outcome {
+        let mut all = vec!["prog.exe".to_string()];
+        all.extend(args.iter().map(|a| a.to_string()));
+        self.wine_env(&all, env)
     }
 
     /// Run the program once for each case (arguments joined by ':') inside a single wine
@@ -217,4 +230,60 @@ fn windows_reports_a_one_byte_overflow_at_every_size() {
             }
         }
     }
+}
+
+/// Run the quarantine program with the given arguments and environment; the verdict has one
+/// character per block, oldest first: M = still allocated (in the quarantine), - = released.
+fn windows_verdict(fixture: &WindowsFixture, args: &[&str], env: &[(&str, &str)]) -> String {
+    let got = fixture.run_with(args, env);
+    assert_eq!(got.code, Some(0), "{}", got.describe());
+    String::from_utf8_lossy(&got.stdout).trim_end().to_string()
+}
+
+#[test]
+fn windows_quarantine_is_bounded() {
+    let Some(fixture) = WindowsFixture::build(QUARANTINE, &NO_ALIGNED) else {
+        return;
+    };
+    // Nothing configured: recently freed blocks stay.
+    assert_eq!(
+        windows_verdict(&fixture, &["20", "100"], &[]),
+        "M".repeat(20)
+    );
+    // Entry limit: the 16 oldest of 20 go.
+    assert_eq!(
+        windows_verdict(
+            &fixture,
+            &["20", "100"],
+            &[("TRUANT_HEAP_SAN_QUARANTINE_ENTRIES", "4")]
+        ),
+        format!("{}{}", "-".repeat(16), "M".repeat(4))
+    );
+    // Byte limit: 2560 KiB holds two blocks of 1 MiB (258 pages each) but not three.
+    assert_eq!(
+        windows_verdict(
+            &fixture,
+            &["6", "1048576"],
+            &[("TRUANT_HEAP_SAN_QUARANTINE_BYTES", "2560K")]
+        ),
+        "----MM"
+    );
+    // A block bigger than the whole quarantine goes at once and pushes nothing out.
+    assert_eq!(
+        windows_verdict(
+            &fixture,
+            &["6", "100", "1048576"],
+            &[("TRUANT_HEAP_SAN_QUARANTINE_BYTES", "64K")]
+        ),
+        "MMMMM-"
+    );
+    // No entries: everything is released at once.
+    assert_eq!(
+        windows_verdict(
+            &fixture,
+            &["5", "100"],
+            &[("TRUANT_HEAP_SAN_QUARANTINE_ENTRIES", "0")]
+        ),
+        "-----"
+    );
 }
