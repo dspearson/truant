@@ -1,0 +1,645 @@
+//! Places in an ELF image that can be entered other than by falling through.
+//!
+//! The linear sweep in [`crate::x86_blocks`] sees direct branches. This module adds what
+//! the instruction stream does not show:
+//!
+//! * symbols,
+//! * function starts and exception **landing pads** from `.eh_frame` and the LSDA
+//!   (`.gcc_except_table`) that the unwinder resumes execution at,
+//! * code pointers stored in data: relocation addends (PIE and shared objects) and, for
+//!   non-PIE executables, plain pointer-sized words in non-executable segments.
+//!
+//! Every reader is bounds checked and treats malformed data as "no information": a
+//! missing target only means a block is not instrumented, never a crash.
+
+use std::collections::{BTreeSet, HashMap};
+
+use goblin::elf::Elf;
+use goblin::elf::header::ET_EXEC;
+use goblin::elf::program_header::{PF_X, PT_LOAD};
+use goblin::elf::sym::{STT_FUNC, STT_GNU_IFUNC, STT_NOTYPE};
+
+use crate::elf::ElfContext;
+use crate::x86_blocks::{ImageView, TextRegion};
+
+const R_X86_64_64: u32 = 1;
+const R_X86_64_GLOB_DAT: u32 = 6;
+const R_X86_64_RELATIVE: u32 = 8;
+const R_X86_64_IRELATIVE: u32 = 37;
+
+/// One loadable segment's file-backed part.
+#[derive(Debug, Clone, Copy)]
+struct Load {
+    vaddr: u64,
+    offset: u64,
+    filesz: u64,
+    flags: u32,
+}
+
+/// The loaded image of an ELF file, for reading data by virtual address.
+pub struct ElfImage<'a> {
+    data: &'a [u8],
+    loads: Vec<Load>,
+}
+
+impl<'a> ElfImage<'a> {
+    pub fn new(elf: &Elf, data: &'a [u8]) -> Self {
+        let loads = elf
+            .program_headers
+            .iter()
+            .filter(|ph| ph.p_type == PT_LOAD)
+            .map(|ph| Load {
+                vaddr: ph.p_vaddr,
+                offset: ph.p_offset,
+                filesz: ph.p_filesz,
+                flags: ph.p_flags,
+            })
+            .collect();
+        Self { data, loads }
+    }
+}
+
+impl ImageView for ElfImage<'_> {
+    fn slice_from(&self, va: u64) -> Option<&[u8]> {
+        for l in &self.loads {
+            if va >= l.vaddr && va - l.vaddr < l.filesz {
+                let start = usize::try_from(l.offset.checked_add(va - l.vaddr)?).ok()?;
+                let end = usize::try_from(l.offset.checked_add(l.filesz)?)
+                    .ok()?
+                    .min(self.data.len());
+                return self.data.get(start..end);
+            }
+        }
+        None
+    }
+}
+
+/// What this module found.
+#[derive(Default)]
+pub struct ElfHints {
+    /// Addresses in the text that may be entered indirectly.
+    pub seeds: BTreeSet<u64>,
+    /// Known function entry points, for sizing tainted functions.
+    pub function_starts: BTreeSet<u64>,
+    pub stats: HintStats,
+}
+
+#[derive(Default, Debug)]
+pub struct HintStats {
+    pub symbols: usize,
+    pub fde_starts: usize,
+    pub landing_pads: usize,
+    pub reloc_pointers: usize,
+    pub data_pointers: usize,
+}
+
+/// Gather indirect-entry hints for the text region of `elf`.
+pub fn collect(
+    ctx: &ElfContext,
+    elf: &Elf,
+    data: &[u8],
+    image: &ElfImage,
+    text: &TextRegion,
+) -> ElfHints {
+    let mut hints = ElfHints::default();
+    let add_seed =
+        |hints: &mut ElfHints, va: u64| -> bool { text.contains(va) && hints.seeds.insert(va) };
+
+    // Entry point.
+    add_seed(&mut hints, ctx.entry_point);
+
+    // Symbols.
+    for sym in elf.syms.iter().chain(elf.dynsyms.iter()) {
+        if sym.st_shndx == 0 || !text.contains(sym.st_value) {
+            continue;
+        }
+        match sym.st_type() {
+            STT_FUNC | STT_GNU_IFUNC => {
+                hints.function_starts.insert(sym.st_value);
+                if add_seed(&mut hints, sym.st_value) {
+                    hints.stats.symbols += 1;
+                }
+            }
+            STT_NOTYPE => {
+                if add_seed(&mut hints, sym.st_value) {
+                    hints.stats.symbols += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Function starts and landing pads from the unwind tables.
+    if let Some(sh) = elf
+        .section_headers
+        .iter()
+        .find(|s| elf.shdr_strtab.get_at(s.sh_name) == Some(".eh_frame"))
+        && let Some(sec) = section_bytes(data, sh.sh_offset, sh.sh_size)
+    {
+        let mut unwind = UnwindInfo::default();
+        parse_eh_frame(sec, sh.sh_addr, image, &mut unwind);
+        for (start, _end) in &unwind.functions {
+            if text.contains(*start) {
+                hints.function_starts.insert(*start);
+                if add_seed(&mut hints, *start) {
+                    hints.stats.fde_starts += 1;
+                }
+            }
+        }
+        for pad in unwind.landing_pads {
+            if add_seed(&mut hints, pad) {
+                hints.stats.landing_pads += 1;
+            }
+        }
+    }
+
+    // Code pointers named by relocations (PIE, shared objects, static-PIE).
+    for r in elf.dynrelas.iter() {
+        let addend = r.r_addend.unwrap_or(0) as u64;
+        let target = match r.r_type {
+            R_X86_64_RELATIVE | R_X86_64_IRELATIVE => Some(addend),
+            R_X86_64_64 | R_X86_64_GLOB_DAT => elf
+                .dynsyms
+                .get(r.r_sym)
+                .filter(|s| s.st_shndx != 0)
+                .map(|s| s.st_value.wrapping_add(addend)),
+            _ => None,
+        };
+        if let Some(t) = target
+            && add_seed(&mut hints, t)
+        {
+            hints.stats.reloc_pointers += 1;
+        }
+    }
+
+    // Non-PIE executables keep absolute code pointers directly in their data.
+    if elf.header.e_type == ET_EXEC {
+        for load in image.loads.iter().filter(|l| l.flags & PF_X == 0) {
+            let Some(bytes) = section_bytes(data, load.offset, load.filesz) else {
+                continue;
+            };
+            for word in bytes.chunks_exact(8) {
+                let v = u64::from_le_bytes(word.try_into().expect("8 bytes"));
+                if add_seed(&mut hints, v) {
+                    hints.stats.data_pointers += 1;
+                }
+            }
+        }
+    }
+
+    hints
+}
+
+fn section_bytes(data: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(usize::try_from(size).ok()?)?;
+    data.get(start..end)
+}
+
+// ---------------------------------------------------------------------------
+// .eh_frame / LSDA parsing
+// ---------------------------------------------------------------------------
+
+/// A bounds-checked little-endian reader that knows the virtual address of its first byte
+/// (needed for PC-relative pointer encodings).
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    base_va: u64,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8], base_va: u64) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            base_va,
+        }
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let s = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(s)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        self.take(2)
+            .map(|b| u16::from_le_bytes(b.try_into().expect("2 bytes")))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8)
+            .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+    }
+
+    fn uleb(&mut self) -> Option<u64> {
+        let mut result = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = self.u8()?;
+            if shift < 64 {
+                result |= u64::from(b & 0x7f) << shift;
+            }
+            if b & 0x80 == 0 {
+                return Some(result);
+            }
+            shift += 7;
+            if shift > 70 {
+                return None;
+            }
+        }
+    }
+
+    fn sleb(&mut self) -> Option<i64> {
+        let mut result = 0i64;
+        let mut shift = 0u32;
+        loop {
+            let b = self.u8()?;
+            if shift < 64 {
+                result |= i64::from(b & 0x7f) << shift;
+            }
+            shift += 7;
+            if b & 0x80 == 0 {
+                if shift < 64 && b & 0x40 != 0 {
+                    result |= -1i64 << shift;
+                }
+                return Some(result);
+            }
+            if shift > 70 {
+                return None;
+            }
+        }
+    }
+
+    fn cstr_end(&mut self) -> Option<&'a [u8]> {
+        let rest = self.bytes.get(self.pos..)?;
+        let n = rest.iter().position(|&b| b == 0)?;
+        self.pos += n + 1;
+        Some(&rest[..n])
+    }
+
+    fn va(&self) -> u64 {
+        self.base_va.wrapping_add(self.pos as u64)
+    }
+}
+
+const DW_EH_PE_OMIT: u8 = 0xff;
+
+/// Read a pointer in DWARF exception-header encoding `enc`. The reader always advances
+/// by the encoded size; the result is `None` for encodings we cannot evaluate
+/// (indirect, text/data/function-relative) or when the value is absent.
+fn read_encoded(r: &mut Reader, enc: u8) -> Option<u64> {
+    if enc == DW_EH_PE_OMIT {
+        return None;
+    }
+    let field_va = r.va();
+    let raw = match enc & 0x0f {
+        0x00 | 0x04 => r.u64()?,
+        0x01 => r.uleb()?,
+        0x02 => u64::from(r.u16()?),
+        0x03 => u64::from(r.u32()?),
+        0x09 => r.sleb()? as u64,
+        0x0a => i64::from(r.u16()? as i16) as u64,
+        0x0b => i64::from(r.u32()? as i32) as u64,
+        0x0c => r.u64()?,
+        _ => return None,
+    };
+    if enc & 0x80 != 0 {
+        return None; // indirect
+    }
+    match enc & 0x70 {
+        0x00 => Some(raw),
+        0x10 => Some(raw.wrapping_add(field_va)), // pc-relative
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Cie {
+    fde_enc: u8,
+    lsda_enc: u8,
+    has_aug_data: bool,
+}
+
+#[derive(Default)]
+struct UnwindInfo {
+    /// (start, end) of every function with an FDE.
+    functions: Vec<(u64, u64)>,
+    landing_pads: Vec<u64>,
+}
+
+fn parse_cie(rec: &[u8]) -> Option<Cie> {
+    // `rec` starts at the CIE id field.
+    let mut r = Reader::new(rec, 0);
+    r.u32()?; // id
+    let version = r.u8()?;
+    let aug = r.cstr_end()?;
+    if aug.starts_with(b"eh") {
+        return None; // pre-standard augmentation we do not understand
+    }
+    r.uleb()?; // code alignment
+    r.sleb()?; // data alignment
+    if version == 1 {
+        r.u8()?;
+    } else {
+        r.uleb()?;
+    }
+    let mut cie = Cie {
+        fde_enc: 0x00,
+        lsda_enc: DW_EH_PE_OMIT,
+        has_aug_data: false,
+    };
+    if aug.first() == Some(&b'z') {
+        cie.has_aug_data = true;
+        r.uleb()?; // augmentation data length
+        for &c in &aug[1..] {
+            match c {
+                b'L' => cie.lsda_enc = r.u8()?,
+                b'R' => cie.fde_enc = r.u8()?,
+                b'P' => {
+                    let enc = r.u8()?;
+                    read_encoded(&mut r, enc); // personality pointer: advance only
+                }
+                b'S' | b'B' => {}
+                _ => break,
+            }
+        }
+    }
+    Some(cie)
+}
+
+fn parse_eh_frame(sec: &[u8], sec_va: u64, image: &dyn ImageView, out: &mut UnwindInfo) {
+    let mut cies: HashMap<usize, Option<Cie>> = HashMap::new();
+    let mut pos = 0usize;
+    while pos + 4 <= sec.len() {
+        let len32 = u32::from_le_bytes(sec[pos..pos + 4].try_into().expect("4 bytes"));
+        if len32 == 0 {
+            break;
+        }
+        let (header, len) = if len32 == u32::MAX {
+            let Some(b) = sec.get(pos + 4..pos + 12) else {
+                break;
+            };
+            (12usize, u64::from_le_bytes(b.try_into().expect("8 bytes")))
+        } else {
+            (4usize, u64::from(len32))
+        };
+        let body = pos + header;
+        let Some(end) = usize::try_from(len)
+            .ok()
+            .and_then(|l| body.checked_add(l))
+            .filter(|&e| e <= sec.len())
+        else {
+            break;
+        };
+        if body + 4 > end {
+            break;
+        }
+        let id = u32::from_le_bytes(sec[body..body + 4].try_into().expect("4 bytes"));
+        if id == 0 {
+            cies.insert(pos, parse_cie(&sec[body..end]));
+        } else if let Some(cie_pos) = body.checked_sub(id as usize) {
+            let cie = *cies
+                .entry(cie_pos)
+                .or_insert_with(|| cie_at(sec, cie_pos).and_then(parse_cie));
+            if let Some(cie) = cie {
+                parse_fde(&sec[body..end], sec_va + body as u64, cie, image, out);
+            }
+        }
+        pos = end;
+    }
+}
+
+/// The bytes of the CIE record at `pos` (from its id field), if well formed.
+fn cie_at(sec: &[u8], pos: usize) -> Option<&[u8]> {
+    let len = u32::from_le_bytes(sec.get(pos..pos + 4)?.try_into().ok()?) as usize;
+    sec.get(pos + 4..pos.checked_add(4)?.checked_add(len)?)
+}
+
+/// `rec` starts at the FDE's CIE-pointer field, whose address is `rec_va`.
+fn parse_fde(rec: &[u8], rec_va: u64, cie: Cie, image: &dyn ImageView, out: &mut UnwindInfo) {
+    let mut r = Reader::new(rec, rec_va);
+    if r.u32().is_none() {
+        return;
+    }
+    let Some(start) = read_encoded(&mut r, cie.fde_enc) else {
+        return;
+    };
+    // The range uses the same format but is never PC-relative.
+    let Some(range) = read_encoded(&mut r, cie.fde_enc & 0x0f) else {
+        return;
+    };
+    out.functions.push((start, start.wrapping_add(range)));
+
+    if cie.has_aug_data
+        && r.uleb().is_some()
+        && cie.lsda_enc != DW_EH_PE_OMIT
+        && let Some(lsda) = read_encoded(&mut r, cie.lsda_enc)
+        && lsda != 0
+    {
+        out.landing_pads.extend(landing_pads(image, lsda, start));
+    }
+}
+
+/// Landing pad addresses listed in the LSDA (`.gcc_except_table`) at `lsda_va`.
+fn landing_pads(image: &dyn ImageView, lsda_va: u64, func_start: u64) -> Vec<u64> {
+    let mut pads = Vec::new();
+    let Some(bytes) = image.slice_from(lsda_va) else {
+        return pads;
+    };
+    let mut r = Reader::new(bytes, lsda_va);
+    let Some(lpstart_enc) = r.u8() else {
+        return pads;
+    };
+    let lpstart = if lpstart_enc == DW_EH_PE_OMIT {
+        func_start
+    } else {
+        match read_encoded(&mut r, lpstart_enc) {
+            Some(v) => v,
+            None => return pads,
+        }
+    };
+    let Some(ttype_enc) = r.u8() else {
+        return pads;
+    };
+    if ttype_enc != DW_EH_PE_OMIT && r.uleb().is_none() {
+        return pads;
+    }
+    let (Some(cs_enc), Some(cs_len)) = (r.u8(), r.uleb()) else {
+        return pads;
+    };
+    let Some(table) = usize::try_from(cs_len).ok().and_then(|n| r.take(n)) else {
+        return pads;
+    };
+    let mut t = Reader::new(table, 0);
+    while t.pos < table.len() {
+        // start, length, landing pad (all relative to lpstart/offsets), action
+        let rec = (
+            read_encoded(&mut t, cs_enc & 0x0f),
+            read_encoded(&mut t, cs_enc & 0x0f),
+            read_encoded(&mut t, cs_enc & 0x0f),
+            t.uleb(),
+        );
+        let (Some(_), Some(_), Some(pad), Some(_)) = rec else {
+            break;
+        };
+        if pad != 0 {
+            pads.push(lpstart.wrapping_add(pad));
+        }
+    }
+    pads
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Flat {
+        base: u64,
+        bytes: Vec<u8>,
+    }
+
+    impl ImageView for Flat {
+        fn slice_from(&self, va: u64) -> Option<&[u8]> {
+            self.bytes.get(va.checked_sub(self.base)? as usize..)
+        }
+    }
+
+    #[test]
+    fn leb128_round_trips() {
+        let mut r = Reader::new(&[0xe5, 0x8e, 0x26], 0);
+        assert_eq!(r.uleb(), Some(624_485));
+        let mut r = Reader::new(&[0x7f], 0);
+        assert_eq!(r.sleb(), Some(-1));
+        let mut r = Reader::new(&[0x80, 0x7f], 0);
+        assert_eq!(r.sleb(), Some(-128));
+        // Unterminated and over-long encodings are rejected, not looped on.
+        assert_eq!(Reader::new(&[0x80; 3], 0).uleb(), None);
+        assert_eq!(Reader::new(&[0x80; 20], 0).uleb(), None);
+    }
+
+    #[test]
+    fn pc_relative_pointers_use_the_field_address() {
+        // pcrel | sdata4 (0x1b), value -0x10 at VA 0x2000 -> 0x1ff0
+        let bytes = (-0x10i32).to_le_bytes();
+        let mut r = Reader::new(&bytes, 0x2000);
+        assert_eq!(read_encoded(&mut r, 0x1b), Some(0x1ff0));
+        // The reader advanced even for an encoding we cannot evaluate (indirect).
+        let mut r = Reader::new(&[1, 0, 0, 0, 9], 0);
+        assert_eq!(read_encoded(&mut r, 0x9b), None);
+        assert_eq!(r.pos, 4);
+        // Omitted
+        assert_eq!(read_encoded(&mut Reader::new(&[], 0), DW_EH_PE_OMIT), None);
+    }
+
+    #[test]
+    fn lsda_call_sites_yield_landing_pads() {
+        // lpstart omitted, ttype omitted, call-site encoding uleb128, two records.
+        let mut lsda = vec![DW_EH_PE_OMIT, DW_EH_PE_OMIT, 0x01];
+        let records = [
+            // start, len, landing pad, action
+            [0x00u8, 0x10, 0x20, 0x00],
+            [0x10, 0x08, 0x00, 0x00], // no landing pad
+            [0x18, 0x08, 0x30, 0x01],
+        ];
+        lsda.push((records.len() * 4) as u8);
+        for rec in records {
+            lsda.extend_from_slice(&rec);
+        }
+        let image = Flat {
+            base: 0x5000,
+            bytes: lsda,
+        };
+        let pads = landing_pads(&image, 0x5000, 0x1000);
+        assert_eq!(pads, vec![0x1020, 0x1030]);
+    }
+
+    #[test]
+    fn malformed_lsda_gives_no_pads_instead_of_panicking() {
+        for bytes in [
+            vec![],
+            vec![0xff],
+            vec![0xff, 0xff, 0x01, 0xff],
+            vec![0x00; 3],
+        ] {
+            let image = Flat { base: 0, bytes };
+            let _ = landing_pads(&image, 0, 0x1000);
+        }
+    }
+
+    #[test]
+    fn eh_frame_functions_and_landing_pads_are_extracted() {
+        // One CIE ("zPLR"-less "zR": FDE encoding pcrel|sdata4) and one FDE with no LSDA.
+        let mut sec = Vec::new();
+        // CIE
+        let cie_body: Vec<u8> = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&0u32.to_le_bytes()); // id = 0
+            b.push(1); // version
+            b.extend_from_slice(b"zR\0");
+            b.push(1); // code align
+            b.push(0x78); // data align -8
+            b.push(16); // return address register
+            b.push(1); // augmentation length
+            b.push(0x1b); // R: pcrel | sdata4
+            while (b.len() + 4) % 8 != 0 {
+                b.push(0); // DW_CFA_nop padding
+            }
+            b
+        };
+        sec.extend_from_slice(&(cie_body.len() as u32).to_le_bytes());
+        sec.extend_from_slice(&cie_body);
+        // FDE for a function at 0x401000, 0x40 bytes long. The pc_begin field is at
+        // section offset sec.len() + 4 (length) + 4 (cie pointer).
+        let fde_start = sec.len();
+        let sec_va = 0x402000u64;
+        let field_va = sec_va + fde_start as u64 + 8;
+        let pc_rel = (0x401000i64 - field_va as i64) as i32;
+        let mut fde = Vec::new();
+        fde.extend_from_slice(&((fde_start + 4) as u32).to_le_bytes()); // distance back to the CIE
+        fde.extend_from_slice(&pc_rel.to_le_bytes());
+        fde.extend_from_slice(&0x40u32.to_le_bytes());
+        fde.push(0); // augmentation data length
+        while (fde.len() + 4) % 8 != 0 {
+            fde.push(0);
+        }
+        sec.extend_from_slice(&(fde.len() as u32).to_le_bytes());
+        sec.extend_from_slice(&fde);
+        sec.extend_from_slice(&0u32.to_le_bytes()); // terminator
+
+        let image = Flat {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        let mut out = UnwindInfo::default();
+        parse_eh_frame(&sec, sec_va, &image, &mut out);
+        assert_eq!(out.functions, vec![(0x401000, 0x401040)]);
+        assert!(out.landing_pads.is_empty());
+    }
+
+    #[test]
+    fn eh_frame_parser_survives_garbage() {
+        let image = Flat {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        for seed in 0u8..=255 {
+            let sec: Vec<u8> = (0..200u32)
+                .map(|i| (i as u8).wrapping_mul(seed).wrapping_add(seed ^ 0x5a))
+                .collect();
+            let mut out = UnwindInfo::default();
+            parse_eh_frame(&sec, 0x1000, &image, &mut out);
+        }
+    }
+}

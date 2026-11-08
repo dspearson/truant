@@ -1,0 +1,818 @@
+//! Format-independent x86 / x86-64 basic block discovery.
+//!
+//! Coverage instrumentation overwrites the first five bytes of a basic block with a
+//! `JMP rel32`. That is only safe if no other code can branch into those five bytes.
+//! Most targets are visible in the instruction stream, but some are not:
+//!
+//! * jump table case labels,
+//! * computed-goto labels and function pointers,
+//! * exception landing pads,
+//! * return addresses of calls.
+//!
+//! The pieces here are shared by the ELF, Mach-O and PE block builders:
+//!
+//! 1. [`sweep`]: a linear sweep that records every address that can be entered
+//!    other than by falling through (the *leaders*), and skips over undecodable bytes.
+//! 2. [`code_pointer_targets`] and [`resolve_jump_tables`]: further leaders found by
+//!    looking at how code takes addresses, and by reading jump tables.
+//! 3. [`tainted_ranges`]: functions containing an indirect jump whose targets are still
+//!    unknown. Inside them only single-instruction patches are allowed, because with one
+//!    instruction there is no interior address for a hidden branch to land on.
+//! 4. [`emit_blocks`]: turns all of that into patchable blocks.
+//!
+//! A format supplies its own *seeds* (symbols, unwind-table function starts, landing
+//! pads, pointers in data, ...), which are also resynchronisation points.
+
+use std::collections::BTreeSet;
+
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
+
+use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason, fnv_hash_u16};
+use crate::x86_reloc::{CallShape, classify_window};
+
+/// Bytes a patch needs: a `JMP rel32`.
+const PATCH_LEN: usize = 5;
+/// How many instructions to look back from an indirect jump for its table setup.
+const JUMP_LOOKBACK: usize = 64;
+/// Upper bound on the entries read from one jump table.
+const MAX_TABLE_ENTRIES: usize = 4096;
+
+/// A contiguous run of code in the file and in memory.
+#[derive(Debug, Clone, Copy)]
+pub struct TextRegion {
+    pub va: u64,
+    pub file_offset: usize,
+    pub size: usize,
+}
+
+impl TextRegion {
+    pub fn end(&self) -> u64 {
+        self.va.saturating_add(self.size as u64)
+    }
+
+    pub fn contains(&self, va: u64) -> bool {
+        va >= self.va && va < self.end()
+    }
+}
+
+/// Read access to the loaded image by virtual address, for reading jump tables.
+pub trait ImageView {
+    /// File-backed bytes starting at `va`, up to the end of the mapping containing it.
+    fn slice_from(&self, va: u64) -> Option<&[u8]>;
+
+    /// Exactly `len` bytes at `va`, if they are all file-backed.
+    fn read(&self, va: u64, len: usize) -> Option<&[u8]> {
+        self.slice_from(va)?.get(..len)
+    }
+}
+
+/// Result of the linear sweep.
+pub struct Sweep {
+    /// Decoded instructions in address order.
+    pub instructions: Vec<Instruction>,
+    /// Addresses in the text that may be entered other than by falling through.
+    pub leaders: BTreeSet<u64>,
+    /// Ranges that could not be decoded and were skipped.
+    pub gaps: Vec<(u64, u64)>,
+}
+
+impl Sweep {
+    /// True if an instruction starts exactly at `va`.
+    pub fn is_instruction_start(&self, va: u64) -> bool {
+        self.instructions
+            .binary_search_by_key(&va, |i| i.ip())
+            .is_ok()
+    }
+}
+
+fn is_nop(instr: &Instruction) -> bool {
+    matches!(instr.mnemonic(), Mnemonic::Nop | Mnemonic::Fnop)
+}
+
+/// Decode `code` (mapped at `text_va`) and collect leaders.
+///
+/// `seeds` are addresses known to be entered from elsewhere. Those inside the text
+/// become leaders, and decoding resumes at the next one after an undecodable byte
+/// instead of giving up on the rest of the text.
+pub fn sweep(code: &[u8], text_va: u64, bitness: u32, seeds: &BTreeSet<u64>) -> Sweep {
+    let text_end = text_va.saturating_add(code.len() as u64);
+    let in_text = |a: u64| a >= text_va && a < text_end;
+
+    let mut leaders: BTreeSet<u64> = seeds.iter().copied().filter(|&a| in_text(a)).collect();
+    // The first instruction of the text is always a block start.
+    leaders.insert(text_va);
+
+    let mut decoder = Decoder::with_ip(bitness, code, text_va, DecoderOptions::NONE);
+    let mut instructions = Vec::new();
+    let mut gaps = Vec::new();
+    let mut prev_was_nop = false;
+
+    while decoder.can_decode() {
+        let here = text_va + decoder.position() as u64;
+        let instr = decoder.decode();
+        if instr.is_invalid() {
+            // Skip to the next address known to be code; never guess byte by byte.
+            match leaders.range(here + 1..).next().copied() {
+                Some(next) if decoder.set_position((next - text_va) as usize).is_ok() => {
+                    decoder.set_ip(next);
+                    gaps.push((here, next));
+                    prev_was_nop = false;
+                    continue;
+                }
+                _ => {
+                    gaps.push((here, text_end));
+                    break;
+                }
+            }
+        }
+
+        // endbr64/endbr32 mark indirect branch targets (function entries, jump table
+        // destinations). Treat each one as a block boundary.
+        if matches!(instr.mnemonic(), Mnemonic::Endbr64 | Mnemonic::Endbr32) {
+            leaders.insert(instr.ip());
+        }
+
+        // Compilers pad with NOPs before jump table targets, function entries and loop
+        // headers. The first non-NOP after padding may be an indirect branch target.
+        if prev_was_nop && !is_nop(&instr) {
+            leaders.insert(instr.ip());
+        }
+        prev_was_nop = is_nop(&instr);
+
+        let mut add = |a: u64| {
+            if in_text(a) {
+                leaders.insert(a);
+            }
+        };
+        match instr.flow_control() {
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+                add(instr.near_branch_target());
+                add(instr.next_ip());
+            }
+            FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
+                add(instr.next_ip());
+            }
+            FlowControl::Call => {
+                // The callee is a function entry. The instruction after the call is *not*
+                // a leader: the window rules deal with return addresses instead.
+                add(instr.near_branch_target());
+            }
+            FlowControl::IndirectBranch | FlowControl::IndirectCall => {
+                add(instr.next_ip());
+            }
+            FlowControl::XbeginXabortXend => {
+                // `xbegin` names a fallback address that is entered when a transaction aborts.
+                if instr.mnemonic() == Mnemonic::Xbegin {
+                    add(instr.near_branch_target());
+                }
+                add(instr.next_ip());
+            }
+            _ => {}
+        }
+
+        instructions.push(instr);
+    }
+
+    Sweep {
+        instructions,
+        leaders,
+        gaps,
+    }
+}
+
+/// Addresses inside the text that the code itself takes: `lea reg, [rip+label]`
+/// (function pointers, computed-goto labels) and, when `absolute_addresses` is set,
+/// immediates and absolute displacements that equal a text address (non-PIE code).
+///
+/// Anything found is a place another instruction may jump or call to indirectly.
+pub fn code_pointer_targets(
+    instructions: &[Instruction],
+    text: &TextRegion,
+    absolute_addresses: bool,
+) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    for instr in instructions {
+        if instr.mnemonic() == Mnemonic::Lea && instr.is_ip_rel_memory_operand() {
+            let a = instr.ip_rel_memory_address();
+            if text.contains(a) {
+                out.insert(a);
+            }
+        }
+        if !absolute_addresses {
+            continue;
+        }
+        for op in 0..instr.op_count() {
+            match instr.op_kind(op) {
+                OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => {
+                    let v = instr.immediate(op);
+                    if text.contains(v) {
+                        out.insert(v);
+                    }
+                }
+                OpKind::Memory
+                    if instr.memory_base() == Register::None
+                        && instr.memory_index() == Register::None =>
+                {
+                    let v = instr.memory_displacement64();
+                    if text.contains(v) {
+                        out.insert(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Jump table targets found, and the indirect jumps whose targets are still unknown.
+#[derive(Default)]
+pub struct JumpTables {
+    pub targets: BTreeSet<u64>,
+    /// Addresses of indirect `jmp` instructions for which no table was found.
+    pub unresolved: Vec<u64>,
+}
+
+/// How a candidate jump table is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Table {
+    /// 32-bit signed offsets relative to the table's own address (position independent).
+    Relative(u64),
+    /// Absolute addresses of `size` bytes each (4 or 8).
+    Absolute(u64, usize),
+}
+
+/// Find jump tables behind indirect `jmp` instructions and read their targets.
+///
+/// For each `jmp reg` or indexed `jmp [mem]`, the preceding instructions are searched
+/// for the table's address (a RIP-relative `lea`, or an absolute displacement), and the
+/// table is read as long as its entries are valid instruction starts in the text.
+/// A jump through a plain pointer (`jmp [rip+x]`, `jmp [reg+disp]`) is a tail call, not a
+/// switch, and is ignored.
+pub fn resolve_jump_tables(sweep: &Sweep, text: &TextRegion, image: &dyn ImageView) -> JumpTables {
+    let insns = &sweep.instructions;
+    let mut out = JumpTables::default();
+
+    for (idx, jmp) in insns.iter().enumerate() {
+        if jmp.mnemonic() != Mnemonic::Jmp || jmp.flow_control() != FlowControl::IndirectBranch {
+            continue;
+        }
+        let lookback = &insns[idx.saturating_sub(JUMP_LOOKBACK)..idx];
+        let mut candidates: BTreeSet<Table> = BTreeSet::new();
+
+        match jmp.op0_kind() {
+            OpKind::Memory => {
+                let base = jmp.memory_base();
+                if matches!(base, Register::RIP | Register::EIP)
+                    || jmp.memory_index() == Register::None
+                {
+                    continue; // a pointer call-through, not a switch
+                }
+                let scale = jmp.memory_index_scale() as usize;
+                if base == Register::None {
+                    candidates.insert(Table::Absolute(jmp.memory_displacement64(), scale));
+                } else {
+                    add_base_candidates(
+                        lookback,
+                        base,
+                        jmp.memory_displacement64(),
+                        scale,
+                        text,
+                        &mut candidates,
+                    );
+                }
+            }
+            OpKind::Register => collect_register_jump_candidates(lookback, text, &mut candidates),
+            _ => continue,
+        }
+
+        let mut resolved = false;
+        for table in candidates {
+            let entries = read_table(table, text, image, sweep);
+            if !entries.is_empty() {
+                out.targets.extend(entries);
+                resolved = true;
+            }
+        }
+        if !resolved {
+            out.unresolved.push(jmp.ip());
+        }
+    }
+    out
+}
+
+/// Candidates for `jmp [base + idx*scale + disp]` where `base` was set by a RIP-relative `lea`.
+fn add_base_candidates(
+    lookback: &[Instruction],
+    base: Register,
+    disp: u64,
+    scale: usize,
+    text: &TextRegion,
+    out: &mut BTreeSet<Table>,
+) {
+    for i in lookback.iter().rev() {
+        if i.mnemonic() == Mnemonic::Lea
+            && i.is_ip_rel_memory_operand()
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register().full_register() == base.full_register()
+        {
+            let t = i.ip_rel_memory_address();
+            if !text.contains(t) {
+                out.insert(Table::Absolute(t.wrapping_add(disp), scale));
+            }
+            return;
+        }
+    }
+}
+
+/// Candidates for `jmp reg`: the register was computed from a table lookup somewhere in
+/// the preceding instructions.
+fn collect_register_jump_candidates(
+    lookback: &[Instruction],
+    text: &TextRegion,
+    out: &mut BTreeSet<Table>,
+) {
+    for i in lookback {
+        // lea reg, [rip+T] with T in data: a base for a relative or an absolute table.
+        if i.mnemonic() == Mnemonic::Lea && i.is_ip_rel_memory_operand() {
+            let t = i.ip_rel_memory_address();
+            if !text.contains(t) {
+                out.insert(Table::Relative(t));
+                out.insert(Table::Absolute(t, 8));
+            }
+        }
+        // An indexed load, e.g. `mov rax, [tbl + rcx*8]` or `movsxd rax, [rdx + rcx*4]`.
+        for op in 0..i.op_count() {
+            if i.op_kind(op) == OpKind::Memory
+                && i.memory_index() != Register::None
+                && !matches!(i.memory_base(), Register::RIP | Register::EIP)
+            {
+                let scale = i.memory_index_scale() as usize;
+                if i.memory_base() == Register::None {
+                    out.insert(Table::Absolute(i.memory_displacement64(), scale));
+                } else {
+                    let ahead = lookback
+                        .iter()
+                        .take_while(|j| j.ip() < i.ip())
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    add_base_candidates(
+                        &ahead,
+                        i.memory_base(),
+                        i.memory_displacement64(),
+                        scale,
+                        text,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Read a table and return the entries that are valid instruction starts in the text,
+/// stopping at the first invalid entry.
+fn read_table(table: Table, text: &TextRegion, image: &dyn ImageView, sweep: &Sweep) -> Vec<u64> {
+    let mut targets = Vec::new();
+    for n in 0..MAX_TABLE_ENTRIES {
+        let target = match table {
+            Table::Relative(base) => {
+                let Some(raw) = image.read(base.wrapping_add(4 * n as u64), 4) else {
+                    break;
+                };
+                let off = i32::from_le_bytes(raw.try_into().expect("4 bytes"));
+                (base as i64).wrapping_add(off as i64) as u64
+            }
+            Table::Absolute(base, 8) => {
+                let Some(raw) = image.read(base.wrapping_add(8 * n as u64), 8) else {
+                    break;
+                };
+                u64::from_le_bytes(raw.try_into().expect("8 bytes"))
+            }
+            Table::Absolute(base, 4) => {
+                let Some(raw) = image.read(base.wrapping_add(4 * n as u64), 4) else {
+                    break;
+                };
+                u32::from_le_bytes(raw.try_into().expect("4 bytes")) as u64
+            }
+            Table::Absolute(..) => break,
+        };
+        if text.contains(target) && sweep.is_instruction_start(target) {
+            targets.push(target);
+        } else {
+            break;
+        }
+    }
+    targets
+}
+
+/// The functions containing an unresolved indirect jump, as `[start, end)` ranges.
+///
+/// `function_starts` are the known function entry points. A function runs from the
+/// greatest start at or below the jump to the next start.
+pub fn tainted_ranges(
+    unresolved: &[u64],
+    function_starts: &BTreeSet<u64>,
+    text: &TextRegion,
+) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = unresolved
+        .iter()
+        .map(|&j| {
+            let start = function_starts
+                .range(..=j)
+                .next_back()
+                .copied()
+                .unwrap_or(text.va);
+            let end = function_starts
+                .range(j + 1..)
+                .next()
+                .copied()
+                .unwrap_or_else(|| text.end());
+            (start, end)
+        })
+        .collect();
+    ranges.sort_unstable();
+    ranges.dedup();
+    ranges
+}
+
+fn in_ranges(va: u64, ranges: &[(u64, u64)]) -> bool {
+    ranges.iter().any(|&(s, e)| va >= s && va < e)
+}
+
+/// Inputs to [`emit_blocks`] that do not come from the sweep.
+pub struct EmitInput<'a> {
+    pub text: &'a TextRegion,
+    /// The bytes of the text region.
+    pub code: &'a [u8],
+    pub bitness: u32,
+    /// Ranges that must never be patched (PLT stubs).
+    pub excluded: &'a [(u64, u64)],
+    /// Functions in which only single-instruction patches are allowed.
+    pub tainted: &'a [(u64, u64)],
+    /// If set, only blocks starting where this returns true are emitted. It filters
+    /// the output only; safety decisions use every leader.
+    pub keep: Option<&'a dyn Fn(u64) -> bool>,
+}
+
+/// Turn a sweep and a complete leader set into patchable blocks.
+///
+/// A block is a leader that starts an instruction; its patch window is the first whole
+/// instructions covering at least five bytes. The block is rejected if another leader lies
+/// strictly inside the window, if the window holds a call that cannot be relocated, or, in
+/// a tainted function, if the window is made of more than one instruction.
+pub fn emit_blocks(
+    input: &EmitInput<'_>,
+    sweep: &Sweep,
+    leaders: &BTreeSet<u64>,
+) -> DisassemblyResult {
+    let text = input.text;
+    let mut blocks = Vec::new();
+    let mut skipped: Vec<(u64, SkipReason)> = sweep
+        .gaps
+        .iter()
+        .map(|&(start, _)| (start, SkipReason::Undecodable))
+        .collect();
+
+    let insns = &sweep.instructions;
+    for &start in leaders {
+        let Ok(first) = insns.binary_search_by_key(&start, |i| i.ip()) else {
+            continue; // not an instruction boundary (or inside a gap)
+        };
+        if in_ranges(start, input.excluded) {
+            continue;
+        }
+
+        let block_end = leaders
+            .range(start + 1..)
+            .next()
+            .copied()
+            .unwrap_or_else(|| text.end());
+        let mut total = 0usize;
+        let mut idx = first;
+        while idx < insns.len() && insns[idx].ip() < block_end {
+            total += insns[idx].len();
+            idx += 1;
+            if total >= PATCH_LEN {
+                break;
+            }
+        }
+        if total < PATCH_LEN {
+            continue; // too short for a JMP rel32; inherent to the scheme, not reported
+        }
+
+        // Another entry point strictly inside the window would land in the middle of the patch.
+        if leaders
+            .range(start + 1..=start + total as u64 - 1)
+            .next()
+            .is_some()
+        {
+            skipped.push((start, SkipReason::InteriorTarget));
+            continue;
+        }
+
+        // Inside a function with an unresolved indirect jump a hidden branch target may
+        // exist anywhere; a single-instruction window has no interior to hit.
+        if in_ranges(start, input.tainted) && insns[first].len() < PATCH_LEN {
+            skipped.push((start, SkipReason::UnresolvedIndirectJump));
+            continue;
+        }
+
+        let offset = (start - text.va) as usize;
+        let displaced = input.code[offset..offset + total].to_vec();
+
+        if classify_window(&displaced, input.bitness) == CallShape::Unsupported {
+            skipped.push((start, SkipReason::CallInWindow));
+            continue;
+        }
+
+        if let Some(keep) = input.keep
+            && !keep(start)
+        {
+            continue;
+        }
+
+        blocks.push(BasicBlock {
+            va: start,
+            file_offset: (text.file_offset + offset) as u64,
+            displaced_len: total,
+            displaced_bytes: displaced,
+            block_id: fnv_hash_u16(start),
+        });
+    }
+
+    DisassemblyResult { blocks, skipped }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image that is just bytes mapped at a base address.
+    struct FlatImage {
+        base: u64,
+        bytes: Vec<u8>,
+    }
+
+    impl ImageView for FlatImage {
+        fn slice_from(&self, va: u64) -> Option<&[u8]> {
+            let off = va.checked_sub(self.base)? as usize;
+            self.bytes.get(off..)
+        }
+    }
+
+    const TEXT_VA: u64 = 0x1000;
+
+    fn region(code: &[u8]) -> TextRegion {
+        TextRegion {
+            va: TEXT_VA,
+            file_offset: 0,
+            size: code.len(),
+        }
+    }
+
+    fn no_seeds() -> BTreeSet<u64> {
+        BTreeSet::new()
+    }
+
+    /// `lea rdx,[rip+T]; movsxd rax,[rdx+rax*4]; add rax,rdx; jmp rax` followed by
+    /// `cases` 8-byte case bodies; returns (code, table_va).
+    fn pic_switch(table_va: u64, cases: usize) -> Vec<u8> {
+        let mut code = Vec::new();
+        let rel = (table_va as i64 - (TEXT_VA as i64 + 7)) as i32;
+        code.extend_from_slice(&[0x48, 0x8D, 0x15]);
+        code.extend_from_slice(&rel.to_le_bytes()); // lea rdx, [rip+rel]
+        code.extend_from_slice(&[0x48, 0x63, 0x04, 0x82]); // movsxd rax, [rdx+rax*4]
+        code.extend_from_slice(&[0x48, 0x01, 0xD0]); // add rax, rdx
+        code.extend_from_slice(&[0xFF, 0xE0]); // jmp rax
+        for _ in 0..cases {
+            code.extend_from_slice(&[0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3]);
+        }
+        code
+    }
+
+    #[test]
+    fn relative_jump_table_targets_are_found() {
+        let table_va = 0x2000;
+        let code = pic_switch(table_va, 3);
+        let first_case = TEXT_VA + 16;
+        let mut data = Vec::new();
+        for n in 0..3u64 {
+            let target = first_case + 8 * n;
+            data.extend_from_slice(&((target as i64 - table_va as i64) as i32).to_le_bytes());
+        }
+        let image = FlatImage {
+            base: table_va,
+            bytes: data,
+        };
+        let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+        let jt = resolve_jump_tables(&swept, &region(&code), &image);
+        assert!(jt.unresolved.is_empty(), "{:?}", jt.unresolved);
+        assert_eq!(
+            jt.targets.iter().copied().collect::<Vec<_>>(),
+            vec![first_case, first_case + 8, first_case + 16]
+        );
+    }
+
+    #[test]
+    fn jump_through_an_unreadable_table_is_unresolved() {
+        let code = pic_switch(0x2000, 2);
+        let image = FlatImage {
+            base: 0x9000, // table address is not mapped
+            bytes: vec![0; 64],
+        };
+        let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+        let jt = resolve_jump_tables(&swept, &region(&code), &image);
+        assert!(jt.targets.is_empty());
+        assert_eq!(jt.unresolved, vec![TEXT_VA + 14]);
+    }
+
+    #[test]
+    fn absolute_table_through_memory_operand_is_found() {
+        // jmp qword ptr [0x2000 + rax*8]
+        let mut code = vec![0xFF, 0x24, 0xC5];
+        code.extend_from_slice(&0x2000u32.to_le_bytes());
+        let case0 = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0x90; 5]);
+        code.push(0xC3);
+        let case1 = case0 + 6;
+        code.extend_from_slice(&[0x90; 5]);
+        code.push(0xC3);
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&case0.to_le_bytes());
+        data.extend_from_slice(&case1.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes()); // end of table
+        let image = FlatImage {
+            base: 0x2000,
+            bytes: data,
+        };
+        let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+        let jt = resolve_jump_tables(&swept, &region(&code), &image);
+        assert!(jt.unresolved.is_empty());
+        assert_eq!(
+            jt.targets.iter().copied().collect::<Vec<_>>(),
+            vec![case0, case1]
+        );
+    }
+
+    #[test]
+    fn pointer_call_through_is_not_a_switch() {
+        // jmp qword ptr [rax+8]; jmp qword ptr [rip+0x100]
+        let code = [0xFF, 0x60, 0x08, 0xFF, 0x25, 0x00, 0x01, 0x00, 0x00];
+        let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+        let image = FlatImage {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        let jt = resolve_jump_tables(&swept, &region(&code), &image);
+        assert!(jt.unresolved.is_empty());
+        assert!(jt.targets.is_empty());
+    }
+
+    #[test]
+    fn sweep_resumes_at_the_next_seed_after_undecodable_bytes() {
+        // nop; <lone REX prefix at the very end of a run>; ... then valid code at a seed.
+        // 0xF0 0xF0 ... is a run of lock prefixes followed by nothing decodable.
+        let mut code = vec![0x90];
+        code.extend_from_slice(&[0x0F, 0x0B, 0x06]); // ud2 is valid; 0x06 is invalid in 64-bit mode
+        let seed = TEXT_VA + code.len() as u64 + 2;
+        code.extend_from_slice(&[0x06, 0x06]);
+        code.extend_from_slice(&[0x90, 0xC3]);
+        let seeds: BTreeSet<u64> = [seed].into_iter().collect();
+        let swept = sweep(&code, TEXT_VA, 64, &seeds);
+        assert!(!swept.gaps.is_empty());
+        assert!(
+            swept.is_instruction_start(seed),
+            "decoding must resume at the seed"
+        );
+        assert!(swept.is_instruction_start(TEXT_VA));
+    }
+
+    #[test]
+    fn code_pointer_targets_find_lea_labels() {
+        // lea rax, [rip+0x10] at 0x1000 -> 0x1017 (inside text)
+        let mut code = vec![0x48, 0x8D, 0x05, 0x10, 0x00, 0x00, 0x00];
+        code.extend_from_slice(&[0x90; 0x20]);
+        let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+        let got = code_pointer_targets(&swept.instructions, &region(&code), false);
+        assert!(got.contains(&(TEXT_VA + 7 + 0x10)));
+    }
+
+    #[test]
+    fn absolute_immediates_count_only_when_requested() {
+        // mov edi, 0x1010
+        let mut code = vec![0xBF, 0x10, 0x10, 0x00, 0x00];
+        code.extend_from_slice(&[0x90; 0x20]);
+        let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+        let r = region(&code);
+        assert!(code_pointer_targets(&swept.instructions, &r, false).is_empty());
+        assert!(code_pointer_targets(&swept.instructions, &r, true).contains(&0x1010));
+    }
+
+    fn emit(code: &[u8], extra: &[u64], tainted: &[(u64, u64)]) -> DisassemblyResult {
+        let seeds: BTreeSet<u64> = extra.iter().copied().collect();
+        let swept = sweep(code, TEXT_VA, 64, &seeds);
+        let r = region(code);
+        let input = EmitInput {
+            text: &r,
+            code,
+            bitness: 64,
+            excluded: &[],
+            tainted,
+            keep: None,
+        };
+        emit_blocks(&input, &swept, &swept.leaders)
+    }
+
+    #[test]
+    fn a_leader_ends_the_block_that_precedes_it() {
+        // Eight one-byte nops then ret. A hidden target at +2 cuts the first block to two
+        // bytes, which is too short to patch: no block there, and nothing is clobbered.
+        let code = [0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3];
+        assert_eq!(emit(&code, &[], &[]).blocks.len(), 1);
+        let cut = emit(&code, &[TEXT_VA + 2], &[]);
+        assert!(cut.blocks.iter().all(|b| b.va != TEXT_VA));
+        // The block that starts at the hidden target is still fine.
+        assert!(cut.blocks.iter().any(|b| b.va == TEXT_VA + 2));
+    }
+
+    #[test]
+    fn leader_in_the_middle_of_an_instruction_blocks_the_patch() {
+        // `mov eax, 1` is one five-byte instruction; something branches to byte +2 of it
+        // (like glibc's lock-prefix trick). Patching it would break that entry point.
+        let code = [0xB8, 1, 0, 0, 0, 0xC3];
+        assert_eq!(emit(&code, &[], &[]).blocks.len(), 1);
+        let hidden = emit(&code, &[TEXT_VA + 2], &[]);
+        assert!(hidden.blocks.iter().all(|b| b.va != TEXT_VA));
+        assert!(
+            hidden
+                .skipped
+                .iter()
+                .any(|&(va, why)| va == TEXT_VA && matches!(why, SkipReason::InteriorTarget))
+        );
+    }
+
+    #[test]
+    fn tainted_functions_only_allow_single_instruction_windows() {
+        // Block A: five one-byte nops (window of five instructions).
+        // Block B (seed): one 5-byte instruction `mov eax, 1`.
+        let mut code = vec![0x90; 5];
+        let b = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0xB8, 1, 0, 0, 0]);
+        code.push(0xC3);
+        let tainted = [(TEXT_VA, TEXT_VA + code.len() as u64)];
+        let r = emit(&code, &[b], &tainted);
+        let starts: Vec<u64> = r.blocks.iter().map(|b| b.va).collect();
+        assert_eq!(
+            starts,
+            vec![b],
+            "only the single-instruction window survives"
+        );
+        assert!(
+            r.skipped.iter().any(
+                |&(va, why)| va == TEXT_VA && matches!(why, SkipReason::UnresolvedIndirectJump)
+            )
+        );
+    }
+
+    #[test]
+    fn module_filter_hides_blocks_but_not_leaders() {
+        // Two functions of 6-byte bodies back to back; the second is excluded by `keep`.
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x90; 5]);
+        code.push(0xC3);
+        let second = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0x90; 5]);
+        code.push(0xC3);
+        let seeds: BTreeSet<u64> = [second].into_iter().collect();
+        let swept = sweep(&code, TEXT_VA, 64, &seeds);
+        let r = region(&code);
+        let keep = |va: u64| va < second;
+        let input = EmitInput {
+            text: &r,
+            code: &code,
+            bitness: 64,
+            excluded: &[],
+            tainted: &[],
+            keep: Some(&keep),
+        };
+        let out = emit_blocks(&input, &swept, &swept.leaders);
+        assert_eq!(out.blocks.len(), 1);
+        assert_eq!(out.blocks[0].va, TEXT_VA);
+        // The first block's window still ends exactly at `second`, not past it.
+        assert!(out.blocks[0].displaced_len <= 6);
+    }
+
+    #[test]
+    fn tainted_ranges_span_the_enclosing_function() {
+        let starts: BTreeSet<u64> = [0x1000, 0x1100, 0x1200].into_iter().collect();
+        let text = TextRegion {
+            va: 0x1000,
+            file_offset: 0,
+            size: 0x300,
+        };
+        let got = tainted_ranges(&[0x1150, 0x1160, 0x1250], &starts, &text);
+        assert_eq!(got, vec![(0x1100, 0x1200), (0x1200, 0x1300)]);
+    }
+}

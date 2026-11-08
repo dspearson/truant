@@ -13,6 +13,7 @@ pub mod detect;
 pub mod disasm;
 pub mod elf;
 pub mod elf_impl;
+pub mod elf_targets;
 pub mod error;
 pub mod fat;
 pub mod hook_preload;
@@ -32,6 +33,7 @@ pub mod preload;
 pub mod sidecar_preload;
 pub mod traits;
 pub mod trampoline;
+pub mod x86_blocks;
 pub mod x86_reloc;
 
 pub use arch::{X86_64Disassembler, X86_64TrampolineGenerator};
