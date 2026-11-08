@@ -14,6 +14,7 @@ use truant::{RewriteConfig, rewrite};
 mod afl;
 mod behaviour;
 mod elf_builder;
+mod macho_builder;
 // Not every test crate that includes `common` uses these helpers.
 #[cfg(unix)]
 #[allow(unused_imports)]
@@ -22,6 +23,8 @@ pub use afl::*;
 pub use behaviour::*;
 #[allow(unused_imports)]
 pub use elf_builder::*;
+#[allow(unused_imports)]
+pub use macho_builder::*;
 
 /// Create a temporary directory for a test. The directory is automatically
 /// removed when the returned `TempDir` is dropped. Callers must keep the
