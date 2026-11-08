@@ -76,9 +76,26 @@ pub fn patch(
     if blocks.is_empty() && !no_coverage && resolved_hooks.is_empty() {
         bail!("no basic blocks to instrument");
     }
+    // The inline allocator wrappers (--heap-san on a static binary) are x86-64 machine code.
+    if enable_heap_san && ctx.e_machine == goblin::elf::header::EM_AARCH64 {
+        bail!(
+            "--heap-san is not supported for statically linked AArch64 binaries: the inline \
+             allocator wrappers it would insert are x86-64 machine code. Link the program \
+             dynamically (the sanitiser is then loaded with LD_PRELOAD) or drop --heap-san"
+        );
+    }
+
+    // AArch64 kernels are built with 4, 16 or 64 KiB pages. The kernel maps a segment at
+    // page granularity, so the new segment's address and file offset must agree modulo the
+    // largest of them; elsewhere the usual 4 KiB is enough.
+    let segment_align: u64 = if ctx.e_machine == goblin::elf::header::EM_AARCH64 {
+        0x1_0000
+    } else {
+        0x1000
+    };
 
     // Compute new segment VA, page-aligned and with a gap.
-    let segment_va = align_up(ctx.highest_va_end, 0x1000).saturating_add(0x1000);
+    let segment_va = align_up(ctx.highest_va_end, segment_align).saturating_add(segment_align);
     crate::addr::check_segment_base(segment_va, ctx.highest_va_end)?;
 
     // Layout within the new segment:
@@ -802,7 +819,7 @@ pub fn patch(
     // Pad file to page boundary before appending new segment.
     // The ELF spec requires p_offset % p_align == p_vaddr % p_align.
     // Since segment_va is page-aligned, p_offset must also be page-aligned.
-    let page_aligned_end = align_up(data.len() as u64, 0x1000);
+    let page_aligned_end = align_up(data.len() as u64, segment_align);
     let padding = (page_aligned_end - data.len() as u64) as usize;
     data.extend(std::iter::repeat_n(0u8, padding));
     let file_end = data.len() as u64;
@@ -948,6 +965,11 @@ pub fn patch(
     // Append the new segment data to the file.
     data.extend_from_slice(&segment_data);
 
+    // Declare the alignment the segment's address and file offset were chosen for.
+    if segment_align != 0x1000 {
+        set_added_segment_align(&mut data, segment_align);
+    }
+
     // Strip BTI from GNU_PROPERTY notes on AArch64.
     // Our instrumented trampolines lack BTI landing pads, so BTI enforcement
     // would cause SIGILL on indirect branches into the new segment.
@@ -1089,6 +1111,47 @@ fn relocate_phdr_table(
         count + 1
     );
     Ok(())
+}
+
+/// Set `p_align` of the program header entry truant added (the `PT_LOAD` whose `p_paddr`
+/// holds [`crate::elf::TRUANT_SEGMENT_PADDR`]) to `align`. The table is found through the
+/// ELF header of `data`, so this works wherever the entry ended up, including a table that
+/// was moved into the new segment.
+fn set_added_segment_align(data: &mut [u8], align: u64) {
+    const PT_LOAD: u32 = 1;
+    let read_u64 = |d: &[u8], at: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(
+            d.get(at..at.checked_add(8)?)?.try_into().ok()?,
+        ))
+    };
+    let read_u16 = |d: &[u8], at: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(
+            d.get(at..at.checked_add(2)?)?.try_into().ok()?,
+        ))
+    };
+    let (Some(phoff), Some(entsize), Some(count)) = (
+        read_u64(data, 0x20).and_then(|v| usize::try_from(v).ok()),
+        read_u16(data, 0x36),
+        read_u16(data, 0x38),
+    ) else {
+        return;
+    };
+    for i in 0..usize::from(count) {
+        let Some(at) = i
+            .checked_mul(usize::from(entsize))
+            .and_then(|o| o.checked_add(phoff))
+        else {
+            return;
+        };
+        let is_ours = data
+            .get(at..at.saturating_add(4))
+            .is_some_and(|t| t == PT_LOAD.to_le_bytes())
+            && read_u64(data, at + 24) == Some(crate::elf::TRUANT_SEGMENT_PADDR);
+        if is_ours && let Some(field) = data.get_mut(at + 48..at + 56) {
+            field.copy_from_slice(&align.to_le_bytes());
+            return;
+        }
+    }
 }
 
 /// Clear the BTI bit from any GNU_PROPERTY AArch64 feature note.

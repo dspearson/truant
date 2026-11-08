@@ -315,6 +315,18 @@ pub fn rewrite_bytes(
     }
 }
 
+/// Rewrite `elf` expecting the rewrite to fail; returns the error message.
+pub fn rewrite_error(elf: &[u8], tweak: impl FnOnce(&mut RewriteConfig)) -> String {
+    match rewrite_bytes(elf, tweak) {
+        Ok((result, out)) => panic!(
+            "the rewrite was expected to fail but wrote {} bytes ({} blocks instrumented)",
+            out.len(),
+            result.blocks_instrumented
+        ),
+        Err(message) => message,
+    }
+}
+
 /// With `TRUANT_A64_DUMP=<dir>` set, keep a copy of every input and output so they can be
 /// looked at with `llvm-objdump -d --triple=aarch64`.
 fn dump_for_inspection(input: &[u8], output: &[u8]) {

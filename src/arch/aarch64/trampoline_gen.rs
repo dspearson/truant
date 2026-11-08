@@ -41,6 +41,9 @@ const SYS_WAIT4: u32 = 260;
 const SYS_GETPID: u32 = 172;
 const SYS_KILL: u32 = 129;
 
+/// Condition code HS (unsigned higher or same, a.k.a. CS): the loops compare addresses.
+const COND_HS: u32 = 0x2;
+
 /// SIGCHLD signal number (for clone-as-fork: clone(SIGCHLD, 0, 0, 0, 0))
 const SIGCHLD: u32 = 17;
 
@@ -65,7 +68,7 @@ use super::relocation::{
 /// Returns `None` for: B/BL (±128 MiB — same range as the island's B, so islands can't help),
 /// non-branch PC-relative instructions (ADRP, ADR, LDR literal), and everything else.
 fn compute_branch_target(raw: u32, insn_va: u64) -> Option<u64> {
-    let is_bcond = (raw & 0xFF00_0010) == 0x5400_0000;
+    let is_bcond = (raw & 0xFF00_0000) == 0x5400_0000; // B.cond and BC.cond
     let is_cbz_cbnz = (raw & 0x7E00_0000) == 0x3400_0000;
     let is_tbz_tbnz = (raw & 0x7E00_0000) == 0x3600_0000;
 
@@ -90,7 +93,7 @@ fn compute_branch_target(raw: u32, insn_va: u64) -> Option<u64> {
 ///
 /// Unreachable if `raw` is not a recognised conditional branch (caller must verify).
 fn rewrite_branch_to_island(raw: u32, island_offset_bytes: i64) -> u32 {
-    let is_bcond = (raw & 0xFF00_0010) == 0x5400_0000;
+    let is_bcond = (raw & 0xFF00_0000) == 0x5400_0000; // B.cond and BC.cond
     let is_cbz_cbnz = (raw & 0x7E00_0000) == 0x3400_0000;
     let is_tbz_tbnz = (raw & 0x7E00_0000) == 0x3600_0000;
 
@@ -108,7 +111,8 @@ fn rewrite_branch_to_island(raw: u32, island_offset_bytes: i64) -> u32 {
         let new_imm19 = (offset_insns as u32) & 0x7_FFFF;
         sf_op | (new_imm19 << 5) | rt
     } else if is_bcond {
-        let cond = raw & 0xF;
+        // Bit 4 distinguishes BC.cond (1) from B.cond (0); keep it with the condition.
+        let cond = raw & 0x1F;
         let new_imm19 = (offset_insns as u32) & 0x7_FFFF;
         0x5400_0000 | (new_imm19 << 5) | cond
     } else {
@@ -119,20 +123,11 @@ fn rewrite_branch_to_island(raw: u32, island_offset_bytes: i64) -> u32 {
     }
 }
 
-/// Check that a branch from `from_va` to `to_va` is within ARM64 B range (±128 MiB).
-/// Returns the instruction-offset (delta/4) if in range, or an error.
+/// Check that a branch from `from_va` to `to_va` is within ARM64 B range
+/// (-128 MiB ..= +128 MiB - 4, 4-byte aligned). Returns the instruction offset (delta / 4),
+/// or an error.
 fn check_branch_range(from_va: u64, to_va: u64) -> Result<i32> {
-    let delta = (to_va as i64) - (from_va as i64);
-    const MAX_RANGE: i64 = 128 * 1024 * 1024;
-    if delta.abs() > MAX_RANGE {
-        anyhow::bail!(
-            "branch out of range: from 0x{:x} to 0x{:x}, delta {} bytes (max \u{b1}128 MiB)",
-            from_va,
-            to_va,
-            delta
-        );
-    }
-    Ok(((delta >> 2) & 0x3FF_FFFF) as i32)
+    asm::branch_offset(from_va, to_va)
 }
 
 impl TrampolineGenerator for AArch64TrampolineGenerator {
@@ -524,9 +519,9 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
 
         // Check if x22 >= x23 (past end)
         code.extend_from_slice(&asm::encode_cmp_reg(22, 23));
-        // B.GE .not_found  (if x22 >= x23)
+        // B.HS .not_found  (if x22 >= x23, unsigned: these are addresses)
         let bge_notfound_pos = code.len();
-        code.extend_from_slice(&[0x00, 0x00, 0x00, 0x54]); // B.GE placeholder (cond=0xC = GE)
+        code.extend_from_slice(&[0x00, 0x00, 0x00, 0x54]); // B.cond placeholder (patched to HS)
 
         // LDRB w27, [x22]  (load current byte)
         code.extend_from_slice(&asm::encode_ldrb_reg(27, 22));
@@ -664,19 +659,19 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         code.extend_from_slice(&asm::encode_b(scan_loop_back));
 
         // ── .not_found: __AFL_SHM_ID not in environ — skip SHM attach ──
-        // B.GE from the scan-loop bounds check lands here when x22 >= x23.
+        // B.HS from the scan-loop bounds check lands here when x22 >= x23.
         // Jump directly to the epilogue (skip shmat + forkserver).
         let not_found = code.len();
         let b_epilogue_pos = code.len();
         code.extend_from_slice(&asm::encode_b(0)); // placeholder: B .epilogue
 
-        // ── Patch B.GE .not_found ─────────────────────────────────────────
+        // ── Patch B.HS .not_found ─────────────────────────────────────────
         asm::patch_b_cond(
             &mut code,
             bge_notfound_pos,
             (not_found as i64 - bge_notfound_pos as i64) as i32,
-            0xC,
-        ); // GE cond
+            COND_HS,
+        );
 
         // ── After found: x24 = shmid → shm_attach ──────────────────────
         let shm_attach = code.len();
@@ -995,12 +990,12 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         let b_so_epilogue_pos = code.len();
         code.extend_from_slice(&asm::encode_b(0)); // placeholder: B .epilogue
 
-        // Patch B.GE .not_found (scan exhausted)
+        // Patch B.HS .not_found (scan exhausted)
         asm::patch_b_cond(
             &mut code,
             bge_notfound_pos,
             (not_found as i64 - bge_notfound_pos as i64) as i32,
-            0xC,
+            COND_HS,
         );
 
         // ── .shm_attach: x24 = shmid ────────────────────────────────────

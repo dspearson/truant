@@ -24,7 +24,7 @@ pub(crate) fn is_pc_relative(raw: u32) -> bool {
     let is_ldr_lit = (raw & 0x3B00_0000) == 0x1800_0000;
     let is_b = (raw & 0xFC00_0000) == 0x1400_0000;
     let is_bl = (raw & 0xFC00_0000) == 0x9400_0000;
-    let is_bcond = (raw & 0xFF00_0010) == 0x5400_0000;
+    let is_bcond = (raw & 0xFF00_0000) == 0x5400_0000; // B.cond and BC.cond
     let is_cbz_cbnz = (raw & 0x7E00_0000) == 0x3400_0000;
     let is_tbz_tbnz = (raw & 0x7E00_0000) == 0x3600_0000;
     is_adrp || is_adr || is_ldr_lit || is_b || is_bl || is_bcond || is_cbz_cbnz || is_tbz_tbnz
@@ -41,7 +41,7 @@ pub(crate) fn relocate_pc_relative(raw: u32, original_va: u64, new_va: u64) -> R
     let is_ldr_lit = (raw & 0x3B00_0000) == 0x1800_0000;
     let is_b = (raw & 0xFC00_0000) == 0x1400_0000;
     let is_bl = (raw & 0xFC00_0000) == 0x9400_0000;
-    let is_bcond = (raw & 0xFF00_0010) == 0x5400_0000;
+    let is_bcond = (raw & 0xFF00_0000) == 0x5400_0000; // B.cond and BC.cond
     let is_cbz_cbnz = (raw & 0x7E00_0000) == 0x3400_0000;
     let is_tbz_tbnz = (raw & 0x7E00_0000) == 0x3600_0000;
 
@@ -123,7 +123,9 @@ pub(crate) fn relocate_pc_relative(raw: u32, original_va: u64, new_va: u64) -> R
         let new_imm26 = ((new_offset / 4) as u32) & 0x03FF_FFFF;
         Ok(opcode_bits | new_imm26)
     } else if is_bcond {
-        let cond = raw & 0xF;
+        // Bit 4 is 0 for B.cond and 1 for BC.cond (the "consistent" hint, ARMv8.8); it
+        // travels with the condition.
+        let cond = raw & 0x1F;
         let imm19 = (raw >> 5) & 0x7_FFFF;
         let offset_signed = sign_extend(imm19, 19) * 4;
         let target = (original_va as i64 + offset_signed) as u64;

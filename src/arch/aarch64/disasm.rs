@@ -95,8 +95,10 @@ impl Disassembler for AArch64Disassembler {
             // Classify instructions for block-start propagation.
             let is_unconditional_branch =
                 matches!(mnemonic, "b" | "br" | "bl" | "blr" | "ret" | "eret");
-            let is_conditional_branch =
-                mnemonic.starts_with("b.") || matches!(mnemonic, "cbz" | "cbnz" | "tbz" | "tbnz");
+            // "b.<cond>", and "bc.<cond>" (the ARMv8.8 branch-consistent form).
+            let is_conditional_branch = mnemonic.starts_with("b.")
+                || mnemonic.starts_with("bc.")
+                || matches!(mnemonic, "cbz" | "cbnz" | "tbz" | "tbnz");
 
             if is_unconditional_branch || is_conditional_branch {
                 // The instruction after any branch starts a new block.

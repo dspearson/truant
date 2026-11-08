@@ -128,16 +128,15 @@ pub fn generate_return_hook_trampolines(
     entry.extend_from_slice(&relocated);
 
     // B return_va (continue function body)
-    let b_va = entry_va + entry.len() as u64;
-    let delta = return_va as i64 - b_va as i64;
-    if delta % 4 != 0 || delta.abs() > 128 * 1024 * 1024 {
-        anyhow::bail!(
-            "return hook entry at 0x{:x}: body branch out of range (delta={} bytes)",
-            hook.target_va,
-            delta,
-        );
-    }
-    entry.extend_from_slice(&asm::encode_b((delta / 4) as i32));
+    emit_branch(
+        &mut entry,
+        entry_va,
+        return_va,
+        &format!(
+            "return hook entry at 0x{:x}: branch into the function body",
+            hook.target_va
+        ),
+    )?;
 
     let entry_tramp = Trampoline {
         va: entry_va,
@@ -334,20 +333,20 @@ pub fn generate_chained_hook_trampoline(
             .context("failed to relocate displaced instructions for chained pre-hook")?;
             code.extend_from_slice(&relocated);
 
-            let b_va = trampoline_va + code.len() as u64;
-            let delta = return_va as i64 - b_va as i64;
-            if delta % 4 != 0 || delta.abs() > 128 * 1024 * 1024 {
-                anyhow::bail!("chained hook: return branch out of range");
-            }
-            code.extend_from_slice(&asm::encode_b((delta / 4) as i32));
+            emit_branch(
+                &mut code,
+                trampoline_va,
+                return_va,
+                "chained hook: return branch",
+            )?;
         }
         HookMode::Post => {
-            let b_va = trampoline_va + code.len() as u64;
-            let delta = return_va as i64 - b_va as i64;
-            if delta % 4 != 0 || delta.abs() > 128 * 1024 * 1024 {
-                anyhow::bail!("chained hook: return branch out of range");
-            }
-            code.extend_from_slice(&asm::encode_b((delta / 4) as i32));
+            emit_branch(
+                &mut code,
+                trampoline_va,
+                return_va,
+                "chained hook: return branch",
+            )?;
         }
         HookMode::Replace => {
             // RET to caller
@@ -372,12 +371,12 @@ pub fn generate_chained_hook_trampoline(
             .context("failed to relocate displaced instructions for chained replace hook")?;
             code.extend_from_slice(&relocated);
 
-            let b2_va = trampoline_va + code.len() as u64;
-            let delta2 = return_va as i64 - b2_va as i64;
-            if delta2 % 4 != 0 || delta2.abs() > 128 * 1024 * 1024 {
-                anyhow::bail!("chained hook: stub return branch out of range");
-            }
-            code.extend_from_slice(&asm::encode_b((delta2 / 4) as i32));
+            emit_branch(
+                &mut code,
+                trampoline_va,
+                return_va,
+                "chained hook: stub return branch",
+            )?;
         }
         // Return mode is rejected before this match is reached.
         _ => unreachable!(),
@@ -390,6 +389,16 @@ pub fn generate_chained_hook_trampoline(
 }
 
 use super::asm;
+
+/// Append `B target_va` to `code`, which begins at `base_va`. A target outside what a branch
+/// reaches (-128 MiB ..= +128 MiB - 4) is an error, not a wrapped offset; `what` names the
+/// branch in the message.
+fn emit_branch(code: &mut Vec<u8>, base_va: u64, target_va: u64, what: &str) -> Result<()> {
+    let from = base_va + code.len() as u64;
+    let offset = asm::branch_offset(from, target_va).with_context(|| what.to_string())?;
+    code.extend_from_slice(&asm::encode_b(offset));
+    Ok(())
+}
 
 // ============================================================
 // RegContext layout (AArch64, 272 bytes)
@@ -864,12 +873,12 @@ pub fn generate_mixed_chain_trampoline_aarch64(
     code.extend_from_slice(&asm::encode_add_sp_imm(REG_CONTEXT_SIZE));
 
     // 11. B return_va
-    let b_va = trampoline_va + code.len() as u64;
-    let delta = return_va as i64 - b_va as i64;
-    if delta % 4 != 0 || delta.abs() > 128 * 1024 * 1024 {
-        anyhow::bail!("mixed chain hook: return branch out of range");
-    }
-    code.extend_from_slice(&asm::encode_b((delta / 4) as i32));
+    emit_branch(
+        &mut code,
+        trampoline_va,
+        return_va,
+        "mixed chain hook: return branch",
+    )?;
 
     Ok(Trampoline {
         va: trampoline_va,
@@ -969,16 +978,12 @@ fn generate_pre_hook(
     code.extend_from_slice(&relocated);
 
     // 9. B return_va
-    let b_va = trampoline_va + code.len() as u64;
-    let delta = return_va as i64 - b_va as i64;
-    if delta % 4 != 0 || delta.abs() > 128 * 1024 * 1024 {
-        anyhow::bail!(
-            "hook at 0x{:x}: return branch out of range (delta={} bytes)",
-            hook.target_va,
-            delta,
-        );
-    }
-    code.extend_from_slice(&asm::encode_b((delta / 4) as i32));
+    emit_branch(
+        &mut code,
+        trampoline_va,
+        return_va,
+        &format!("hook at 0x{:x}: return branch", hook.target_va),
+    )?;
 
     Ok(Trampoline {
         va: trampoline_va,
@@ -1066,16 +1071,12 @@ fn generate_post_hook(
     code.extend_from_slice(&asm::encode_add_sp_imm(REG_CONTEXT_SIZE));
 
     // 9. B return_va
-    let b_va = trampoline_va + code.len() as u64;
-    let delta = return_va as i64 - b_va as i64;
-    if delta % 4 != 0 || delta.abs() > 128 * 1024 * 1024 {
-        anyhow::bail!(
-            "hook at 0x{:x}: return branch out of range (delta={} bytes)",
-            hook.target_va,
-            delta,
-        );
-    }
-    code.extend_from_slice(&asm::encode_b((delta / 4) as i32));
+    emit_branch(
+        &mut code,
+        trampoline_va,
+        return_va,
+        &format!("hook at 0x{:x}: return branch", hook.target_va),
+    )?;
 
     Ok(Trampoline {
         va: trampoline_va,
@@ -1183,16 +1184,15 @@ fn generate_replace_hook(
         code.extend_from_slice(&relocated);
 
         // B to continue original function
-        let b_va = trampoline_va + code.len() as u64;
-        let delta = return_va as i64 - b_va as i64;
-        if delta % 4 != 0 || delta.abs() > 128 * 1024 * 1024 {
-            anyhow::bail!(
-                "hook at 0x{:x}: conditional fallback branch out of range (delta={} bytes)",
-                hook.target_va,
-                delta,
-            );
-        }
-        code.extend_from_slice(&asm::encode_b((delta / 4) as i32));
+        emit_branch(
+            &mut code,
+            trampoline_va,
+            return_va,
+            &format!(
+                "hook at 0x{:x}: conditional fallback branch",
+                hook.target_va
+            ),
+        )?;
     }
 
     // === Original function stub (for when hook fires and wants to call original) ===
@@ -1220,16 +1220,12 @@ fn generate_replace_hook(
     code.extend_from_slice(&relocated);
 
     // B to continue original function (target_va + displaced_len)
-    let b2_va = trampoline_va + code.len() as u64;
-    let delta2 = return_va as i64 - b2_va as i64;
-    if delta2 % 4 != 0 || delta2.abs() > 128 * 1024 * 1024 {
-        anyhow::bail!(
-            "hook at 0x{:x}: stub return branch out of range (delta={} bytes)",
-            hook.target_va,
-            delta2,
-        );
-    }
-    code.extend_from_slice(&asm::encode_b((delta2 / 4) as i32));
+    emit_branch(
+        &mut code,
+        trampoline_va,
+        return_va,
+        &format!("hook at 0x{:x}: stub return branch", hook.target_va),
+    )?;
 
     Ok(Trampoline {
         va: trampoline_va,

@@ -368,9 +368,11 @@ pub(crate) fn encode_add_from_sp(xd: u32, imm: u32) -> [u8; 4] {
 }
 
 /// Encode ADD xD, xN, wM, UXTW (zero-extend 32-bit wM to 64-bit).
+///
+/// The extend option sits in bits 15:13: UXTB = 000, UXTH = 001, UXTW = 010, UXTX = 011.
 #[inline]
 pub(crate) fn encode_add_uxtw(xd: u32, xn: u32, wm: u32) -> [u8; 4] {
-    let word = 0x8B20_0000u32 | (wm << 16) | (xn << 5) | xd;
+    let word = 0x8B20_4000u32 | (wm << 16) | (xn << 5) | xd;
     word.to_le_bytes()
 }
 
