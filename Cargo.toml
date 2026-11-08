@@ -2,6 +2,9 @@
 name = "truant"
 version = "0.1.0"
 edition = "2024"
+# Let-chains (`if let ... && ...`) are used throughout; they stabilised in 1.88.
+# Keep the `msrv` job in .github/workflows/ci.yml in step with this.
+rust-version = "1.88"
 authors = ["Dominic Pearson <dsp@technoanimal.net>"]
 license = "ISC"
 description = "Static binary rewriter for arbitrary function hooking across ELF, Mach-O, and PE"

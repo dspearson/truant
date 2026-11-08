@@ -28,7 +28,7 @@ Or build from source:
 cargo build --release
 ```
 
-Requires Rust edition 2024 (stable toolchain 1.85+).
+Requires Rust 1.88 or newer (edition 2024; the code uses let-chains, which stabilised in 1.88).
 
 ### Optional features
 

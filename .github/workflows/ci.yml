@@ -39,6 +39,20 @@ jobs:
       - run: cargo build ${{ matrix.features }}
       - run: cargo test --lib ${{ matrix.features }} -- --test-threads=1
 
+  # ── Minimum supported Rust version ───────────────────────────
+  # Keep the toolchain in step with `rust-version` in Cargo.toml (the code
+  # uses let-chains, which need 1.88). Cargo refuses to build on anything
+  # older, so a stale pin here fails loudly rather than passing silently.
+  msrv:
+    runs-on: ubuntu-latest
+    name: msrv (1.88)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: cargo build --locked
+      - run: cargo build --locked --no-default-features
+      - run: cargo test --locked --lib -- --test-threads=1
+
   # ── Linux: full test suite + live binary verification (x64 + ARM64) ──
   linux-tests:
     strategy:
