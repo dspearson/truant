@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use capstone::prelude::*;
 use std::collections::{BTreeSet, HashSet};
 
-use crate::disasm::{BasicBlock, DisassemblyResult};
+use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason};
 use crate::traits::{BinaryContext, Disassembler};
 
 /// AArch64 disassembler implementing the Disassembler trait.
@@ -10,6 +10,10 @@ use crate::traits::{BinaryContext, Disassembler};
 /// Uses capstone-rs to perform a two-pass linear sweep over the .text section:
 /// 1. Collect branch targets and detect ADRP+LDR+BR jump table patterns (forbidden regions).
 /// 2. Build BasicBlock entries for all block-start addresses not in forbidden regions.
+///
+/// Data inside the text (literal pools, jump tables) is left alone. ELF mapping symbols
+/// (`$x` starts code, `$d` starts data) say where it is; where the file has none, a
+/// function containing words that are not code is skipped as a whole.
 #[derive(Debug, Default)]
 pub struct AArch64Disassembler;
 
@@ -20,6 +24,129 @@ impl AArch64Disassembler {
 }
 
 use crate::disasm::fnv_hash_u16;
+
+/// Sorted, disjoint address ranges `[start, end)`.
+#[derive(Debug, Default)]
+struct Ranges(Vec<(u64, u64)>);
+
+impl Ranges {
+    /// Sort `ranges` and merge those that touch or overlap.
+    fn new(mut ranges: Vec<(u64, u64)>) -> Self {
+        ranges.retain(|&(start, end)| start < end);
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        Ranges(merged)
+    }
+
+    /// True if any range intersects `[start, end)`.
+    fn overlaps(&self, start: u64, end: u64) -> bool {
+        // The first range that ends after `start`.
+        let i = self.0.partition_point(|&(_, range_end)| range_end <= start);
+        self.0
+            .get(i)
+            .is_some_and(|&(range_start, _)| range_start < end)
+    }
+}
+
+/// `Some(false)` for the name of a symbol that starts code (`$x`), `Some(true)` for one that
+/// starts data (`$d`), each optionally followed by `.` and a suffix; `None` for any other.
+fn mapping_symbol_kind(name: &str) -> Option<bool> {
+    match name.as_bytes() {
+        [b'$', b'x'] | [b'$', b'x', b'.', ..] => Some(false),
+        [b'$', b'd'] | [b'$', b'd', b'.', ..] => Some(true),
+        _ => None,
+    }
+}
+
+/// The ELF mapping symbols (AArch64 ELF ABI) inside `[text_va, text_end)`, as
+/// (address, is_data) in address order.
+fn elf_mapping_symbols(file: &[u8], text_va: u64, text_end: u64) -> Vec<(u64, bool)> {
+    let Ok(elf) = goblin::elf::Elf::parse(file) else {
+        return Vec::new();
+    };
+    let mut mapping: Vec<(u64, bool)> = Vec::new();
+    for sym in elf.syms.iter() {
+        if sym.st_type() != goblin::elf::sym::STT_NOTYPE
+            || sym.st_value < text_va
+            || sym.st_value >= text_end
+        {
+            continue;
+        }
+        let Some(is_data) = elf.strtab.get_at(sym.st_name).and_then(mapping_symbol_kind) else {
+            continue;
+        };
+        mapping.push((sym.st_value, is_data));
+    }
+    // Stable: of two symbols at one address the later one in the table wins.
+    mapping.sort_by_key(|&(va, _)| va);
+    mapping
+}
+
+/// The stretches of data the mapping symbols declare.
+fn data_ranges(mapping: &[(u64, bool)], text_end: u64) -> Ranges {
+    let mut ranges = Vec::new();
+    let mut open: Option<u64> = None;
+    for &(va, is_data) in mapping {
+        match (open, is_data) {
+            (None, true) => open = Some(va),
+            (Some(start), false) => {
+                ranges.push((start, va));
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = open {
+        ranges.push((start, text_end));
+    }
+    Ranges::new(ranges)
+}
+
+/// Where the ELF's function symbols say each function is, inside `[text_va, text_end)`: the
+/// size of the symbol, or when it has none, the distance to the next function.
+fn elf_function_extents(file: &[u8], text_va: u64, text_end: u64) -> Vec<(u64, u64)> {
+    let Ok(elf) = goblin::elf::Elf::parse(file) else {
+        return Vec::new();
+    };
+    let mut funcs: Vec<(u64, u64)> = elf
+        .syms
+        .iter()
+        .chain(elf.dynsyms.iter())
+        .filter(|s| {
+            s.st_type() == goblin::elf::sym::STT_FUNC
+                && s.st_value >= text_va
+                && s.st_value < text_end
+        })
+        .map(|s| (s.st_value, s.st_size))
+        .collect();
+    funcs.sort_unstable();
+    let starts: Vec<u64> = funcs.iter().map(|f| f.0).collect();
+    funcs
+        .iter()
+        .map(|&(start, size)| {
+            let end = if size > 0 {
+                start.saturating_add(size)
+            } else {
+                // The next function that starts after this one.
+                let next = starts.partition_point(|&s| s <= start);
+                starts.get(next).copied().unwrap_or(text_end)
+            };
+            (start, end.min(text_end))
+        })
+        .collect()
+}
+
+/// True for the pseudo-instruction capstone emits for a word it cannot decode (skipdata
+/// mode), and for `udf`, which is what zero padding and many small constants decode as.
+fn is_not_code(insn: &capstone::Insn) -> bool {
+    matches!(insn.mnemonic(), Some(".byte" | "udf")) || insn.id().0 == 0
+}
 
 impl Disassembler for AArch64Disassembler {
     fn find_basic_blocks(
@@ -57,14 +184,32 @@ impl Disassembler for AArch64Disassembler {
         }
 
         let text_bytes = &binary_data[text_offset..text_offset + text_size];
+        let text_end = text_va.saturating_add(text_size as u64);
 
         // Initialize capstone for AArch64.
-        let cs = Capstone::new()
+        let mut cs = Capstone::new()
             .arm64()
             .mode(arch::arm64::ArchMode::Arm)
             .detail(true)
             .build()
             .context("failed to init capstone for AArch64")?;
+        // A word that is not an instruction (data in the text, or an instruction capstone
+        // does not know) must not end the sweep: it comes back as a four-byte `.byte`
+        // pseudo-instruction and the sweep goes on.
+        cs.set_skipdata(true)
+            .context("capstone: cannot enable skipdata mode")?;
+
+        // Where is the data in the text? ELF mapping symbols say so exactly. Without them
+        // the words that are not code are the only hint (see `suspect_functions` below).
+        let mapping = if is_elf {
+            elf_mapping_symbols(binary_data, text_va, text_end)
+        } else {
+            Vec::new()
+        };
+        let have_mapping = !mapping.is_empty();
+        let data = data_ranges(&mapping, text_end);
+        // Is the word at `va` (partly) declared data?
+        let is_data = |va: u64| data.overlaps(va, va.saturating_add(4));
 
         // Phase 1: Linear sweep to collect instructions and branch targets.
         let insns = cs
@@ -73,14 +218,16 @@ impl Disassembler for AArch64Disassembler {
 
         let mut block_starts: BTreeSet<u64> = BTreeSet::new();
         let mut forbidden: HashSet<u64> = HashSet::new();
+        // Words that are not code and not declared data: sorted, as the sweep finds them.
+        let mut not_code: Vec<u64> = Vec::new();
 
         // Seed block starts with text section start, entry point, and function symbols.
         block_starts.insert(text_va);
-        if entry_point >= text_va && entry_point < text_va + text_size as u64 {
+        if entry_point >= text_va && entry_point < text_end {
             block_starts.insert(entry_point);
         }
         for &sym_va in func_symbols {
-            if sym_va >= text_va && sym_va < text_va + text_size as u64 {
+            if sym_va >= text_va && sym_va < text_end {
                 block_starts.insert(sym_va);
             }
         }
@@ -90,6 +237,15 @@ impl Disassembler for AArch64Disassembler {
 
         for (idx, insn) in insn_vec.iter().enumerate() {
             let va = insn.address();
+            // Literal pools and jump tables are data: their words are not instructions,
+            // whatever they happen to look like.
+            if is_data(va) {
+                continue;
+            }
+            if insn.bytes().len() != 4 || is_not_code(insn) {
+                not_code.push(va);
+                continue;
+            }
             let mnemonic = insn.mnemonic().unwrap_or("");
 
             // Classify instructions for block-start propagation.
@@ -102,8 +258,8 @@ impl Disassembler for AArch64Disassembler {
 
             if is_unconditional_branch || is_conditional_branch {
                 // The instruction after any branch starts a new block.
-                let next_va = va + 4;
-                if next_va >= text_va && next_va < text_va + text_size as u64 {
+                let next_va = va.saturating_add(4);
+                if next_va >= text_va && next_va < text_end {
                     block_starts.insert(next_va);
                 }
 
@@ -117,7 +273,7 @@ impl Disassembler for AArch64Disassembler {
                         use capstone::arch::arm64::Arm64OperandType;
                         if let Arm64OperandType::Imm(target) = op.op_type {
                             let target_va = target as u64;
-                            if target_va >= text_va && target_va < text_va + text_size as u64 {
+                            if target_va >= text_va && target_va < text_end {
                                 block_starts.insert(target_va);
                             }
                         }
@@ -144,13 +300,44 @@ impl Disassembler for AArch64Disassembler {
 
         // Phase 2: Build BasicBlock list.
         let mut blocks: Vec<BasicBlock> = Vec::new();
+        let mut skipped: Vec<(u64, SkipReason)> = Vec::new();
+
+        // An ELF without mapping symbols does not say where its data is. Words that are not
+        // code are then the hint: they may be a literal pool, and a block start is not
+        // patched there, nor anywhere in a function that contains such words. (Zero
+        // padding between functions is not in any function.)
+        let judge_by_words = is_elf && !have_mapping;
+        let suspect_functions = if judge_by_words && !not_code.is_empty() {
+            Ranges::new(
+                elf_function_extents(binary_data, text_va, text_end)
+                    .into_iter()
+                    .filter(|&(start, end)| {
+                        let i = not_code.partition_point(|&va| va < start);
+                        not_code.get(i).is_some_and(|&va| va < end)
+                    })
+                    .collect(),
+            )
+        } else {
+            Ranges::default()
+        };
+        let is_not_code_word = |va: u64| judge_by_words && not_code.binary_search(&va).is_ok();
 
         for &block_va in &block_starts {
             if forbidden.contains(&block_va) {
                 continue;
             }
 
-            if block_va < text_va || block_va >= text_va + text_size as u64 {
+            if block_va < text_va || block_va >= text_end {
+                continue;
+            }
+            if is_data(block_va) {
+                skipped.push((block_va, SkipReason::DataInText));
+                continue;
+            }
+            if is_not_code_word(block_va)
+                || suspect_functions.overlaps(block_va, block_va.saturating_add(1))
+            {
+                skipped.push((block_va, SkipReason::Undecodable));
                 continue;
             }
             let relative_offset = (block_va - text_va) as usize;
@@ -164,16 +351,22 @@ impl Disassembler for AArch64Disassembler {
             // Check if block starts with ADRP followed by a dependent instruction
             // (ADD, LDR, STR). If so, displace both (8 bytes) to keep the pair
             // together — ADRP computes a page address that the next instruction
-            // consumes, so they must be relocated as a unit.
+            // consumes, so they must be relocated as a unit. The second word has to be
+            // code of the same text: an ADRP at the end of a stretch of code is displaced
+            // alone, the data behind it stays where it is.
             let raw = u32::from_le_bytes(
                 binary_data[file_offset..file_offset + 4]
                     .try_into()
                     .unwrap_or([0; 4]),
             );
             let is_adrp = (raw & 0x9F00_0000) == 0x9000_0000;
+            let next_va = block_va.saturating_add(4);
             let displaced_len = if is_adrp
                 && file_offset + 8 <= binary_data.len()
-                && !block_starts.contains(&(block_va + 4))
+                && next_va.saturating_add(4) <= text_end
+                && !block_starts.contains(&next_va)
+                && !is_data(next_va)
+                && !is_not_code_word(next_va)
             {
                 // Verify the next instruction isn't a block start (which would
                 // mean something branches to it independently).
@@ -274,8 +467,57 @@ impl Disassembler for AArch64Disassembler {
 
         Ok(DisassemblyResult {
             blocks,
-            skipped: Vec::new(),
+            skipped,
             facts: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_merge_and_answer_overlap_queries() {
+        let r = Ranges::new(vec![(10, 20), (15, 30), (40, 50), (30, 35), (7, 7)]);
+        assert_eq!(r.0, vec![(10, 35), (40, 50)]);
+        assert!(r.overlaps(34, 36));
+        assert!(r.overlaps(0, 11));
+        assert!(r.overlaps(49, 60));
+        assert!(!r.overlaps(0, 10));
+        assert!(!r.overlaps(35, 40));
+        assert!(!r.overlaps(50, 60));
+        assert!(!Ranges::default().overlaps(0, u64::MAX));
+    }
+
+    #[test]
+    fn mapping_symbol_names() {
+        assert_eq!(mapping_symbol_kind("$x"), Some(false));
+        assert_eq!(mapping_symbol_kind("$x.12"), Some(false));
+        assert_eq!(mapping_symbol_kind("$d"), Some(true));
+        assert_eq!(mapping_symbol_kind("$d.rodata"), Some(true));
+        for other in ["", "$", "x", "$xyz", "$data", "$t", "main", "$d_"] {
+            assert_eq!(mapping_symbol_kind(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn data_ranges_follow_the_mapping_symbols() {
+        // $x at 0, $d at 0x10, $x at 0x18, $d at 0x20 (open to the end of the text), and an
+        // empty data range at 0x30 that closes at the address it opens at.
+        let mapping = [
+            (0, false),
+            (0x10, true),
+            (0x18, false),
+            (0x20, true),
+            (0x30, false),
+        ];
+        assert_eq!(
+            data_ranges(&mapping, 0x40).0,
+            vec![(0x10, 0x18), (0x20, 0x30)]
+        );
+        let open = [(0x10, true)];
+        assert_eq!(data_ranges(&open, 0x40).0, vec![(0x10, 0x40)]);
+        assert!(data_ranges(&[], 0x40).0.is_empty());
     }
 }

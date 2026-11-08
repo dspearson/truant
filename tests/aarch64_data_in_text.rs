@@ -1,0 +1,195 @@
+//! Data inside `.text` (literal pools, jump tables) must not be patched as code.
+//!
+//! The AArch64 block builder made the word after every `ret` and unconditional branch a
+//! block start, so a literal pool right after a function was overwritten with a `b` to a
+//! trampoline, and `ldr x1, <pool>` then loaded a branch instruction. It also decoded
+//! with a sweep that stopped at the first word capstone could not decode, so a data word
+//! (or an instruction capstone does not know) hid every branch after it from the analysis.
+//!
+//! The ELF mapping symbols (`$x` starts code, `$d` starts data) say where the data is.
+//! Without them, a function that contains words that are not code is left alone.
+//!
+//! Static-only: the rewritten files are decoded with capstone.
+#![cfg(feature = "aarch64")]
+
+mod aarch64_common;
+
+use aarch64_common::*;
+
+const MOVZ_X0_1: u32 = 0xD280_0020;
+const ADD_X0_X0_X1: u32 = 0x8B01_0000;
+/// A word capstone cannot decode, and the kind of thing a pool holds: an address, a
+/// float, a hash.
+const NOT_CODE: u32 = 0xFFFF_FFFF;
+
+/// `ldr x1, <literal at target>` located at `at`.
+fn ldr_literal(at: u64, target: u64) -> u32 {
+    0x5800_0001 | ((((target - at) / 4) as u32 & 0x7_FFFF) << 5)
+}
+
+/// `b.eq target` located at `at`.
+fn beq(at: u64, target: u64) -> u32 {
+    0x5400_0000 | ((((target - at) / 4) as u32 & 0x7_FFFF) << 5)
+}
+
+fn rewritten(elf: &[u8]) -> Vec<u8> {
+    rewrite_bytes(elf, |_| {}).expect("rewrite").1
+}
+
+/// Was the instruction at `va` replaced by a branch (to its trampoline)?
+fn patched(out: &[u8], va: u64) -> bool {
+    decode(&read_va(out, va, 4), va)[0].mnemonic == "b"
+}
+
+/// Are the `len` bytes at `va` as they were in `original`?
+fn untouched(out: &[u8], original: &[u8], va: u64, len: usize) -> bool {
+    let off = (va - BASE_VA) as usize;
+    out[off..off + len] == original[off..off + len]
+}
+
+/// A function with a literal pool after its `ret`, then a second function:
+///
+/// ```text
+/// f:    0x401000  movz x0, #1
+///       0x401004  ldr x1, pool
+///       0x401008  add x0, x0, x1
+///       0x40100c  ret
+/// pool: 0x401010  .quad <pool>
+/// g:    0x401018  nop
+///       0x40101c  ret
+/// ```
+fn pool_elf(pool: [u32; 2], mapping: bool) -> Vec<u8> {
+    let text = words(&[
+        MOVZ_X0_1,
+        ldr_literal(TEXT_VA + 4, TEXT_VA + 0x10),
+        ADD_X0_X0_X1,
+        RET,
+        pool[0],
+        pool[1],
+        NOP,
+        RET,
+    ]);
+    let mut symbols = vec![
+        // The size of a function includes the pool after its `ret`.
+        Sym::func("f", TEXT_VA, 0x18),
+        Sym::func("g", TEXT_VA + 0x18, 8),
+    ];
+    if mapping {
+        symbols.push(Sym::mapping("$x", TEXT_VA));
+        symbols.push(Sym::mapping("$d", TEXT_VA + 0x10));
+        symbols.push(Sym::mapping("$x", TEXT_VA + 0x18));
+    }
+    build_elf(&text, TEXT_VA, &symbols)
+}
+
+#[test]
+fn literal_pool_marked_with_mapping_symbols_is_not_patched() {
+    let elf = pool_elf([0x0041_2345, 0], true);
+    let out = rewritten(&elf);
+    assert!(
+        untouched(&out, &elf, TEXT_VA + 0x10, 8),
+        "the pool was overwritten"
+    );
+    assert!(patched(&out, TEXT_VA), "f is still instrumented");
+    assert!(patched(&out, TEXT_VA + 0x18), "g is still instrumented");
+}
+
+#[test]
+fn pool_words_that_look_like_branches_are_not_analysed() {
+    // Two `ret` words in the pool: without the mapping symbols the word after each would
+    // be a block start.
+    let elf = pool_elf([RET, RET], true);
+    let out = rewritten(&elf);
+    assert!(
+        untouched(&out, &elf, TEXT_VA + 0x10, 8),
+        "the pool was overwritten"
+    );
+    assert!(patched(&out, TEXT_VA));
+    assert!(patched(&out, TEXT_VA + 0x18));
+}
+
+#[test]
+fn function_with_a_pool_is_left_alone_without_mapping_symbols() {
+    // A stripped binary: nothing says that 0x401010 is data, but the words there are not
+    // code, so the function that contains them is not touched.
+    let elf = pool_elf([0x0041_2345, 0], false);
+    let out = rewritten(&elf);
+    assert!(
+        untouched(&out, &elf, TEXT_VA, 0x18),
+        "f was modified: {:x?}",
+        &out[TEXT_OFF..TEXT_OFF + 0x18]
+    );
+    assert!(
+        patched(&out, TEXT_VA + 0x18),
+        "g, which has no such words, is instrumented"
+    );
+}
+
+#[test]
+fn undecodable_word_in_a_function_without_mapping_symbols_skips_that_function() {
+    //   f: nop; <not code>; ret       g: nop; ret
+    let text = words(&[NOP, NOT_CODE, RET, NOP, RET]);
+    let symbols = [
+        Sym::func("f", TEXT_VA, 0xc),
+        Sym::func("g", TEXT_VA + 0xc, 8),
+    ];
+    let elf = build_elf(&text, TEXT_VA, &symbols);
+    let out = rewritten(&elf);
+    assert!(untouched(&out, &elf, TEXT_VA, 0xc), "f was modified");
+    assert!(patched(&out, TEXT_VA + 0xc), "g is instrumented");
+}
+
+#[test]
+fn analysis_goes_on_after_a_word_capstone_does_not_know() {
+    // The mapping symbols say that the word at 0x401004 is code (an instruction capstone
+    // has no decoder for). The branch behind it still has to be analysed.
+    //
+    //   0x401000  nop
+    //   0x401004  <unknown instruction>
+    //   0x401008  b.eq 0x401014
+    //   0x40100c  nop              block start: follows a branch
+    //   0x401010  nop
+    //   0x401014  ret              block start: target of the branch
+    let text = words(&[
+        NOP,
+        NOT_CODE,
+        beq(TEXT_VA + 8, TEXT_VA + 0x14),
+        NOP,
+        NOP,
+        RET,
+    ]);
+    let symbols = [Sym::func("f", TEXT_VA, 0x18), Sym::mapping("$x", TEXT_VA)];
+    let elf = build_elf(&text, TEXT_VA, &symbols);
+    let out = rewritten(&elf);
+    assert!(patched(&out, TEXT_VA));
+    assert!(patched(&out, TEXT_VA + 0xc), "the word after the branch");
+    assert!(patched(&out, TEXT_VA + 0x14), "the target of the branch");
+    // The unknown instruction itself sits in the middle of the first block.
+    assert!(untouched(&out, &elf, TEXT_VA + 4, 4));
+}
+
+#[test]
+fn adrp_before_data_is_not_paired_with_a_data_word() {
+    // An `adrp` is displaced together with the instruction after it (the pair is
+    // relocated as a unit). When that next word is data, it must stay where it is.
+    //
+    //   f: 0x401000  adrp x0, <page>
+    //   d: 0x401004  .word <data>
+    //   g: 0x401008  nop; ret
+    let adrp_x0 = 0x9000_0000u32;
+    let text = words(&[adrp_x0, 0x0041_2345, NOP, RET]);
+    let symbols = [
+        Sym::func("f", TEXT_VA, 8),
+        Sym::func("g", TEXT_VA + 8, 8),
+        Sym::mapping("$x", TEXT_VA),
+        Sym::mapping("$d", TEXT_VA + 4),
+        Sym::mapping("$x", TEXT_VA + 8),
+    ];
+    let elf = build_elf(&text, TEXT_VA, &symbols);
+    let out = rewritten(&elf);
+    assert!(patched(&out, TEXT_VA));
+    assert!(
+        untouched(&out, &elf, TEXT_VA + 4, 4),
+        "the data word was overwritten"
+    );
+}
