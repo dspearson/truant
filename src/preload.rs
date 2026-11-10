@@ -1427,8 +1427,11 @@ pub fn generate_preload_dll(output_path: &Path, is_32bit: bool) -> Result<PathBu
         "x86_64-w64-mingw32-gcc"
     };
 
+    // -static-libgcc: the 32-bit build needs libgcc's 64-bit arithmetic helpers, and MinGW
+    // would otherwise import them from libgcc_s_dw2-1.dll, which no Windows system has. The
+    // loader then refuses to start the rewritten program at all (STATUS_DLL_NOT_FOUND).
     let result = std::process::Command::new(compiler)
-        .args(["-shared", "-O2", "-o"])
+        .args(["-shared", "-O2", "-static-libgcc", "-o"])
         .arg(dll_path.to_str().unwrap_or(""))
         .arg(src_path.to_str().unwrap_or(""))
         .output();

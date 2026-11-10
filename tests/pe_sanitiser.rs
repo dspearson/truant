@@ -35,6 +35,41 @@ fn dir_listing(dir: &Path) -> Vec<String> {
     names
 }
 
+/// The companion DLL must load on a Windows system that has no MinGW installed: nothing
+/// but system DLLs in its import table. The 32-bit build used to import
+/// `libgcc_s_dw2-1.dll` (64-bit arithmetic helpers), so the loader refused to start the
+/// rewritten program (STATUS_DLL_NOT_FOUND, exit status 53 under Wine).
+#[test]
+fn the_companion_dll_imports_only_system_dlls() {
+    for bits in [64, 32] {
+        if !common::mingw_available() || (bits == 32 && !common::mingw32_available()) {
+            eprintln!("SKIP: no MinGW compiler for {bits}-bit Windows");
+            continue;
+        }
+        let td = common::test_dir();
+        let input = common::compile_pe_with(td.path(), "heap", SRC, bits, &["-O1"]).unwrap();
+        let output = td.path().join("heap_out.exe");
+        let result = rewrite(&heap_san_config(&input, &output)).expect("heap-san rewrite");
+        let dll = result.preload_lib_path.expect("a companion DLL");
+
+        let bytes = std::fs::read(&dll).unwrap();
+        let pe = goblin::pe::PE::parse(&bytes).expect("the companion DLL parses");
+        assert!(!pe.libraries.is_empty(), "{bits}-bit: no imports at all?");
+        for library in &pe.libraries {
+            let name = library.to_ascii_lowercase();
+            let system = ["kernel32.dll", "msvcrt.dll", "ucrtbase.dll", "ntdll.dll"]
+                .contains(&name.as_str())
+                || name.starts_with("api-ms-win-");
+            assert!(
+                system,
+                "{bits}-bit companion DLL imports {library}, which Windows does not ship \
+                 (all imports: {:?})",
+                pe.libraries
+            );
+        }
+    }
+}
+
 #[test]
 fn heap_san_rewrite_writes_the_output_once_with_its_import() {
     if !common::mingw_available() {
