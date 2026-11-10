@@ -106,11 +106,15 @@ const X64_SAVED_REGS_BYTES: i32 = 7 * 8;
 const X64_LOCALS: u32 = 568;
 const X64_NAME_RSP: i32 = 32;
 const X64_NAME_RBP: i32 = X64_NAME_RSP - X64_SAVED_REGS_BYTES - X64_LOCALS as i32;
-// x86: `push ebp; mov ebp, esp; push ebx; push esi; push edi; sub esp, X86_LOCALS`. The name
-// buffer is at `[ebp + X86_NAME_EBP]`, inside the locals.
-const X86_SAVED_REGS_BYTES: i32 = 3 * 4;
+// x86: `push ebp; push ebx; push esi; push edi; mov ebp, esp; sub esp, X86_LOCALS`. The saved
+// registers are at and above ebp, and everything the code keeps in the frame is addressed below
+// it: the pointers and counters in `[ebp - 4]` .. `[ebp - X86_LOWEST_SLOT]`, the name buffer at
+// `[ebp + X86_NAME_EBP]`. (`mov ebp, esp` once came before the three pushes, which put those
+// first slots on top of the saved ebx, esi and edi. The entry point's caller then got other
+// values back in its callee-saved registers, which a DLL's caller does not survive.)
 const X86_LOCALS: u32 = 128;
 const X86_NAME_EBP: i32 = -128;
+const X86_LOWEST_SLOT: i32 = 0x20;
 // The name is "afl_shm_" and a decimal u64 id, and a terminator: 8 + 20 + 1 bytes.
 const SHM_NAME_MAX: i32 = 8 + 20 + 1;
 // The name buffer has to fit in the locals, and the displacement in a `disp8`.
@@ -118,8 +122,9 @@ const _: () = {
     assert!(X64_NAME_RSP >= 0 && X64_NAME_RSP <= 127);
     assert!(X64_NAME_RSP + SHM_NAME_MAX <= X64_LOCALS as i32);
     assert!(X64_NAME_RBP >= -(X64_SAVED_REGS_BYTES + X64_LOCALS as i32));
-    assert!(X86_NAME_EBP >= -(X86_SAVED_REGS_BYTES + X86_LOCALS as i32));
-    assert!(X86_NAME_EBP + SHM_NAME_MAX <= -X86_SAVED_REGS_BYTES);
+    assert!(X86_NAME_EBP >= -(X86_LOCALS as i32));
+    assert!(X86_NAME_EBP + SHM_NAME_MAX <= -X86_LOWEST_SLOT);
+    assert!(X86_LOWEST_SLOT < X86_LOCALS as i32);
 };
 
 /// The x86 page size: the smallest SectionAlignment of an image the loader maps section by section.
@@ -600,12 +605,13 @@ fn patch_pe(
         } else {
             PeArch::X86
         };
-        let gen_init = |va, dv, ep, hl: Option<&PeHookLibraryInfo>, pdv| {
-            generate_pe_init_code_impl(va, dv, ep, hl, pdv, arch)
+        let entry = PeEntry::of(ctx)?;
+        let gen_init = |va, dv, hl: Option<&PeHookLibraryInfo>, pdv| {
+            generate_pe_init_code_impl(va, dv, entry, hl, pdv, arch)
         };
 
         // Pass 1: generate init code without hook resolution to get base size.
-        let init_pass1 = gen_init(init_va, data_va, ctx.entry_point, None, persistent_data_va)
+        let init_pass1 = gen_init(init_va, data_va, None, persistent_data_va)
             .context("failed to generate PE init code")?;
 
         // Compute trampoline layout using pass-1 init code size.
@@ -660,14 +666,8 @@ fn patch_pe(
                     .collect(),
             };
 
-            let init_pass2 = gen_init(
-                init_va,
-                data_va,
-                ctx.entry_point,
-                Some(&hook_lib_info),
-                persistent_data_va,
-            )
-            .context("failed to generate PE init code with hook resolution")?;
+            let init_pass2 = gen_init(init_va, data_va, Some(&hook_lib_info), persistent_data_va)
+                .context("failed to generate PE init code with hook resolution")?;
 
             // If pass-2 init code is a different size, we need to re-layout trampolines.
             if init_pass2.code.len() != init_pass1.code.len() {
@@ -707,14 +707,9 @@ fn patch_pe(
                             })
                             .collect(),
                     };
-                    let init_pass3 = gen_init(
-                        init_va,
-                        data_va,
-                        ctx.entry_point,
-                        Some(&hook_lib_final),
-                        persistent_data_va,
-                    )
-                    .context("failed to generate PE init code (pass 3)")?;
+                    let init_pass3 =
+                        gen_init(init_va, data_va, Some(&hook_lib_final), persistent_data_va)
+                            .context("failed to generate PE init code (pass 3)")?;
 
                     // Size must match pass2 since hook info hasn't changed (only VAs in
                     // embedded data, which are fixed-size). If not, bail.
@@ -1093,6 +1088,42 @@ fn patch_pe(
     })
 }
 
+/// How the image is entered, which decides how the init code may run and how it hands over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeEntry {
+    /// A program: the loader calls the entry point once. The init code runs, then continues at
+    /// the original entry point.
+    Exe { original: u64 },
+    /// A DLL: the entry point is `DllMain(hInstance, reason, reserved)`, which the loader calls
+    /// for every process and thread attach and detach. The init code runs for the process
+    /// attach only and passes every call on unchanged. A DLL need not have an entry point
+    /// (`original` is then `None`); the init code then answers `TRUE` itself.
+    Dll { original: Option<u64> },
+}
+
+impl PeEntry {
+    fn of(ctx: &PeContext) -> Result<Self> {
+        // `entry_point` is the image base plus AddressOfEntryPoint, and an RVA of 0 means that
+        // there is none.
+        let original = (ctx.entry_point > ctx.image_base).then_some(ctx.entry_point);
+        match (ctx.is_dll, original) {
+            (true, original) => Ok(PeEntry::Dll { original }),
+            (false, Some(original)) => Ok(PeEntry::Exe { original }),
+            (false, None) => bail!(
+                "the executable has no entry point (AddressOfEntryPoint is 0), so there is \
+                 nothing for the init code to continue at"
+            ),
+        }
+    }
+}
+
+/// `DLL_PROCESS_ATTACH`: the reason a DLL's entry point is called when the process loads it.
+const DLL_PROCESS_ATTACH: u8 = 1;
+
+/// Home space for the first four arguments, above the return address (Win64): `rbp + 16` once
+/// the prologue has run.
+const X64_HOME_SPACE_RBP: u8 = 16;
+
 /// Unified PE init code generator for both x86 and x64 architectures.
 ///
 /// On Windows, there is no shmat(). Instead we:
@@ -1104,11 +1135,17 @@ fn patch_pe(
 /// 6. Optionally resolve persistent-mode functions (x64 only)
 /// 7. Optionally resolve hook library handlers via LoadLibraryA + GetProcAddress
 ///
+/// The code takes the place of the image's entry point and must leave the machine as the
+/// loader left it, because the original entry point (or the loader itself, for a DLL without
+/// one) is called through it. On Win64 the four argument registers are saved in the caller's
+/// home space and loaded again; the stack arguments of a 32-bit entry point are not touched.
+/// For a DLL everything is skipped unless the reason is `DLL_PROCESS_ATTACH`.
+///
 /// Uses `CodeBuilder` for all jump/branch operations — no manual fixups.
 fn generate_pe_init_code_impl(
     init_va: u64,
     data_va: u64,
-    original_entry: u64,
+    entry: PeEntry,
     hook_library: Option<&PeHookLibraryInfo>,
     persistent_data_va: Option<u64>,
     arch: PeArch,
@@ -1122,6 +1159,24 @@ fn generate_pe_init_code_impl(
     let real_epilogue = cb.label();
     let next_env_var = cb.label();
     let env_scan_loop = cb.label();
+    let hand_over = cb.label(); // the end: continue at the original entry point
+
+    // ================================================================
+    // DLL: only the process attach starts the instrumentation
+    // ================================================================
+    // The loader calls a DLL's entry point again for every thread that starts or ends, and
+    // once more when the DLL goes away. Those calls must reach the original code untouched, so
+    // the test comes before anything is saved or changed.
+    if matches!(entry, PeEntry::Dll { .. }) {
+        if is64 {
+            // cmp edx, DLL_PROCESS_ATTACH (the reason is the second argument)
+            cb.raw(&[0x83, 0xFA, DLL_PROCESS_ATTACH]);
+        } else {
+            // cmp dword [esp + 8], DLL_PROCESS_ATTACH (stdcall: return address, hInstance, reason)
+            cb.raw(&[0x83, 0x7C, 0x24, 0x08, DLL_PROCESS_ATTACH]);
+        }
+        cb.jcc_near(0x85, hand_over); // jne hand_over
+    }
 
     // ================================================================
     // Prologue: save callee-saved registers, allocate locals
@@ -1129,6 +1184,12 @@ fn generate_pe_init_code_impl(
     if is64 {
         cb.byte(0x55); // push rbp
         cb.raw(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+        // Keep the arguments of the entry point in the home space the caller reserved for them
+        // (the DllMain arguments are rcx, rdx and r8; the calls below overwrite all of them).
+        cb.raw(&[0x48, 0x89, 0x4D, X64_HOME_SPACE_RBP]); // mov [rbp + 16], rcx
+        cb.raw(&[0x48, 0x89, 0x55, X64_HOME_SPACE_RBP + 8]); // mov [rbp + 24], rdx
+        cb.raw(&[0x4C, 0x89, 0x45, X64_HOME_SPACE_RBP + 16]); // mov [rbp + 32], r8
+        cb.raw(&[0x4C, 0x89, 0x4D, X64_HOME_SPACE_RBP + 24]); // mov [rbp + 40], r9
         cb.byte(0x53); // push rbx
         cb.byte(0x56); // push rsi
         cb.byte(0x57); // push rdi
@@ -1141,10 +1202,11 @@ fn generate_pe_init_code_impl(
         cb.dword(X64_LOCALS);
     } else {
         cb.byte(0x55); // push ebp
-        cb.raw(&[0x89, 0xE5]); // mov ebp, esp
         cb.byte(0x53); // push ebx
         cb.byte(0x56); // push esi
         cb.byte(0x57); // push edi
+        // The frame pointer comes after the pushes, so that the slots below it are free.
+        cb.raw(&[0x89, 0xE5]); // mov ebp, esp
         // sub esp, X86_LOCALS
         cb.raw(&[0x81, 0xEC]);
         cb.dword(X86_LOCALS);
@@ -1388,15 +1450,16 @@ fn generate_pe_init_code_impl(
         // Store SHM pointer: mov [r12], rax
         cb.raw(&[0x49, 0x89, 0x04, 0x24]);
     } else {
-        // x86: stdcall OpenFileMappingA
+        // x86: stdcall, so the callee pops its arguments (`ret 12`, `ret 20`): popping them here
+        // as well would leave esp higher than it was, and the registers restored from the wrong
+        // place, which a DLL's `ret 12` to the loader turns into a crash.
         // lea eax, [ebp + X86_NAME_EBP]
         cb.raw(&[0x8D, 0x85]);
         cb.dword(X86_NAME_EBP as u32);
         cb.byte(0x50); // push eax (lpName)
         cb.raw(&[0x6A, 0x00]); // push 0 (bInheritHandle)
         cb.raw(&[0x6A, 0x02]); // push 2 (FILE_MAP_WRITE)
-        cb.raw(&[0xFF, 0x55, 0xEC]); // call [ebp - 0x14]
-        cb.raw(&[0x83, 0xC4, 0x0C]); // add esp, 12
+        cb.raw(&[0xFF, 0x55, 0xEC]); // call [ebp - 0x14] (OpenFileMappingA)
 
         cb.raw(&[0x85, 0xC0]); // test eax, eax
         cb.jcc_near(0x84, epilogue_target);
@@ -1409,8 +1472,7 @@ fn generate_pe_init_code_impl(
         cb.raw(&[0x6A, 0x00]); // push 0
         cb.raw(&[0x6A, 0x02]); // push 2
         cb.byte(0x53); // push ebx
-        cb.raw(&[0xFF, 0x55, 0xE8]); // call [ebp - 0x18]
-        cb.raw(&[0x83, 0xC4, 0x14]); // add esp, 20
+        cb.raw(&[0xFF, 0x55, 0xE8]); // call [ebp - 0x18] (MapViewOfFile)
 
         cb.raw(&[0x85, 0xC0]); // test eax, eax
         cb.jcc_near(0x84, epilogue_target);
@@ -1475,7 +1537,7 @@ fn generate_pe_init_code_impl(
     }
 
     // ================================================================
-    // Real epilogue: restore registers, JMP to original entry point
+    // Real epilogue: restore registers, hand over to the original entry point
     // ================================================================
     cb.bind(real_epilogue);
 
@@ -1490,21 +1552,48 @@ fn generate_pe_init_code_impl(
         cb.byte(0x5E); // pop rsi
         cb.byte(0x5B); // pop rbx
         cb.byte(0x5D); // pop rbp
+        // The stack is now as the caller left it: [rsp] is the return address and the home
+        // space follows. Load the arguments again.
+        cb.raw(&[0x48, 0x8B, 0x4C, 0x24, 8]); // mov rcx, [rsp + 8]
+        cb.raw(&[0x48, 0x8B, 0x54, 0x24, 16]); // mov rdx, [rsp + 16]
+        cb.raw(&[0x4C, 0x8B, 0x44, 0x24, 24]); // mov r8, [rsp + 24]
+        cb.raw(&[0x4C, 0x8B, 0x4C, 0x24, 32]); // mov r9, [rsp + 32]
     } else {
-        cb.raw(&[0x81, 0xC4]); // add esp, X86_LOCALS
-        cb.dword(X86_LOCALS);
+        // esp comes from ebp, not from adding the locals back: no path that leaves the body
+        // with something still pushed can then restore the registers from the wrong place.
+        cb.raw(&[0x89, 0xEC]); // mov esp, ebp
         cb.byte(0x5F); // pop edi
         cb.byte(0x5E); // pop esi
         cb.byte(0x5B); // pop ebx
         cb.byte(0x5D); // pop ebp
     }
 
-    // JMP to original entry point (E9 rel32)
-    cb.byte(0xE9);
-    let jmp_rip = cb.va() + 4;
-    let jmp_rel = crate::addr::rel32(jmp_rip, original_entry)
-        .context("the original entry point is out of reach of the init code")?;
-    cb.dword(jmp_rel as u32);
+    // A DLL that skipped the instrumentation comes here with nothing saved and nothing to load.
+    cb.bind(hand_over);
+    match entry {
+        PeEntry::Exe { original: target }
+        | PeEntry::Dll {
+            original: Some(target),
+        } => {
+            // JMP to the original entry point (E9 rel32): its return, and for a 32-bit DLL the
+            // `ret 12` that pops the arguments, are the only ones.
+            cb.byte(0xE9);
+            let jmp_rip = cb.va() + 4;
+            let jmp_rel = crate::addr::rel32(jmp_rip, target)
+                .context("the original entry point is out of reach of the init code")?;
+            cb.dword(jmp_rel as u32);
+        }
+        PeEntry::Dll { original: None } => {
+            // The DLL has no entry point, so there is no DllMain to call: answer for it.
+            cb.raw(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, TRUE
+            if is64 {
+                cb.byte(0xC3); // ret
+            } else {
+                // ret 12: a stdcall DllMain pops its three arguments.
+                cb.raw(&[0xC2, 0x0C, 0x00]);
+            }
+        }
+    }
 
     // ================================================================
     // Embedded data: needle string, hook strings
@@ -2276,8 +2365,7 @@ fn emit_hook_library_resolution(
         let libpath_fixup = cb.mov_imm32_placeholder(0xB8); // mov eax, imm32
         hook_string_fixups.push((libpath_fixup, 0));
         cb.byte(0x50); // push eax
-        cb.raw(&[0xFF, 0x55, 0xE4]); // call [ebp-0x1C]
-        cb.raw(&[0x83, 0xC4, 0x04]); // add esp, 4
+        cb.raw(&[0xFF, 0x55, 0xE4]); // call [ebp-0x1C] (LoadLibraryA: stdcall, pops its argument)
         cb.raw(&[0x85, 0xC0]); // test eax, eax
         cb.jcc_near(0x84, real_epilogue);
         cb.raw(&[0x89, 0xC3]); // mov ebx, eax
@@ -2304,8 +2392,7 @@ fn emit_hook_library_resolution(
             hook_string_fixups.push((sym_fixup, i + 1));
             cb.byte(0x50); // push eax
             cb.byte(0x53); // push ebx
-            cb.raw(&[0xFF, 0x55, 0xE0]); // call [ebp-0x20]
-            cb.raw(&[0x83, 0xC4, 0x08]); // add esp, 8
+            cb.raw(&[0xFF, 0x55, 0xE0]); // call [ebp-0x20] (GetProcAddress: stdcall)
             cb.raw(&[0x85, 0xC0]); // test eax, eax
             let skip_store = cb.label();
             cb.jcc_short(0x74, skip_store);
@@ -2624,8 +2711,7 @@ fn emit_hook_only_resolve(
     } else {
         let hr_mov_lib = cb.mov_imm32_placeholder(0xB8); // mov eax, imm32
         cb.byte(0x50); // push eax
-        cb.raw(&[0xFF, 0x55, 0xE4]); // call [ebp-0x1C]
-        cb.raw(&[0x83, 0xC4, 0x04]); // add esp, 4
+        cb.raw(&[0xFF, 0x55, 0xE4]); // call [ebp-0x1C] (LoadLibraryA: stdcall, pops its argument)
         cb.raw(&[0x85, 0xC0]); // test eax, eax
         cb.jcc_near(0x84, real_epilogue);
         cb.raw(&[0x89, 0xC3]); // mov ebx, eax
@@ -2636,8 +2722,7 @@ fn emit_hook_only_resolve(
             hr_sym_fixups.push((sym_fixup, i));
             cb.byte(0x50); // push eax
             cb.byte(0x53); // push ebx
-            cb.raw(&[0xFF, 0x55, 0xE0]); // call [ebp-0x20]
-            cb.raw(&[0x83, 0xC4, 0x08]); // add esp, 8
+            cb.raw(&[0xFF, 0x55, 0xE0]); // call [ebp-0x20] (GetProcAddress: stdcall)
             cb.raw(&[0x85, 0xC0]); // test eax, eax
             let skip = cb.label();
             cb.jcc_short(0x74, skip);
@@ -3451,7 +3536,9 @@ fn generate_pe_init_code(
     generate_pe_init_code_impl(
         init_va,
         data_va,
-        original_entry,
+        PeEntry::Exe {
+            original: original_entry,
+        },
         hook_library,
         persistent_data_va,
         PeArch::X64,
@@ -3470,7 +3557,9 @@ fn generate_pe32_init_code(
     generate_pe_init_code_impl(
         init_va,
         data_va,
-        original_entry,
+        PeEntry::Exe {
+            original: original_entry,
+        },
         hook_library,
         _persistent_data_va,
         PeArch::X86,
@@ -4127,20 +4216,353 @@ mod tests {
         let init = generate_pe32_init_code(0x00410000, 0x0040FFF0, 0x00401000, None, None).unwrap();
         let code = &init.code;
 
-        // push ebp (0x55), mov ebp,esp (89 E5), push ebx (53), push esi (56), push edi (57)
+        // push ebp (0x55), push ebx (53), push esi (56), push edi (57), then mov ebp,esp (89 E5):
+        // the frame pointer is set after the pushes, so the slots below it are free.
         assert_eq!(code[0], 0x55, "first byte should be push ebp");
-        assert_eq!(&code[1..3], &[0x89, 0xE5], "expected mov ebp, esp");
-        assert_eq!(code[3], 0x53, "expected push ebx");
-        assert_eq!(code[4], 0x56, "expected push esi");
-        assert_eq!(code[5], 0x57, "expected push edi");
+        assert_eq!(code[1], 0x53, "expected push ebx");
+        assert_eq!(code[2], 0x56, "expected push esi");
+        assert_eq!(code[3], 0x57, "expected push edi");
+        assert_eq!(&code[4..6], &[0x89, 0xE5], "expected mov ebp, esp");
 
-        // Epilogue: pop edi (5F), pop esi (5E), pop ebx (5B), pop ebp (5D)
+        // Epilogue: mov esp, ebp (89 EC), pop edi (5F), pop esi (5E), pop ebx (5B), pop ebp (5D)
         let epilogue = [0x5Fu8, 0x5E, 0x5B, 0x5D];
         let found = code.windows(epilogue.len()).any(|w| w == epilogue);
         assert!(
             found,
             "callee-saved register restore sequence not found in PE32 code"
         );
+    }
+
+    // ================================================================
+    // The entry point: programs, DLLs and the arguments the loader passes
+    // ================================================================
+
+    /// Where the init code and the original entry point sit in the tests below.
+    fn entry_test_addresses(arch: PeArch) -> (u64, u64) {
+        if arch.is_64bit() {
+            (0x1_8001_0000, 0x1_8000_1000)
+        } else {
+            (0x1001_0000, 0x1000_1000)
+        }
+    }
+
+    /// The instructions of the init code up to and including its last one: the jump to the
+    /// original entry point, or the return of a DLL that has none. The needle and the strings
+    /// after it are data.
+    fn init_instructions(kind: &str, original: bool, arch: PeArch) -> Vec<iced_x86::Instruction> {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+        let (init_va, entry_va) = entry_test_addresses(arch);
+        let entry = match (kind, original) {
+            ("exe", _) => PeEntry::Exe { original: entry_va },
+            ("dll", true) => PeEntry::Dll {
+                original: Some(entry_va),
+            },
+            ("dll", false) => PeEntry::Dll { original: None },
+            _ => unreachable!(),
+        };
+        let init = generate_pe_init_code_impl(init_va, init_va - 16, entry, None, None, arch)
+            .expect("init code");
+        let bitness = if arch.is_64bit() { 64 } else { 32 };
+        let mut decoder = Decoder::with_ip(bitness, &init.code, init_va, DecoderOptions::NONE);
+        let mut out = Vec::new();
+        while decoder.can_decode() {
+            let i = decoder.decode();
+            assert!(!i.is_invalid(), "undecodable byte at 0x{:x}", i.ip());
+            let last = if original {
+                i.mnemonic() == Mnemonic::Jmp && i.near_branch_target() == entry_va
+            } else {
+                i.mnemonic() == Mnemonic::Ret
+            };
+            out.push(i);
+            if last {
+                return out;
+            }
+        }
+        panic!("the init code never hands over");
+    }
+
+    #[test]
+    fn test_pe64_dll_init_code_runs_for_the_process_attach_only() {
+        use iced_x86::{Mnemonic, Register};
+        let code = init_instructions("dll", true, PeArch::X64);
+        // cmp edx, 1 (the reason is the second argument); jne <hand over>.
+        assert_eq!(code[0].mnemonic(), Mnemonic::Cmp);
+        assert_eq!(code[0].op0_register(), Register::EDX);
+        assert_eq!(code[0].immediate(1), 1, "DLL_PROCESS_ATTACH");
+        assert_eq!(code[1].mnemonic(), Mnemonic::Jne);
+        // Any other reason lands on the jump to DllMain with nothing saved and nothing changed:
+        // not on the instructions that load the saved arguments again.
+        let hand_over = code.last().unwrap();
+        assert_eq!(hand_over.mnemonic(), Mnemonic::Jmp);
+        assert_eq!(code[1].near_branch_target(), hand_over.ip());
+    }
+
+    #[test]
+    fn test_pe32_dll_init_code_runs_for_the_process_attach_only() {
+        use iced_x86::{Mnemonic, Register};
+        let code = init_instructions("dll", true, PeArch::X86);
+        // cmp dword [esp + 8], 1: below the return address are hInstance, then the reason.
+        assert_eq!(code[0].mnemonic(), Mnemonic::Cmp);
+        assert_eq!(code[0].memory_base(), Register::ESP);
+        assert_eq!(code[0].memory_displacement32(), 8);
+        assert_eq!(code[0].immediate(1), 1, "DLL_PROCESS_ATTACH");
+        assert_eq!(code[1].mnemonic(), Mnemonic::Jne);
+        let hand_over = code.last().unwrap();
+        assert_eq!(hand_over.mnemonic(), Mnemonic::Jmp);
+        assert_eq!(code[1].near_branch_target(), hand_over.ip());
+    }
+
+    /// A program's entry point is not gated: it is called once, and always has to be
+    /// instrumented.
+    #[test]
+    fn test_an_executable_has_no_attach_test() {
+        use iced_x86::Mnemonic;
+        for arch in [PeArch::X64, PeArch::X86] {
+            let code = init_instructions("exe", true, arch);
+            // The prologue comes first: an executable's init code looks at no reason.
+            assert_eq!(code[0].mnemonic(), Mnemonic::Push);
+        }
+    }
+
+    /// The Win64 init code overwrites rcx, rdx, r8 and r9 (they carry the arguments of its own
+    /// calls). The arguments of the entry point are kept in the home space the caller reserved
+    /// and loaded again just before the jump. For a DLL they are hInstance, the reason and the
+    /// reserved pointer of `DllMain`.
+    #[test]
+    fn test_pe64_init_code_gives_the_entry_point_its_arguments_back() {
+        use iced_x86::{Mnemonic, OpKind, Register};
+        let args = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+        for kind in ["exe", "dll"] {
+            let code = init_instructions(kind, true, PeArch::X64);
+
+            // After `push rbp; mov rbp, rsp` the home space is at [rbp + 16 ..].
+            let stores: Vec<(usize, Register, u64)> = code
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| {
+                    i.mnemonic() == Mnemonic::Mov
+                        && i.op0_kind() == OpKind::Memory
+                        && i.memory_base() == Register::RBP
+                        && (16..=40).contains(&i.memory_displacement64())
+                })
+                .map(|(n, i)| (n, i.op1_register(), i.memory_displacement64()))
+                .collect();
+            let expected_stores: Vec<(Register, u64)> =
+                args.iter().copied().zip([16, 24, 32, 40]).collect();
+            assert_eq!(
+                stores.iter().map(|&(_, r, d)| (r, d)).collect::<Vec<_>>(),
+                expected_stores,
+                "{kind}: the argument registers are not saved in the home space"
+            );
+
+            // With rbp popped, the same slots are at [rsp + 8 ..], loaded right before the jump.
+            let n = code.len();
+            let loads: Vec<(Register, u64)> = code[n - 5..n - 1]
+                .iter()
+                .map(|i| {
+                    assert_eq!(i.mnemonic(), Mnemonic::Mov);
+                    assert_eq!(i.op1_kind(), OpKind::Memory);
+                    assert_eq!(i.memory_base(), Register::RSP);
+                    (i.op0_register(), i.memory_displacement64())
+                })
+                .collect();
+            let expected_loads: Vec<(Register, u64)> =
+                args.iter().copied().zip([8, 16, 24, 32]).collect();
+            assert_eq!(
+                loads, expected_loads,
+                "{kind}: the arguments are not loaded again"
+            );
+            assert_eq!(code[n - 6].mnemonic(), Mnemonic::Pop, "{kind}: pop rbp");
+            assert_eq!(code[n - 6].op0_register(), Register::RBP);
+
+            // Saved before the first call can clobber them; loaded after the last one.
+            let first_call = code
+                .iter()
+                .position(|i| i.mnemonic() == Mnemonic::Call)
+                .expect("the init code calls the loader's functions");
+            let last_call = code
+                .iter()
+                .rposition(|i| i.mnemonic() == Mnemonic::Call)
+                .unwrap();
+            assert!(stores.iter().all(|&(at, _, _)| at < first_call), "{kind}");
+            assert!(last_call < n - 6, "{kind}");
+        }
+    }
+
+    /// The callee-saved registers the prologue pushes are what the entry point's caller gets
+    /// back, so nothing the init code keeps in its frame may be stored on top of them. The frame
+    /// is worked out from the prologue alone (every `push` up to the `sub` that makes room for
+    /// the locals, and where `mov ebp/rbp, esp/rsp` puts the frame pointer among them), and
+    /// every operand addressed through the frame pointer after that is checked against it. The
+    /// slots are offsets from the stack pointer at entry, where 0 is the return address.
+    #[test]
+    fn test_init_code_frame_does_not_overlap_saved_registers() {
+        use iced_x86::{Mnemonic, OpKind, Register};
+        for (arch, bp, sp, word) in [
+            (PeArch::X64, Register::RBP, Register::RSP, 8i64),
+            (PeArch::X86, Register::EBP, Register::ESP, 4i64),
+        ] {
+            for kind in ["exe", "dll"] {
+                let code = init_instructions(kind, true, arch);
+                // The DLL's attach test comes before the prologue.
+                let mut n = code
+                    .iter()
+                    .position(|i| i.mnemonic() == Mnemonic::Push)
+                    .expect("no prologue");
+                let mut at = 0i64; // the stack pointer, relative to its value at entry
+                let mut saved: Vec<std::ops::Range<i64>> = Vec::new();
+                let mut frame_pointer = None;
+                while n < code.len() {
+                    let i = &code[n];
+                    n += 1;
+                    match i.mnemonic() {
+                        Mnemonic::Push => {
+                            at -= word;
+                            saved.push(at..at + word);
+                        }
+                        Mnemonic::Mov
+                            if i.op0_kind() == OpKind::Register
+                                && i.op0_register() == bp
+                                && i.op1_register() == sp =>
+                        {
+                            frame_pointer = Some(at);
+                        }
+                        Mnemonic::Sub if i.op0_register() == sp => break,
+                        _ => {}
+                    }
+                }
+                let frame_pointer = frame_pointer.expect("the frame pointer is never set");
+                // rbp/ebp, rbx, rsi, rdi and (x64) r12-r15.
+                assert_eq!(saved.len(), if arch.is_64bit() { 8 } else { 4 });
+
+                for i in &code[n..] {
+                    if i.memory_base() != bp {
+                        continue;
+                    }
+                    let disp = if arch.is_64bit() {
+                        i.memory_displacement64() as i64
+                    } else {
+                        i.memory_displacement32() as i32 as i64
+                    };
+                    let slot = frame_pointer + disp;
+                    assert!(
+                        slot < 0,
+                        "{kind}/{arch:?}: {:?} at 0x{:x} addresses {slot:+}, in the caller's frame",
+                        i.mnemonic(),
+                        i.ip()
+                    );
+                    assert!(
+                        !saved.iter().any(|s| s.contains(&slot)),
+                        "{kind}/{arch:?}: {:?} at 0x{:x} addresses {slot:+}, where a saved \
+                         register is",
+                        i.mnemonic(),
+                        i.ip()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The kernel32 functions the 32-bit init code calls are stdcall: each pops its own
+    /// arguments. An `add esp, N` after the call pops them a second time and lets the stack
+    /// pointer climb through the frame, into the slots that hold the function pointers.
+    #[test]
+    fn test_pe32_init_code_leaves_stdcall_arguments_to_the_callee() {
+        let hook_lib = PeHookLibraryInfo {
+            library_path: "hooks.dll".to_string(),
+            handlers: vec![
+                ("on_a".to_string(), 0x1002_0000),
+                ("on_b".to_string(), 0x1002_0004),
+            ],
+        };
+        for hooks in [None, Some(&hook_lib)] {
+            let (init_va, entry_va) = entry_test_addresses(PeArch::X86);
+            let entry = PeEntry::Exe { original: entry_va };
+            let init =
+                generate_pe_init_code_impl(init_va, init_va - 16, entry, hooks, None, PeArch::X86)
+                    .expect("init code");
+            // call [ebp + disp8] is FF 55 xx; add esp, imm8 is 83 C4 xx.
+            let calls = init
+                .code
+                .windows(2)
+                .filter(|w| w[0] == 0xFF && w[1] == 0x55)
+                .count();
+            // OpenFileMappingA and MapViewOfFile, and with a hook library LoadLibraryA and
+            // one GetProcAddress per handler, on each of the two paths that resolve them.
+            assert!(
+                calls >= if hooks.is_some() { 8 } else { 2 },
+                "{calls} calls"
+            );
+            let popped_twice = init
+                .code
+                .windows(5)
+                .filter(|w| w[0] == 0xFF && w[1] == 0x55 && w[3] == 0x83 && w[4] == 0xC4)
+                .count();
+            assert_eq!(
+                popped_twice, 0,
+                "a stdcall call is followed by `add esp, N`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_dll_without_an_entry_point_answers_true_itself() {
+        use iced_x86::{Mnemonic, Register};
+        for arch in [PeArch::X64, PeArch::X86] {
+            let code = init_instructions("dll", false, arch);
+            let n = code.len();
+            let (mov, ret) = (&code[n - 2], &code[n - 1]);
+            assert_eq!(mov.mnemonic(), Mnemonic::Mov);
+            assert_eq!(mov.op0_register(), Register::EAX);
+            assert_eq!(mov.immediate(1), 1, "TRUE");
+            assert_eq!(ret.mnemonic(), Mnemonic::Ret);
+            if arch.is_64bit() {
+                assert_eq!(ret.op_count(), 0, "plain ret");
+            } else {
+                // A stdcall DllMain pops its three arguments, once.
+                assert_eq!(ret.immediate(0), 12, "ret 12");
+                assert_eq!(
+                    code.iter()
+                        .filter(|i| i.mnemonic() == Mnemonic::Ret)
+                        .count(),
+                    1,
+                    "the arguments must be popped exactly once"
+                );
+            }
+            // The other reasons get the same answer; nothing else is executed for them.
+            assert_eq!(code[1].mnemonic(), Mnemonic::Jne);
+            assert_eq!(code[1].near_branch_target(), mov.ip());
+            // And no jump leaves the code (there is nothing to jump to).
+            assert!(
+                !code.iter().any(|i| i.mnemonic() == Mnemonic::Jmp
+                    && i.near_branch_target() == entry_test_addresses(arch).1),
+                "a jump to the original entry point, which does not exist"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pe_entry_comes_from_the_header() {
+        let mut ctx = layout_ctx(true, 0x1_4000_0000);
+        assert_eq!(
+            PeEntry::of(&ctx).unwrap(),
+            PeEntry::Exe {
+                original: 0x1_4000_1000
+            }
+        );
+        ctx.is_dll = true;
+        assert_eq!(
+            PeEntry::of(&ctx).unwrap(),
+            PeEntry::Dll {
+                original: Some(0x1_4000_1000)
+            }
+        );
+        // AddressOfEntryPoint == 0: a DLL can do without, a program cannot.
+        ctx.entry_point = ctx.image_base;
+        assert_eq!(PeEntry::of(&ctx).unwrap(), PeEntry::Dll { original: None });
+        ctx.is_dll = false;
+        let err = PeEntry::of(&ctx).unwrap_err();
+        assert!(format!("{err:#}").contains("no entry point"), "{err:#}");
     }
 
     #[test]
