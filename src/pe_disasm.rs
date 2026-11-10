@@ -9,18 +9,28 @@
 //! * the **seeds**: the entry point, exports, the function table in `.pdata`, and every
 //!   pointer-sized value in the image that points into the code (vtables, CRT init tables,
 //!   function pointers, absolute jump table entries);
-//! * data embedded in `.text` (MinGW's constructor lists, for example), which must never
-//!   be patched.
+//! * **jump tables**. A 64-bit `switch` leaves no pointer in the image: GCC and LLVM store
+//!   offsets relative to the table (the shared resolver reads those), MSVC stores RVAs,
+//!   offsets from the image base ([`resolve_rva_tables`]). A function whose indirect jump
+//!   stays unresolved only gets single-instruction patches;
+//! * data embedded in `.text` (MinGW's constructor lists, MSVC's jump tables), which must
+//!   never be patched.
 //!
 //! Supports both PE32 (32-bit) and PE32+ (64-bit) via `PeContext.is_64bit`.
 
 use anyhow::{Result, bail};
-use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::BTreeSet;
 
 use crate::disasm::{CodeFacts, DisassemblyResult, SkipReason};
 use crate::pe::{PeContext, va_to_file_offset_pe};
-use crate::x86_blocks::{self, EmitInput, TextRegion};
+use crate::x86_blocks::{self, EmitInput, ImageView, Sweep, TextRegion};
+
+/// How many instructions before an indirect jump are searched for the code that loads its
+/// table entry (the shared resolver looks back as far).
+const JUMP_LOOKBACK: usize = 64;
+/// Upper bound on the entries read from one jump table.
+const MAX_TABLE_ENTRIES: u64 = 4096;
 
 /// What the PE headers and tables say about where code can be entered.
 #[derive(Default)]
@@ -106,6 +116,195 @@ fn collect_hints(ctx: &PeContext, data: &[u8], text: &TextRegion) -> PeHints {
     hints
 }
 
+/// The targets of the direct calls in the text: function entry points. A `call` to the
+/// instruction after itself (the way position-independent code reads its own address) is
+/// not one.
+fn direct_call_targets(sweep: &Sweep, text: &TextRegion) -> BTreeSet<u64> {
+    sweep
+        .instructions
+        .iter()
+        .filter(|i| {
+            i.flow_control() == FlowControl::Call
+                && matches!(
+                    i.op0_kind(),
+                    OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+                )
+        })
+        .map(|i| (i.near_branch_target(), i.next_ip()))
+        .filter(|&(target, next)| {
+            target != next && text.contains(target) && sweep.is_instruction_start(target)
+        })
+        .map(|(target, _)| target)
+        .collect()
+}
+
+/// The bytes of the image that come from the file, addressed the way the loader maps them.
+struct PeImage<'a> {
+    ctx: &'a PeContext,
+    data: &'a [u8],
+}
+
+impl ImageView for PeImage<'_> {
+    fn slice_from(&self, va: u64) -> Option<&[u8]> {
+        self.ctx.sections.iter().find_map(|s| {
+            let offset = va.checked_sub(s.virtual_address)?;
+            let backed = s.raw_size.min(s.virtual_size);
+            if offset >= backed {
+                return None;
+            }
+            let start = usize::try_from(s.raw_offset.checked_add(offset)?).ok()?;
+            let end = usize::try_from(s.raw_offset.checked_add(backed)?).ok()?;
+            self.data.get(start..end)
+        })
+    }
+}
+
+/// What [`resolve_rva_tables`] found.
+#[derive(Default)]
+struct RvaTables {
+    /// Case labels read from the tables.
+    targets: BTreeSet<u64>,
+    /// Indirect jumps whose table was read in full.
+    resolved: BTreeSet<u64>,
+    /// Where a table starts inside the text: data from there on, not code.
+    in_text: BTreeSet<u64>,
+}
+
+/// True if `reg` was last loaded, in `before`, with the address of the image base
+/// (`lea reg, [rip + __ImageBase]`).
+fn holds_image_base(before: &[Instruction], reg: Register, image_base: u64) -> bool {
+    before
+        .iter()
+        .rev()
+        .find(|i| {
+            i.mnemonic() == Mnemonic::Lea
+                && i.is_ip_rel_memory_operand()
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().full_register() == reg.full_register()
+        })
+        .is_some_and(|i| i.ip_rel_memory_address() == image_base)
+}
+
+/// Read the jump tables whose entries are 32-bit RVAs.
+///
+/// MSVC compiles a dense 64-bit `switch` to
+///
+/// ```text
+/// lea  rdx, [rip + __ImageBase]
+/// mov  ecx, [rdx + rax*4 + table_rva]      ; sometimes after a byte-sized index table:
+/// add  rcx, rdx                            ;   movzx eax, byte [rdx + rax + index_rva]
+/// jmp  rcx
+/// ```
+///
+/// Table address and entries are offsets from the image base, so no pointer into the code is
+/// stored anywhere and the shared resolver (tables relative to their own address, tables of
+/// absolute pointers) does not recognise the form. `unresolved` are the indirect jumps it
+/// gave up on.
+///
+/// MSVC puts these tables into the text, behind the function. A table found there is
+/// reported in `in_text` so that it is never patched, its entries become entry points, and
+/// its jump stays unresolved: the bytes of a table decode as instructions, the decoder may
+/// not be back in step when the code resumes, and an entry that then looks invalid ends the
+/// table early.
+fn resolve_rva_tables(
+    ctx: &PeContext,
+    sweep: &Sweep,
+    text: &TextRegion,
+    image: &dyn ImageView,
+    unresolved: &[u64],
+) -> RvaTables {
+    let insns = &sweep.instructions;
+    let mut out = RvaTables::default();
+    for &jump in unresolved {
+        let Ok(idx) = insns.binary_search_by_key(&jump, |i| i.ip()) else {
+            continue;
+        };
+        if insns[idx].op0_kind() != OpKind::Register {
+            continue;
+        }
+        let jump_register = insns[idx].op0_register().full_register();
+        let lookback = &insns[idx.saturating_sub(JUMP_LOOKBACK)..idx];
+        let mut read_in_full = false;
+        let mut embedded_table = false;
+        for (n, load) in lookback.iter().enumerate() {
+            let indexed = (0..load.op_count()).any(|op| load.op_kind(op) == OpKind::Memory)
+                && load.memory_index() != Register::None;
+            let base = load.memory_base();
+            if !indexed
+                || matches!(base, Register::None | Register::RIP | Register::EIP)
+                || !holds_image_base(&lookback[..n], base, ctx.image_base)
+            {
+                continue;
+            }
+            let table = ctx.image_base.wrapping_add(load.memory_displacement64());
+            let embedded = text.contains(table);
+            // The entry is loaded into the register the jump goes through; other indexed
+            // loads off the image base are array accesses (or the index table, below).
+            let loads_entry = matches!(load.mnemonic(), Mnemonic::Mov | Mnemonic::Movsxd)
+                && load.op0_kind() == OpKind::Register
+                && load.op0_register().full_register() == jump_register;
+            match load.memory_index_scale() {
+                4 if loads_entry => {
+                    let mut entries = 0u64;
+                    while entries < MAX_TABLE_ENTRIES {
+                        let Some(raw) = image.read(table.wrapping_add(4 * entries), 4) else {
+                            break;
+                        };
+                        let rva = u32::from_le_bytes(raw.try_into().expect("4 bytes"));
+                        let target = ctx.image_base.wrapping_add(u64::from(rva));
+                        if !text.contains(target) || !sweep.is_instruction_start(target) {
+                            break;
+                        }
+                        out.targets.insert(target);
+                        entries += 1;
+                    }
+                    if embedded {
+                        out.in_text.insert(table);
+                        embedded_table = true;
+                    } else if entries > 0 {
+                        read_in_full = true;
+                    }
+                }
+                // The byte-sized index table that selects an entry of the table above.
+                1 if embedded => {
+                    out.in_text.insert(table);
+                    embedded_table = true;
+                }
+                _ => {}
+            }
+        }
+        if read_in_full && !embedded_table {
+            out.resolved.insert(jump);
+        }
+    }
+    out
+}
+
+/// The first address at or after `resume` from which the sweep's instructions are the real
+/// ones, where `resume` is known to start an instruction (a function start behind data).
+///
+/// The sweep decodes embedded data as if it were code, and the last "instruction" of the
+/// data can run into the code behind it. Decoding again from `resume` gives the real
+/// instructions; as soon as one of them starts where the sweep also has an instruction, the
+/// two agree from there on.
+fn back_in_step(sweep: &Sweep, code: &[u8], text: &TextRegion, bitness: u32, resume: u64) -> u64 {
+    if !text.contains(resume) || sweep.is_instruction_start(resume) {
+        return resume;
+    }
+    let offset = (resume - text.va) as usize;
+    let mut decoder = Decoder::with_ip(bitness, &code[offset..], resume, DecoderOptions::NONE);
+    while decoder.can_decode() {
+        let instr = decoder.decode();
+        if instr.is_invalid() {
+            break;
+        }
+        if sweep.is_instruction_start(instr.next_ip()) {
+            return instr.next_ip();
+        }
+    }
+    text.end()
+}
+
 /// Detect basic blocks in the .text section of a PE binary.
 ///
 /// `instrument_modules` is not used for PE: every block is a candidate.
@@ -149,16 +348,55 @@ pub fn find_basic_blocks_pe(
         true,
     ));
 
+    // Jump tables. What the shared resolver cannot read may be a table of RVAs (64-bit
+    // only: 32-bit code uses absolute tables). A jump that is still unresolved after that
+    // taints its function: only single-instruction patches are safe there.
+    let image = PeImage { ctx, data };
+    let mut tables = x86_blocks::resolve_jump_tables(&swept, &region, &image);
+    let rva_tables = if ctx.is_64bit {
+        resolve_rva_tables(ctx, &swept, &region, &image, &tables.unresolved)
+    } else {
+        RvaTables::default()
+    };
+    tables.targets.extend(rva_tables.targets.iter().copied());
+    tables
+        .unresolved
+        .retain(|jump| !rva_tables.resolved.contains(jump));
+    entries.extend(tables.targets.iter().copied());
+
+    // A tainted function runs from one known function start to the next. A 64-bit image
+    // has a function table (.pdata). Without one (every 32-bit image) the entry point and
+    // the exports are all the headers name, and one unresolved jump (a tail call through a
+    // register is enough) would taint nearly all of the text; the targets of direct calls
+    // stand in.
+    let mut function_starts = hints.function_starts;
+    if ctx.pdata_functions.is_empty() {
+        function_starts.extend(direct_call_targets(&swept, &region));
+    }
+    let tainted = x86_blocks::tainted_ranges(&tables.unresolved, &function_starts, &region);
+
     // A block ends at any entry or boundary.
     let mut leaders = entries.clone();
     leaders.extend(swept.boundaries.iter().copied());
 
-    // Data embedded in .text must never be patched.
-    let excluded: Vec<(u64, u64)> = ctx
+    // Data embedded in .text must never be patched: what the symbols call data, and from a
+    // jump table in the text to the function that follows it (the compiler puts all tables
+    // of a function, and the padding, between the two).
+    let mut excluded: Vec<(u64, u64)> = ctx
         .text_data_ranges
         .iter()
         .map(|&(start, size)| (start, start.saturating_add(size)))
         .collect();
+    for &table in &rva_tables.in_text {
+        let next_function = function_starts
+            .range(table + 1..)
+            .next()
+            .copied()
+            .unwrap_or_else(|| region.end());
+        let end = back_in_step(&swept, code, &region, bitness, next_function);
+        excluded.push((table, end));
+    }
+    let is_excluded = |va: u64| excluded.iter().any(|&(start, end)| va >= start && va < end);
 
     let mut result = x86_blocks::emit_blocks(
         &EmitInput {
@@ -166,7 +404,7 @@ pub fn find_basic_blocks_pe(
             code,
             bitness,
             excluded: &excluded,
-            tainted: &[],
+            tainted: &tainted,
             keep: None,
         },
         &swept,
@@ -174,7 +412,7 @@ pub fn find_basic_blocks_pe(
     );
 
     for &va in &leaders {
-        if is_in_data_range(va, &ctx.text_data_ranges) && swept.is_instruction_start(va) {
+        if is_excluded(va) && swept.is_instruction_start(va) {
             result.skipped.push((va, SkipReason::DataInText));
         }
     }
@@ -200,9 +438,12 @@ pub fn find_basic_blocks_pe(
     result.skipped.extend(dropped);
 
     tracing::info!(
-        "found {} instrumentable basic blocks ({} entry points, {} undecodable gaps)",
+        "found {} instrumentable basic blocks ({} entry points; {} jump-table targets, \
+         {} functions with unresolved indirect jumps, {} undecodable gaps)",
         result.blocks.len(),
         leaders.len(),
+        tables.targets.len(),
+        tainted.len(),
         swept.gaps.len(),
     );
 
@@ -211,8 +452,8 @@ pub fn find_basic_blocks_pe(
         text_end: region.end(),
         entries,
         instruction_starts: swept.instructions.iter().map(|i| i.ip()).collect(),
-        function_starts: hints.function_starts,
-        tainted: Vec::new(),
+        function_starts,
+        tainted,
     });
     Ok(result)
 }
@@ -421,6 +662,344 @@ mod tests {
             "blocks: {:?}",
             starts(&result)
         );
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Jump tables
+    // ----------------------------------------------------------------------------------
+
+    const IMAGE_BASE_64: u64 = 0x1_4000_0000;
+    const TEXT_VA_64: u64 = IMAGE_BASE_64 + 0x1000;
+    const RDATA_VA_64: u64 = IMAGE_BASE_64 + 0x3000;
+
+    /// A PE32+ context and file image with `code` as `.text`, `rdata` as a second section,
+    /// and `functions` as the function table.
+    fn synthetic64(code: &[u8], rdata: &[u8], functions: &[u64]) -> (PeContext, Vec<u8>) {
+        let (mut ctx, mut data) = synthetic(code, vec![]);
+        ctx.is_64bit = true;
+        ctx.image_base = IMAGE_BASE_64;
+        ctx.text.va = TEXT_VA_64;
+        ctx.entry_point = TEXT_VA_64;
+        ctx.sections[0].virtual_address = TEXT_VA_64;
+        ctx.pdata_functions = functions.to_vec();
+        ctx.sections.push(PeSection {
+            name: ".rdata".to_string(),
+            virtual_address: RDATA_VA_64,
+            virtual_size: rdata.len() as u64,
+            raw_offset: data.len() as u64,
+            raw_size: rdata.len() as u64,
+            characteristics: 0x4000_0040,
+        });
+        ctx.highest_va_end = RDATA_VA_64 + rdata.len() as u64;
+        data.extend_from_slice(rdata);
+        (ctx, data)
+    }
+
+    /// `lea reg, [rip + target]` (`prefix` is the REX, opcode and ModRM bytes) at `at`.
+    fn lea_rip(prefix: [u8; 3], at: u64, target: u64) -> Vec<u8> {
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice(&((target as i64 - (at as i64 + 7)) as i32).to_le_bytes());
+        bytes
+    }
+
+    /// No window may hold an address that other code can jump to.
+    fn assert_no_entry_inside_a_window(result: &DisassemblyResult) {
+        let facts = result.facts.as_ref().expect("facts");
+        for b in &result.blocks {
+            let end = b.va + b.displaced_len as u64;
+            if let Some(inside) = facts.entries.range(b.va + 1..end).next() {
+                panic!(
+                    "{inside:#x} is an entry point inside the window at {:#x}",
+                    b.va
+                );
+            }
+        }
+    }
+
+    /// An MSVC-style switch: `lea rdx,[rip+__ImageBase]; mov ecx,[rdx+rax*4+table];
+    /// add rcx,rdx; jmp rcx`, followed by six case labels with fall-throughs, padding and a
+    /// second function. Returns the code and the offsets of the case labels.
+    fn rva_switch(table_rva: u32) -> (Vec<u8>, [u64; 6]) {
+        let mut code = lea_rip([0x48, 0x8D, 0x15], TEXT_VA_64, IMAGE_BASE_64);
+        code.extend_from_slice(&[0x8B, 0x8C, 0x82]); // mov ecx, [rdx + rax*4 + disp32]
+        code.extend_from_slice(&table_rva.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x01, 0xD1]); // add rcx, rdx
+        code.extend_from_slice(&[0xFF, 0xE1]); // jmp rcx
+        let mut cases = [0u64; 6];
+        let mut case = |n: usize, code: &mut Vec<u8>, bytes: &[u8]| {
+            cases[n] = code.len() as u64;
+            code.extend_from_slice(bytes);
+        };
+        case(0, &mut code, &[0x83, 0xC1, 0x01]); // add ecx, 1
+        case(1, &mut code, &[0x8D, 0x0C, 0x49]); // lea ecx, [rcx + rcx*2]
+        case(2, &mut code, &[0x83, 0xF1, 0x55, 0x89, 0xC8, 0xC3]); // xor; mov eax, ecx; ret
+        case(3, &mut code, &[0x83, 0xE9, 0x07]); // sub ecx, 7
+        case(4, &mut code, &[0x01, 0xC9]); // add ecx, ecx
+        case(5, &mut code, &[0x8D, 0x04, 0x11, 0xC3]); // lea eax, [rcx + rdx]; ret
+        (code, cases)
+    }
+
+    fn rva_entries(cases: &[u64]) -> Vec<u8> {
+        cases
+            .iter()
+            .flat_map(|&off| ((TEXT_VA_64 - IMAGE_BASE_64 + off) as u32).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn a_table_of_rvas_is_read_and_its_cases_become_entry_points() {
+        let (mut code, cases) = rva_switch((RDATA_VA_64 - IMAGE_BASE_64) as u32);
+        code.extend_from_slice(&[0xCC; 8]);
+        let second = TEXT_VA_64 + code.len() as u64;
+        code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0xC3]);
+        let mut rdata = rva_entries(&cases);
+        rdata.extend_from_slice(&[0xFF; 8]); // what follows the table is not an RVA
+        let (ctx, data) = synthetic64(&code, &rdata, &[TEXT_VA_64, second]);
+
+        let result = find_basic_blocks_pe(&ctx, &data, &None).expect("block detection");
+        let facts = result.facts.as_ref().expect("facts");
+        for off in cases {
+            assert!(
+                facts.entries.contains(&(TEXT_VA_64 + off)),
+                "case label at +{off} is not an entry point"
+            );
+        }
+        assert_no_entry_inside_a_window(&result);
+        // `add ecx, 1; lea ecx, [rcx+rcx*2]` is six bytes, but the second instruction is a
+        // case label: the block at the first cannot be patched.
+        assert!(!starts(&result).contains(&(TEXT_VA_64 + cases[0])));
+        assert!(
+            facts.tainted.is_empty(),
+            "the jump is resolved: {:?}",
+            facts.tainted
+        );
+        // The function behind it is instrumented as usual.
+        assert!(starts(&result).contains(&second));
+    }
+
+    #[test]
+    fn without_the_image_base_in_the_register_the_jump_stays_unresolved() {
+        // The same code, but the `lea` loads some other address: this is not a table of RVAs,
+        // so nothing is known about the jump and its function is tainted.
+        let (mut code, cases) = rva_switch((RDATA_VA_64 - IMAGE_BASE_64) as u32);
+        code[..7].copy_from_slice(&lea_rip(
+            [0x48, 0x8D, 0x15],
+            TEXT_VA_64,
+            RDATA_VA_64 + 0x100,
+        ));
+        code.extend_from_slice(&[0xCC; 8]);
+        let second = TEXT_VA_64 + code.len() as u64;
+        code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0xC3]);
+        let (ctx, data) = synthetic64(&code, &rva_entries(&cases), &[TEXT_VA_64, second]);
+
+        let result = find_basic_blocks_pe(&ctx, &data, &None).expect("block detection");
+        let facts = result.facts.as_ref().expect("facts");
+        assert_eq!(facts.tainted, vec![(TEXT_VA_64, second)]);
+        // Only single-instruction windows in the tainted function...
+        for b in result.blocks.iter().filter(|b| b.va < second) {
+            let mut decoder = Decoder::new(64, &b.displaced_bytes, DecoderOptions::NONE);
+            assert_eq!(decoder.decode().len(), b.displaced_len, "at {:#x}", b.va);
+        }
+        // ...and the function behind it is not affected.
+        assert!(starts(&result).contains(&second));
+    }
+
+    /// Where [`rva_switch_in_text`] puts its switch function. The offset is chosen so that
+    /// the first case label is at RVA 0x1505: the table then begins with the bytes
+    /// `05 15 00 00 08`, which decode as one five-byte instruction (`add eax, imm32`).
+    const IN_TEXT_FUNCTION: u64 = TEXT_VA_64 + 0x4E2;
+
+    /// The layout MSVC produces: RVA table and index table in the text, behind the function,
+    /// with `next` (another function) right behind them. `tail` are the last two bytes of
+    /// the index table. Returns (code, case offsets, table offset, offset of `next`).
+    fn rva_switch_in_text(tail: [u8; 2], next: &[u8]) -> (Vec<u8>, [u64; 5], u64, u64) {
+        let rva =
+            |offset: usize| ((TEXT_VA_64 - IMAGE_BASE_64) as u32 + offset as u32).to_le_bytes();
+        // A first function and padding in front.
+        let mut code = vec![0xC3];
+        code.resize((IN_TEXT_FUNCTION - TEXT_VA_64) as usize, 0xCC);
+        code.extend_from_slice(&[0x89, 0xD0, 0x83, 0xE0, 0x0F]); // mov eax, edx; and eax, 15
+        code.extend_from_slice(&lea_rip(
+            [0x4C, 0x8D, 0x05], // lea r8, [rip + __ImageBase]
+            TEXT_VA_64 + code.len() as u64,
+            IMAGE_BASE_64,
+        ));
+        code.extend_from_slice(&[0x41, 0x0F, 0xB6, 0x84, 0x00]); // movzx eax, byte [r8+rax+index]
+        let index_disp = code.len();
+        code.extend_from_slice(&[0; 4]);
+        code.extend_from_slice(&[0x45, 0x8B, 0x8C, 0x80]); // mov r9d, [r8 + rax*4 + table]
+        let table_disp = code.len();
+        code.extend_from_slice(&[0; 4]);
+        code.extend_from_slice(&[0x4D, 0x01, 0xC1, 0x41, 0xFF, 0xE1]); // add r9, r8; jmp r9
+        let mut cases = [0u64; 5];
+        for (n, bytes) in [
+            &[0x83u8, 0xC1, 0x03][..],             // add ecx, 3
+            &[0x8D, 0x0C, 0x89],                   // lea ecx, [rcx + rcx*4]
+            &[0x83, 0xF1, 0x33, 0x89, 0xC8, 0xC3], // xor ecx, 0x33; mov eax, ecx; ret
+            &[0x83, 0xE9, 0x05],                   // sub ecx, 5
+            &[0x8D, 0x04, 0x4A, 0xC3],             // lea eax, [rdx + rcx*2]; ret
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cases[n] = code.len() as u64;
+            code.extend_from_slice(bytes);
+        }
+        code.extend_from_slice(&[0xCC, 0xCC]);
+        let table = code.len();
+        code.extend_from_slice(&rva_entries(&cases));
+        assert_eq!(code[table..table + 5], [0x05, 0x15, 0x00, 0x00, 0x08]);
+        let index = code.len();
+        code.extend_from_slice(&[0, 1, 2, 3, 4, 4, 3, 2, 1, 0, 0, 2, 4, 1]);
+        code.extend_from_slice(&tail);
+        code[index_disp..index_disp + 4].copy_from_slice(&rva(index));
+        code[table_disp..table_disp + 4].copy_from_slice(&rva(table));
+        let next_function = code.len() as u64;
+        code.extend_from_slice(next);
+        (code, cases, table as u64, next_function)
+    }
+
+    #[test]
+    fn a_jump_table_in_the_text_is_never_patched() {
+        let next = [0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0xC3];
+        let (code, cases, table, next_function) = rva_switch_in_text([3, 2], &next);
+        let function = IN_TEXT_FUNCTION;
+        let (ctx, data) = synthetic64(
+            &code,
+            &[],
+            &[TEXT_VA_64, function, TEXT_VA_64 + next_function],
+        );
+
+        let result = find_basic_blocks_pe(&ctx, &data, &None).expect("block detection");
+        let facts = result.facts.as_ref().expect("facts");
+        let (table, next_function) = (TEXT_VA_64 + table, TEXT_VA_64 + next_function);
+        for b in &result.blocks {
+            let end = b.va + b.displaced_len as u64;
+            assert!(
+                end <= table || b.va >= next_function,
+                "the window at {:#x}..{end:#x} overwrites the tables at {table:#x}..{next_function:#x}",
+                b.va
+            );
+        }
+        // The table begins with what decodes as a five-byte instruction, right behind
+        // padding: a window of one instruction, which even a tainted function allows.
+        assert!(
+            result
+                .skipped
+                .iter()
+                .any(|&(va, why)| va == table && matches!(why, SkipReason::DataInText)),
+            "{:?}",
+            result.skipped
+        );
+        for off in cases {
+            assert!(
+                facts.entries.contains(&(TEXT_VA_64 + off)),
+                "case at +{off:#x}"
+            );
+        }
+        assert_no_entry_inside_a_window(&result);
+        // Decoding around embedded data is not reliable, so the function stays tainted.
+        assert!(facts.is_tainted(function), "{:?}", facts.tainted);
+        assert!(starts(&result).contains(&next_function));
+    }
+
+    #[test]
+    fn code_behind_a_table_is_patched_only_where_decoding_is_back_in_step() {
+        // The data ends in 0x90 0xEB. The sweep reads the last byte and the first byte of the
+        // next function as a short jump, and what follows it, `83 EC 28`, as `sub esp, 0x28`:
+        // an instruction that starts in the middle of the real `sub rsp, 0x28`, right behind
+        // a jump, which makes it a block start as far as the sweep can tell.
+        let next = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+        let (code, _, table, next_function) = rva_switch_in_text([0x90, 0xEB], &next);
+        let (table, next_function) = (TEXT_VA_64 + table, TEXT_VA_64 + next_function);
+        let (ctx, data) = synthetic64(&code, &[], &[TEXT_VA_64, IN_TEXT_FUNCTION, next_function]);
+
+        let result = find_basic_blocks_pe(&ctx, &data, &None).expect("block detection");
+        // The sweep and the real instructions agree again at the second instruction of the
+        // function; nothing before that may be patched.
+        let in_step = next_function + 4;
+        for b in &result.blocks {
+            assert!(
+                b.va + b.displaced_len as u64 <= table || b.va >= in_step,
+                "the block at {:#x} starts where the sweep was out of step",
+                b.va
+            );
+        }
+        let facts = result.facts.as_ref().expect("facts");
+        assert!(
+            facts.is_instruction_start(next_function + 1),
+            "the test no longer exercises the misdecoded instruction"
+        );
+    }
+
+    #[test]
+    fn without_a_function_table_a_tail_call_taints_one_function_not_the_text() {
+        // f0 calls f1 and f2; f1 ends in `jmp eax`, a tail call through a register. A 32-bit
+        // image has no function table, and its headers name only the entry point.
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0xE8, 11, 0, 0, 0]); // call f1 (at 16)
+        code.extend_from_slice(&[0xE8, 22, 0, 0, 0]); // call f2 (at 32)
+        code.push(0xC3);
+        code.resize(16, 0xCC);
+        let f1 = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0x8B, 0x44, 0x24, 0x04]); // mov eax, [esp + 4]
+        code.extend_from_slice(&[0x83, 0xC4, 0x04]); // add esp, 4
+        code.extend_from_slice(&[0xFF, 0xE0]); // jmp eax
+        code.resize(32, 0xCC);
+        let f2 = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0x55, 0x89, 0xE5, 0x83, 0xEC, 0x10, 0xC9, 0xC3]);
+        code.resize(48, 0xCC);
+
+        let result = blocks(&code, vec![]);
+        let facts = result.facts.as_ref().expect("facts");
+        assert_eq!(facts.tainted, vec![(f1, f2)]);
+        assert!(
+            result
+                .skipped
+                .iter()
+                .any(|&(va, why)| va == f1 && matches!(why, SkipReason::UnresolvedIndirectJump)),
+            "{:?}",
+            result.skipped
+        );
+        // `push ebp; mov ebp, esp; sub esp, 0x10` is a three-instruction window: fine in f2.
+        assert!(starts(&result).contains(&f2));
+    }
+
+    #[test]
+    fn the_image_view_reads_only_what_the_file_backs() {
+        let (mut ctx, data) = synthetic64(&[0xC3; 16], &[1, 2, 3, 4, 5, 6, 7, 8], &[]);
+        {
+            let image = PeImage {
+                ctx: &ctx,
+                data: &data,
+            };
+            assert_eq!(image.read(RDATA_VA_64 + 4, 4), Some(&[5u8, 6, 7, 8][..]));
+            assert_eq!(image.read(RDATA_VA_64 + 4, 5), None, "past the section");
+            assert_eq!(image.read(RDATA_VA_64 - 1, 1), None, "between sections");
+            assert_eq!(image.read(RDATA_VA_64 + 8, 1), None);
+            assert_eq!(image.read(u64::MAX, 4), None);
+        }
+        // Bytes beyond VirtualSize are not part of the image.
+        ctx.sections[1].virtual_size = 6;
+        {
+            let image = PeImage {
+                ctx: &ctx,
+                data: &data,
+            };
+            assert_eq!(image.read(RDATA_VA_64 + 4, 2), Some(&[5u8, 6][..]));
+            assert_eq!(image.read(RDATA_VA_64 + 4, 3), None);
+        }
+        // A section that claims data beyond the end of the file (or of the address space)
+        // has none.
+        ctx.sections[1].raw_offset = u64::MAX - 2;
+        ctx.sections[1].raw_size = 100;
+        ctx.sections[1].virtual_size = 100;
+        let image = PeImage {
+            ctx: &ctx,
+            data: &data,
+        };
+        assert_eq!(image.read(RDATA_VA_64, 1), None);
+        assert_eq!(image.read(RDATA_VA_64 + 4, 1), None);
     }
 
     #[test]

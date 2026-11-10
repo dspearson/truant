@@ -1,0 +1,204 @@
+//! Jump tables in PE programs: a `switch` has to work after a coverage rewrite.
+//!
+//! A 64-bit jump table stores no pointer into the code. GCC and LLVM store offsets relative
+//! to the table, MSVC stores RVAs (offsets from the image base), so the case labels are only
+//! found by reading the table. A label that is missed can end up inside the five bytes a
+//! coverage patch overwrites, and the jump then lands in the middle of the patch: the
+//! program computes something else or crashes. 32-bit tables hold absolute addresses.
+//!
+//! The structural tests need MinGW only; the tests that run the programs need Wine as well.
+//! All of them skip when a tool is missing.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic};
+use truant::disasm::DisassemblyResult;
+use truant::pe::{PeContext, va_to_file_offset_pe};
+
+/// Compile `tests/fixtures/<name>` with `-O2`, stripped (so no symbol table influences which
+/// blocks are found).
+fn build(dir: &Path, name: &str, bits: u32) -> PathBuf {
+    let src = std::fs::read_to_string(common::fixture(name)).expect("fixture");
+    let suffix = format!("{}{bits}", name.trim_end_matches(".c"));
+    common::compile_pe_with(dir, &suffix, &src, bits, &["-O2", "-s"]).expect("MinGW compile failed")
+}
+
+fn find_blocks(path: &Path) -> (PeContext, Vec<u8>, DisassemblyResult) {
+    let data = std::fs::read(path).unwrap();
+    let ctx = PeContext::parse(&data).expect("input should parse");
+    let result = truant::pe_disasm::find_basic_blocks_pe(&ctx, &data, &None).expect("blocks");
+    (ctx, data, result)
+}
+
+/// Address of the exported function `name`.
+fn export_va(data: &[u8], ctx: &PeContext, name: &str) -> u64 {
+    let pe = goblin::pe::PE::parse(data).expect("the fixture must parse");
+    let export = pe
+        .exports
+        .iter()
+        .find(|e| e.name == Some(name))
+        .unwrap_or_else(|| panic!("the fixture does not export {name}"));
+    ctx.image_base + export.rva as u64
+}
+
+/// The address of the jump table of the `switch` at the start of `function`: the last
+/// `lea reg, [rip + table]` before the first indirect jump.
+fn relative_table_of(data: &[u8], ctx: &PeContext, function: u64) -> u64 {
+    let offset = va_to_file_offset_pe(function, ctx).expect("the function is in the file");
+    let mut decoder = Decoder::with_ip(64, &data[offset..], function, DecoderOptions::NONE);
+    let mut table = None;
+    for _ in 0..16 {
+        let instr = decoder.decode();
+        if instr.mnemonic() == Mnemonic::Lea && instr.is_ip_rel_memory_operand() {
+            table = Some(instr.ip_rel_memory_address());
+        }
+        if instr.flow_control() == FlowControl::IndirectBranch {
+            return table.expect("an indirect jump without a table address before it");
+        }
+    }
+    panic!("the compiler no longer turns the fixture's switch into a jump table");
+}
+
+fn read_i32(data: &[u8], ctx: &PeContext, va: u64) -> i32 {
+    let offset = va_to_file_offset_pe(va, ctx).expect("the table is in the file");
+    i32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+
+#[test]
+fn pe64_relative_jump_table_targets_are_entry_points() {
+    if !common::mingw_available() {
+        eprintln!("SKIP: x86_64-w64-mingw32-gcc is not installed");
+        return;
+    }
+    let td = common::test_dir();
+    let (ctx, data, result) = find_blocks(&build(td.path(), "pe_switch.c", 64));
+    let facts = result.facts.as_ref().expect("facts");
+
+    let step = export_va(&data, &ctx, "step");
+    let table = relative_table_of(&data, &ctx, step);
+    assert!(
+        !facts.in_text(table),
+        "the table is expected in .rdata, not at {table:#x}"
+    );
+    // `switch (x & 15)`: sixteen entries, each the offset of a case label from the table.
+    let targets: Vec<u64> = (0..16u64)
+        .map(|n| (table as i64 + read_i32(&data, &ctx, table + 4 * n) as i64) as u64)
+        .collect();
+    for &target in &targets {
+        assert!(facts.in_text(target), "table entry {target:#x} is not code");
+        assert!(
+            facts.entries.contains(&target),
+            "case label {target:#x} is not known as an entry point"
+        );
+        if let Some(b) = result
+            .blocks
+            .iter()
+            .find(|b| b.va < target && target < b.va + b.displaced_len as u64)
+        {
+            panic!(
+                "case label {target:#x} lies inside the patch window at {:#x}..{:#x}",
+                b.va,
+                b.va + b.displaced_len as u64
+            );
+        }
+    }
+    // The fixture's fall-throughs put labels closer together than a patch is long.
+    let mut sorted = targets.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert!(
+        sorted.windows(2).any(|w| w[1] - w[0] < 5),
+        "the fixture no longer has case labels less than five bytes apart: {sorted:x?}"
+    );
+    // The table was read, so the function needs no special treatment.
+    assert!(
+        !facts.is_tainted(step),
+        "step is tainted: {:x?}",
+        facts.tainted
+    );
+}
+
+#[test]
+fn pe64_rva_jump_table_in_the_text_is_not_patched() {
+    if !common::mingw_available() {
+        eprintln!("SKIP: x86_64-w64-mingw32-gcc is not installed");
+        return;
+    }
+    let td = common::test_dir();
+    let input = build(td.path(), "pe_rva_switch.c", 64);
+    let output = td.path().join("rva_cov.exe");
+    let result = common::rewrite_coverage(&input, &output);
+    assert!(result.blocks_instrumented > 100);
+
+    // The index table of `rva_switch_text` is a unique byte pattern; the five RVAs of its
+    // jump table are right in front of it. Both sit in .text behind the function.
+    let before = std::fs::read(&input).unwrap();
+    let after = std::fs::read(&output).unwrap();
+    let index = [0u8, 1, 2, 3, 4, 4, 3, 2, 1, 0, 0, 2, 4, 1, 3, 2];
+    let hits: Vec<usize> = before
+        .windows(index.len())
+        .enumerate()
+        .filter(|(_, w)| *w == index)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(hits.len(), 1, "the index table should occur once: {hits:?}");
+    let tables = hits[0] - 20..hits[0] + index.len();
+    let ctx = PeContext::parse(&before).unwrap();
+    let text = ctx.text.offset as usize..(ctx.text.offset + ctx.text.size) as usize;
+    assert!(
+        text.contains(&tables.start) && text.contains(&(tables.end - 1)),
+        "the tables are expected inside .text"
+    );
+    assert_eq!(
+        before[tables.clone()],
+        after[tables],
+        "the rewrite changed the jump tables in the text"
+    );
+}
+
+/// Rewrite the fixture with coverage and check that it prints and returns what the original
+/// does.
+fn behaves_like_the_original(fixture: &str, bits: u32) {
+    if !common::require_wine_pe(bits == 32) {
+        return;
+    }
+    let td = common::test_dir();
+    let input = build(td.path(), fixture, bits);
+    let output = td.path().join(format!("switch{bits}_cov.exe"));
+    let result = common::rewrite_coverage(&input, &output);
+    assert!(result.blocks_instrumented > 100);
+
+    let want = common::run_wine_capture(&input, &[]);
+    let got = common::run_wine_capture(&output, &[]);
+    assert!(
+        String::from_utf8_lossy(&want.stdout).contains("checksum="),
+        "the original printed no checksum: {}",
+        want.describe()
+    );
+    assert_eq!(
+        (want.code, &want.stdout),
+        (got.code, &got.stdout),
+        "\n--- original: {}\n--- rewritten: {}",
+        want.describe(),
+        got.describe()
+    );
+}
+
+#[test]
+fn pe64_switch_with_a_relative_jump_table_survives_the_rewrite() {
+    behaves_like_the_original("pe_switch.c", 64);
+}
+
+/// 32-bit tables hold absolute addresses, which the scan for pointers into the code has
+/// always found: this one passed before jump tables were read, and has to keep passing.
+#[test]
+fn pe32_switch_with_an_absolute_jump_table_survives_the_rewrite() {
+    behaves_like_the_original("pe_switch.c", 32);
+}
+
+#[test]
+fn pe64_switches_with_rva_jump_tables_survive_the_rewrite() {
+    behaves_like_the_original("pe_rva_switch.c", 64);
+}
