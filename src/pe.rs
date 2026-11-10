@@ -175,16 +175,54 @@ fn section_name(data: &[u8], header_offset: usize, string_table: Option<usize>) 
     long.unwrap_or(short)
 }
 
-/// Strip expendable section headers from a PE binary to make room for new ones.
-///
-/// Removes headers for debug/symbol/COFF-overflow sections that aren't needed
-/// at runtime. Section data is left in the file (harmless dead bytes).
-/// Returns the number of headers removed.
+/// The section headers a PE can lose to make room for new ones: debug, symbol and
+/// COFF-overflow sections that nothing needs at runtime, and, unless `keep_reloc` says
+/// otherwise, `.reloc` in an executable.
 ///
 /// Sections are judged by their real name (see [`section_name`]): a section called `/4` may
 /// be debug information or the `.eh_frame` that exception unwinding needs, so a long name
 /// that cannot be resolved is kept.
-pub fn strip_expendable_section_headers(ctx: &PeContext, data: &mut [u8]) -> usize {
+///
+/// `keep_reloc` belongs to the caller because only it knows what becomes of the base
+/// relocation directory. Dropping the header of a `.reloc` the directory still points at
+/// would leave the loader reading relocations from an address that is no longer mapped.
+fn expendable_section_headers(
+    ctx: &PeContext,
+    data: &[u8],
+    keep_reloc: bool,
+    string_table: Option<usize>,
+) -> Vec<usize> {
+    let sec_table = ctx.section_table_offset as usize;
+    let mut expendable = Vec::new();
+    for i in 0..ctx.number_of_sections as usize {
+        let hdr_off = sec_table + i * SECTION_HEADER_SIZE;
+        let name = section_name(data, hdr_off, string_table);
+        if STRIPPABLE_PREFIXES.iter().any(|p| name.starts_with(p))
+            || (name == ".reloc" && !ctx.is_dll && !keep_reloc)
+        {
+            expendable.push(i);
+        }
+    }
+    expendable
+}
+
+/// How many headers [`strip_expendable_section_headers`] would remove, without touching the
+/// file: the caller can see whether that makes enough room before it decides.
+pub fn strippable_header_count(ctx: &PeContext, data: &[u8], keep_reloc: bool) -> usize {
+    let string_table = coff_string_table_offset(data, ctx.coff_header_offset as usize);
+    expendable_section_headers(ctx, data, keep_reloc, string_table).len()
+}
+
+/// Strip expendable section headers from a PE binary to make room for new ones.
+///
+/// The section data stays in the file (harmless dead bytes). Returns the number of headers
+/// removed. See [`expendable_section_headers`] for which ones those are and what
+/// `keep_reloc` means.
+pub fn strip_expendable_section_headers(
+    ctx: &PeContext,
+    data: &mut [u8],
+    keep_reloc: bool,
+) -> usize {
     let sec_table = ctx.section_table_offset as usize;
     let n = ctx.number_of_sections as usize;
 
@@ -199,18 +237,8 @@ pub fn strip_expendable_section_headers(ctx: &PeContext, data: &mut [u8]) -> usi
     }
 
     let string_table = coff_string_table_offset(data, ctx.coff_header_offset as usize);
-    let mut keep = Vec::with_capacity(n);
-    for i in 0..n {
-        let hdr_off = sec_table + i * SECTION_HEADER_SIZE;
-        let name = section_name(data, hdr_off, string_table);
-
-        let is_strippable = STRIPPABLE_PREFIXES.iter().any(|p| name.starts_with(p))
-            || (name == ".reloc" && !ctx.is_dll);
-
-        if !is_strippable {
-            keep.push(i);
-        }
-    }
+    let expendable = expendable_section_headers(ctx, data, keep_reloc, string_table);
+    let keep: Vec<usize> = (0..n).filter(|i| !expendable.contains(i)).collect();
 
     let stripped = n - keep.len();
     if stripped == 0 {
@@ -743,6 +771,74 @@ pub fn va_to_file_offset_pe(va: u64, ctx: &PeContext) -> Option<usize> {
     None
 }
 
+/// File offset of the base relocation data directory entry (`IMAGE_DIRECTORY_ENTRY_BASERELOC`,
+/// index 5): an RVA and a size.
+pub fn base_relocation_directory_offset(ctx: &PeContext) -> usize {
+    let data_directories = if ctx.is_64bit {
+        ctx.optional_header_offset as usize + 24 + 88
+    } else {
+        ctx.optional_header_offset as usize + 28 + 68
+    };
+    data_directories + 5 * 8
+}
+
+/// The RVA and size the base relocation directory points at, as the file currently reads.
+/// `(0, 0)` means the loader will relocate nothing.
+pub fn base_relocation_directory(data: &[u8], ctx: &PeContext) -> (u32, u32) {
+    let dd = base_relocation_directory_offset(ctx);
+    match (read_u32_at(data, dd), read_u32_at(data, dd + 4)) {
+        (Some(rva), Some(size)) => (rva, size),
+        _ => (0, 0),
+    }
+}
+
+/// The addresses the loader fixes up when the image does not get its preferred base, read
+/// from the base relocation directory.
+///
+/// A malformed or truncated table yields what could be read rather than an error: the
+/// caller decides from the list whether the rewrite may leave the relocations in place,
+/// and "cannot tell" has to read as "a relocation might be there".
+pub fn base_relocation_targets(data: &[u8], ctx: &PeContext) -> Vec<u64> {
+    const BLOCK_HEADER: usize = 8;
+    let (dir_rva, dir_size) = base_relocation_directory(data, ctx);
+    if dir_rva == 0 || dir_size == 0 {
+        return Vec::new();
+    }
+    let dir_va = ctx.image_base.saturating_add(u64::from(dir_rva));
+    let Some(start) = va_to_file_offset_pe(dir_va, ctx) else {
+        return Vec::new();
+    };
+    let end = start
+        .checked_add(dir_size as usize)
+        .unwrap_or(data.len())
+        .min(data.len());
+
+    let mut targets = Vec::new();
+    let mut off = start;
+    while off + BLOCK_HEADER <= end {
+        let (Some(page_rva), Some(block_size)) =
+            (read_u32_at(data, off), read_u32_at(data, off + 4))
+        else {
+            break;
+        };
+        let block_size = block_size as usize;
+        if block_size < BLOCK_HEADER || off + block_size > end {
+            break;
+        }
+        let page_va = ctx.image_base.saturating_add(u64::from(page_rva));
+        for entry in data[off + BLOCK_HEADER..off + block_size].chunks_exact(2) {
+            let entry = u16::from_le_bytes([entry[0], entry[1]]);
+            // Type 0 (IMAGE_REL_BASED_ABSOLUTE) is padding and fixes up nothing.
+            if entry >> 12 == 0 {
+                continue;
+            }
+            targets.push(page_va.saturating_add(u64::from(entry & 0x0FFF)));
+        }
+        off += block_size;
+    }
+    targets
+}
+
 /// Check if a VA is within an executable section.
 pub fn exec_section_for_va(va: u64, ctx: &PeContext) -> Option<(u64, u64, u64)> {
     for section in &ctx.sections {
@@ -961,7 +1057,10 @@ pub fn inject_import(
     let mut section_count = ctx.number_of_sections as usize;
     let mut new_header_offset = ctx.section_table_offset as usize + section_count * 40;
     if new_header_offset + 40 > area_end {
-        let stripped = strip_expendable_section_headers(ctx, &mut data);
+        // An image that still has a live base relocation directory keeps its `.reloc`
+        // header: the loader reads the relocations through that section.
+        let keep_reloc = base_relocation_directory(&data, ctx) != (0, 0);
+        let stripped = strip_expendable_section_headers(ctx, &mut data, keep_reloc);
         if stripped == 0 {
             bail!(
                 "no space for new section header (need 40 bytes at {new_header_offset}, header \
@@ -1756,6 +1855,100 @@ mod tests {
         let _ = align_up(u64::MAX, u64::MAX);
     }
 
+    /// A `.reloc` section holding `blocks`, with the data directory pointing at it.
+    fn pe_with_relocations(blocks: &[u8]) -> Vec<u8> {
+        let mut data = build_minimal_pe(true);
+        let rva = 0x5000u32;
+        add_section(&mut data, ".reloc", rva, 0x1000, blocks, 0x4200_0040);
+        // Base relocation directory: PE32+ windows fields (88 bytes) then entry 5.
+        let dd = MIN_OPT + 24 + 88 + 5 * 8;
+        put_u32(&mut data, dd, rva);
+        put_u32(&mut data, dd + 4, blocks.len() as u32);
+        data
+    }
+
+    /// One relocation block: a page RVA and `(type, offset)` entries.
+    fn reloc_block(page_rva: u32, entries: &[(u16, u16)]) -> Vec<u8> {
+        let mut block = Vec::new();
+        block.extend_from_slice(&page_rva.to_le_bytes());
+        block.extend_from_slice(&(8 + entries.len() as u32 * 2).to_le_bytes());
+        for &(kind, offset) in entries {
+            block.extend_from_slice(&((kind << 12) | offset).to_le_bytes());
+        }
+        block
+    }
+
+    #[test]
+    fn the_relocation_targets_are_read_from_the_directory() {
+        let mut blocks = reloc_block(0x2000, &[(10, 0x18), (10, 0x20), (0, 0)]);
+        blocks.extend_from_slice(&reloc_block(0x3000, &[(3, 0x04)]));
+        let data = pe_with_relocations(&blocks);
+        let ctx = PeContext::parse(&data).unwrap();
+        let base = ctx.image_base;
+        assert_eq!(
+            base_relocation_targets(&data, &ctx),
+            vec![base + 0x2018, base + 0x2020, base + 0x3004],
+            "padding entries (type 0) are not fixups"
+        );
+        assert_eq!(base_relocation_directory(&data, &ctx).0, 0x5000);
+    }
+
+    #[test]
+    fn an_image_without_relocations_has_no_targets() {
+        let data = build_minimal_pe(true);
+        let ctx = PeContext::parse(&data).unwrap();
+        assert_eq!(base_relocation_directory(&data, &ctx), (0, 0));
+        assert!(base_relocation_targets(&data, &ctx).is_empty());
+    }
+
+    #[test]
+    fn a_malformed_relocation_table_is_read_as_far_as_it_goes() {
+        // A block that claims to be longer than the directory: what came before it stands,
+        // the rest is dropped instead of read past the end.
+        let mut blocks = reloc_block(0x2000, &[(10, 0x10)]);
+        let mut runaway = reloc_block(0x3000, &[(10, 0x10)]);
+        put_u32(&mut runaway, 4, 0x4000_0000);
+        blocks.extend_from_slice(&runaway);
+        let data = pe_with_relocations(&blocks);
+        let ctx = PeContext::parse(&data).unwrap();
+        assert_eq!(
+            base_relocation_targets(&data, &ctx),
+            vec![ctx.image_base + 0x2010]
+        );
+
+        // A block size below the 8-byte header would never advance: it stops the walk.
+        let mut stuck = reloc_block(0x2000, &[(10, 0x10)]);
+        put_u32(&mut stuck, 4, 2);
+        let data = pe_with_relocations(&stuck);
+        let ctx = PeContext::parse(&data).unwrap();
+        assert!(base_relocation_targets(&data, &ctx).is_empty());
+
+        // A directory RVA that no section holds yields nothing. (The buffer is damaged
+        // after parsing: goblin refuses such an image outright.)
+        let mut data = pe_with_relocations(&reloc_block(0x2000, &[(10, 0x10)]));
+        let ctx = PeContext::parse(&data).unwrap();
+        let dd = MIN_OPT + 24 + 88 + 5 * 8;
+        put_u32(&mut data, dd, 0x7F00_0000);
+        assert!(base_relocation_targets(&data, &ctx).is_empty());
+    }
+
+    #[test]
+    fn the_reloc_header_is_kept_when_the_caller_asks() {
+        let mut data = build_minimal_pe(true);
+        add_section(&mut data, ".reloc", 0x5000, 0x100, &[0u8; 8], 0x4200_0040);
+        add_section(&mut data, ".debug_info", 0x6000, 0x100, &[], 0x4200_0040);
+        let ctx = PeContext::parse(&data).unwrap();
+        assert!(!ctx.is_dll, "the minimal image is an executable");
+        assert_eq!(strippable_header_count(&ctx, &data, false), 2);
+        assert_eq!(strippable_header_count(&ctx, &data, true), 1);
+
+        let mut kept = data.clone();
+        assert_eq!(strip_expendable_section_headers(&ctx, &mut kept, true), 1);
+        let after = PeContext::parse(&kept).unwrap();
+        let names: Vec<_> = after.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, [".text", ".reloc"]);
+    }
+
     #[test]
     fn stripping_headers_never_reads_past_the_buffer() {
         // A context that claims more sections than the buffer holds (e.g. a buffer that was
@@ -1764,11 +1957,11 @@ mod tests {
         let mut ctx = PeContext::parse(&data).unwrap();
         ctx.number_of_sections = 0xFFFF;
         let mut copy = data.clone();
-        assert_eq!(strip_expendable_section_headers(&ctx, &mut copy), 0);
+        assert_eq!(strip_expendable_section_headers(&ctx, &mut copy, false), 0);
         assert_eq!(copy, data);
         ctx.number_of_sections = 1;
         ctx.number_of_sections_field_offset = data.len() as u32;
-        assert_eq!(strip_expendable_section_headers(&ctx, &mut copy), 0);
+        assert_eq!(strip_expendable_section_headers(&ctx, &mut copy, false), 0);
     }
 
     // -- The header area -----------------------------------------------------------------
@@ -2057,7 +2250,7 @@ mod tests {
         data.extend_from_slice(&(4 + names.len() as u32).to_le_bytes());
         data.extend_from_slice(names);
         let ctx = PeContext::parse(&data).unwrap();
-        assert_eq!(strip_expendable_section_headers(&ctx, &mut data), 1);
+        assert_eq!(strip_expendable_section_headers(&ctx, &mut data, false), 1);
         let after = PeContext::parse(&data).unwrap();
         let kept: Vec<_> = after.sections.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(kept, [".text", "/4"]);
@@ -2067,6 +2260,6 @@ mod tests {
         add_section(&mut data, "/4", 0x2000, 0x100, &[], 0x4000_0040);
         add_section(&mut data, "/14", 0x3000, 0x100, &[], 0x4200_0040);
         let ctx = PeContext::parse(&data).unwrap();
-        assert_eq!(strip_expendable_section_headers(&ctx, &mut data), 0);
+        assert_eq!(strip_expendable_section_headers(&ctx, &mut data, false), 0);
     }
 }

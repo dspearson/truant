@@ -395,6 +395,45 @@ fn patch_persistent_addr(
     Ok(())
 }
 
+/// Can the rewritten image keep its base relocations, so the loader can still put it
+/// anywhere?
+///
+/// Nothing a 64-bit rewrite adds needs a fixup: the init code, the coverage trampolines and
+/// the persistent wrapper address the data area, their own strings and each other
+/// RIP-relative, the patched branches are rel32, and the only `imm64` in the init code
+/// spells "afl_shm_". Three things do need one, and each of them turns the dynamic base
+/// off:
+///
+/// * a 32-bit image, whose trampolines load the coverage pointer and `prev_loc` by absolute
+///   address — those words would have to be relocated, and the rewrite has no way yet to
+///   add relocation entries of its own;
+/// * hooks or the inline heap sanitiser, whose trampolines and shellcode blobs may hold an
+///   absolute address the patcher never sees;
+/// * a base relocation inside a window the rewrite patches: the loader would fix up bytes
+///   that are now a `JMP rel32`, and the copy of those instructions in the trampoline would
+///   keep the unrelocated address.
+fn relocations_survive_the_rewrite(
+    ctx: &PeContext,
+    opts: &InstrumentationOptions,
+    resolved_hooks: &[ResolvedHook],
+    data: &[u8],
+    trampolines: &[(&BasicBlock, crate::trampoline::Trampoline)],
+    persistent_addr: Option<u64>,
+    persistent_displaced_len: usize,
+) -> bool {
+    if !ctx.is_64bit || !resolved_hooks.is_empty() || opts.enable_heap_san {
+        return false;
+    }
+    let moved: Vec<(u64, u64)> = trampolines
+        .iter()
+        .map(|(block, _)| (block.va, block.va + block.displaced_len as u64))
+        .chain(persistent_addr.map(|va| (va, va.saturating_add(persistent_displaced_len as u64))))
+        .collect();
+    !crate::pe::base_relocation_targets(data, ctx)
+        .iter()
+        .any(|&va| moved.iter().any(|&(start, end)| va >= start && va < end))
+}
+
 /// Update PE headers: NumberOfSections, SizeOfImage, CheckSum, and optionally EntryPoint.
 /// Update PE headers after adding the .trcov section.
 ///
@@ -411,6 +450,7 @@ fn update_pe_headers(
     need_init_code: bool,
     init_code: &crate::trampoline::InitCode,
     current_section_count: usize,
+    keep_relocations: bool,
 ) -> Result<()> {
     use crate::binary_patch::PatchSet;
 
@@ -449,25 +489,27 @@ fn update_pe_headers(
         );
     }
 
-    // Disable ASLR: clear IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE.
-    let dll_chars_off = if ctx.is_64bit {
-        ctx.optional_header_offset as usize + 24 + 46
-    } else {
-        ctx.optional_header_offset as usize + 28 + 42
-    };
-    if dll_chars_off + 2 <= data.len() {
-        let old = u16::from_le_bytes([data[dll_chars_off], data[dll_chars_off + 1]]);
-        ps.write_u16(dll_chars_off, old & !0x0040, "DllCharacteristics");
-    }
+    // An image the rewrite introduced absolute addresses into cannot be relocated any
+    // more: take the dynamic base away and leave the loader no relocations to apply, so
+    // that it maps the image where the rewritten code expects it.
+    // See `relocations_survive_the_rewrite` for when that is not needed.
+    if !keep_relocations {
+        // Clear IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE.
+        let dll_chars_off = if ctx.is_64bit {
+            ctx.optional_header_offset as usize + 24 + 46
+        } else {
+            ctx.optional_header_offset as usize + 28 + 42
+        };
+        if dll_chars_off + 2 <= data.len() {
+            let old = u16::from_le_bytes([data[dll_chars_off], data[dll_chars_off + 1]]);
+            ps.write_u16(dll_chars_off, old & !0x0040, "DllCharacteristics");
+        }
 
-    // Zero base relocation data directory entry.
-    let reloc_dd_off = if ctx.is_64bit {
-        ctx.optional_header_offset as usize + 24 + 88 + 5 * 8
-    } else {
-        ctx.optional_header_offset as usize + 28 + 68 + 5 * 8
-    };
-    if reloc_dd_off + 8 <= data.len() {
-        ps.zero(reloc_dd_off, 8, "BaseRelocationDirectory");
+        // Zero base relocation data directory entry.
+        let reloc_dd_off = crate::pe::base_relocation_directory_offset(ctx);
+        if reloc_dd_off + 8 <= data.len() {
+            ps.zero(reloc_dd_off, 8, "BaseRelocationDirectory");
+        }
     }
 
     // Apply all patches with overlap and bounds detection.
@@ -957,6 +999,17 @@ fn patch_pe(
         persistent_addr,
     )?;
 
+    // Can the image keep its base relocations?
+    let mut keep_relocations = relocations_survive_the_rewrite(
+        ctx,
+        opts,
+        resolved_hooks,
+        &data,
+        &trampolines,
+        persistent_addr,
+        persistent_displaced_len,
+    );
+
     // Check we have room for a new section header.
     // The section header table follows the optional header. We need 40 bytes.
     let mut current_section_count = ctx.number_of_sections as usize;
@@ -966,8 +1019,24 @@ fn patch_pe(
         ctx.section_table_offset as usize + current_section_count * SECTION_HEADER_SIZE;
 
     if section_table_end + SECTION_HEADER_SIZE > headers_end {
+        // Keeping `.reloc` may be what leaves the table full. Relocations the loader
+        // cannot reach are worse than none, so in that case the image gives up its
+        // dynamic base instead of its header.
+        if keep_relocations {
+            let kept = crate::pe::strippable_header_count(ctx, &data, true);
+            let end_after = ctx.section_table_offset as usize
+                + current_section_count.saturating_sub(kept) * SECTION_HEADER_SIZE;
+            if end_after + SECTION_HEADER_SIZE > headers_end {
+                tracing::warn!(
+                    "the header area has room for .trcov only without .reloc: the output \
+                     cannot be relocated"
+                );
+                keep_relocations = false;
+            }
+        }
         // Auto-strip expendable section headers to make room.
-        let stripped = crate::pe::strip_expendable_section_headers(ctx, &mut data);
+        let stripped =
+            crate::pe::strip_expendable_section_headers(ctx, &mut data, keep_relocations);
         if stripped > 0 {
             tracing::info!(
                 "stripped {stripped} expendable section headers to make room for .trcov"
@@ -1071,6 +1140,7 @@ fn patch_pe(
         need_init_code,
         &init_code,
         current_section_count,
+        keep_relocations,
     )?;
 
     let segment_size = section_raw_size;
