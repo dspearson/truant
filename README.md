@@ -405,11 +405,13 @@ never a panic.
 
 ```sh
 cd fuzz
-cargo +nightly fuzz run fuzz_elf_patch corpus/fuzz_elf_patch seeds/elf -- -detect_leaks=0
+ASAN_OPTIONS=detect_leaks=0 cargo +nightly fuzz run fuzz_elf_patch corpus/fuzz_elf_patch seeds/elf -- -detect_leaks=0
 ```
 
-(`-detect_leaks=0` because the x86 decoder keeps its lookup tables in a lazily initialised static
-that is never freed; LeakSanitizer would report it when the run ends, and call it a crash.)
+(Leak detection is off because the x86 decoder keeps its lookup tables in a lazily initialised
+static that is never freed. `-detect_leaks=0` stops libFuzzer from checking after each input;
+without `ASAN_OPTIONS=detect_leaks=0` LeakSanitizer still reports the tables when a time-limited
+run ends, the run exits with status 1 and an empty `crash-da39a3ee...` file is written.)
 
 `fuzz/seeds/` is the starting corpus. An input that has crashed a target goes into
 `fuzz/regressions/<format>/`, and `cargo test --test rewrite_bytes_e2e` replays every file there.
