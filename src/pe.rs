@@ -128,6 +128,13 @@ const STRIPPABLE_PREFIXES: &[&str] = &[
 
 /// Size of one COFF symbol table record.
 const COFF_SYMBOL_SIZE: usize = 18;
+/// The bit of a symbol's `Type` that says its derived type is "function".
+const COFF_DTYPE_FUNCTION: u16 = 0x20;
+/// COFF storage classes: a symbol other code can refer to, and a file-local one. The other
+/// classes a code section carries (a label, class 6, and the section symbols) never name
+/// data.
+const COFF_SYM_CLASS_EXTERNAL: u8 = 2;
+const COFF_SYM_CLASS_STATIC: u8 = 3;
 
 /// Little-endian `u32` at `offset`, if the buffer has it.
 fn read_u32_at(data: &[u8], offset: usize) -> Option<u32> {
@@ -459,13 +466,8 @@ impl PeContext {
         // Parse COFF symbol table to find non-function (data) symbols in .text.
         // MinGW places __CTOR_LIST__, __DTOR_LIST__ etc. as data arrays in .text;
         // these must be excluded from instrumentation.
-        let text_data_ranges = parse_coff_text_data_ranges(
-            data,
-            coff_header_offset as usize,
-            &text,
-            image_base,
-            &sections,
-        );
+        let text_data_ranges =
+            parse_coff_text_data_ranges(data, coff_header_offset as usize, &text, &sections);
 
         Ok(PeContext {
             text,
@@ -521,16 +523,28 @@ impl PeContext {
 ///
 /// COFF symbol entries are 18 bytes:
 ///   [0..8]   Name (short name or string table offset)
-///   [8..12]  Value (RVA within section)
+///   [8..12]  Value (the offset of the symbol inside its section)
 ///   [12..14] SectionNumber (1-based, 0=external)
 ///   [14..16] Type (low byte: base type, high byte: derived type; 0x20 = function)
 ///   [16]     StorageClass
 ///   [17]     NumberOfAuxSymbols
+///
+/// Two things here are easy to get wrong, and both of them cost coverage rather than
+/// breaking the output, which is why they went unnoticed:
+///
+/// * `Value` counts from the start of the symbol's own section, not from the image base.
+///   Read as an RVA, every symbol of a MinGW image lands `.text`'s RVA too low, and the
+///   ranges built from them cover real code: a third of the basic blocks of an unstripped
+///   program were dropped (`tests/pe_coff_symbols.rs` measures it).
+/// * The symbols a compiler puts in a code section are mostly not data. Each section
+///   fragment gets a `.text` section symbol, inline assembly gets labels, and routines
+///   written in assembly (`___chkstk_ms`) and the import thunks carry no function type.
+///   Only a named external or static symbol without a function type is treated as data
+///   here — that is what `__CTOR_LIST__` and friends look like.
 fn parse_coff_text_data_ranges(
     data: &[u8],
     coff_header_offset: usize,
     text: &TextSection,
-    image_base: u64,
     sections: &[PeSection],
 ) -> Vec<(u64, u64)> {
     // COFF header layout: pointer_to_symbol_table at +8, number_of_symbols at +12.
@@ -552,70 +566,99 @@ fn parse_coff_text_data_ranges(
         return Vec::new(); // Stripped binary, no COFF symbols.
     }
 
-    const COFF_SYM_SIZE: usize = 18;
-    let symtab_end = symtab_off + (num_syms as usize) * COFF_SYM_SIZE;
+    let symtab_end = match num_syms
+        .checked_mul(COFF_SYMBOL_SIZE as u32)
+        .and_then(|len| symtab_off.checked_add(len as usize))
+    {
+        Some(end) => end,
+        None => return Vec::new(),
+    };
     if symtab_end > data.len() {
         return Vec::new();
     }
+    let string_table = coff_string_table_offset(data, coff_header_offset);
 
-    // Find which section index .text is (1-based).
-    let text_section_index: Option<u16> = sections
+    // Which section index (1-based) the text section is. It is the section the rest of the
+    // rewriter works on, found by address rather than by name, so that an image whose code
+    // section is called something else still matches.
+    let text_sec_idx = match sections
         .iter()
-        .enumerate()
-        .find(|(_, s)| s.name == ".text")
-        .map(|(i, _)| (i + 1) as u16);
-    let text_sec_idx = match text_section_index {
-        Some(idx) => idx,
+        .position(|s| s.virtual_address == text.va && s.raw_offset == text.offset)
+        .or_else(|| sections.iter().position(|s| s.name == ".text"))
+    {
+        Some(i) => match u16::try_from(i + 1) {
+            Ok(idx) => idx,
+            Err(_) => return Vec::new(),
+        },
         None => return Vec::new(),
     };
 
-    // Collect all symbols in .text, noting which are functions and which are data.
-    // A symbol is a function if Type has DTYPE_FUNCTION (bit 5 of high byte, i.e. Type >= 0x20).
+    // Collect every symbol of the text section: the data candidates among them, and all of
+    // them as boundaries, which is what keeps a data range from running over the code that
+    // follows it.
     struct SymInfo {
         va: u64,
-        is_function: bool,
+        is_data: bool,
     }
+    let text_end_va = text.va.saturating_add(text.size);
     let mut text_syms: Vec<SymInfo> = Vec::new();
 
     let mut i = 0u32;
     while i < num_syms {
-        let off = symtab_off + (i as usize) * COFF_SYM_SIZE;
-        if off + COFF_SYM_SIZE > data.len() {
+        let off = symtab_off + (i as usize) * COFF_SYMBOL_SIZE;
+        if off + COFF_SYMBOL_SIZE > data.len() {
             break;
         }
 
         let value = u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
         let section_number = u16::from_le_bytes(data[off + 12..off + 14].try_into().unwrap());
         let sym_type = u16::from_le_bytes(data[off + 14..off + 16].try_into().unwrap());
+        let storage_class = data[off + 16];
         let num_aux = data[off + 17];
 
         if section_number == text_sec_idx {
-            // COFF Value field is the RVA for defined symbols.
-            let sym_va = image_base + value as u64;
-            let is_function = sym_type >= 0x20; // DTYPE_FUNCTION
-            text_syms.push(SymInfo {
-                va: sym_va,
-                is_function,
-            });
+            // `Value` is the offset of the symbol inside its own section.
+            let sym_va = text.va.saturating_add(u64::from(value));
+            let is_function = sym_type & COFF_DTYPE_FUNCTION != 0;
+            let named = coff_symbol_name(data, off, string_table)
+                .is_some_and(|name| !name.is_empty() && !name.starts_with(b"."));
+            let is_data = !is_function
+                && named
+                && matches!(
+                    storage_class,
+                    COFF_SYM_CLASS_EXTERNAL | COFF_SYM_CLASS_STATIC
+                );
+            if sym_va < text_end_va {
+                text_syms.push(SymInfo {
+                    va: sym_va,
+                    is_data,
+                });
+            }
         }
 
         // Skip aux symbols.
-        i += 1 + num_aux as u32;
+        i += 1 + u32::from(num_aux);
     }
 
-    // Sort by VA.
-    text_syms.sort_by_key(|s| s.va);
-
-    // Build ranges for non-function symbols. Size = distance to next symbol or section end.
-    let text_end = text.va + text.size;
-    let text_end_va = image_base + text_end;
+    // Sort by VA, and let code win where a data candidate shares an address with a symbol
+    // that is code: the same routine is named by both in an image built from assembly.
+    text_syms.sort_by_key(|s| (s.va, s.is_data));
     let mut ranges: Vec<(u64, u64)> = Vec::new();
 
     for (idx, sym) in text_syms.iter().enumerate() {
-        if sym.is_function {
+        if !sym.is_data
+            || text_syms[..idx]
+                .iter()
+                .any(|s| s.va == sym.va && !s.is_data)
+        {
             continue;
         }
-        let next_va = text_syms.get(idx + 1).map(|s| s.va).unwrap_or(text_end_va);
+        let next_va = text_syms
+            .iter()
+            .skip(idx + 1)
+            .map(|s| s.va)
+            .find(|&va| va > sym.va)
+            .unwrap_or(text_end_va);
         let size = next_va.saturating_sub(sym.va);
         if size > 0 {
             ranges.push((sym.va, size));
@@ -623,6 +666,21 @@ fn parse_coff_text_data_ranges(
     }
 
     ranges
+}
+
+/// The name of the COFF symbol whose record starts at `sym_offset`: either eight bytes in
+/// the record itself, or, when the first four of them are zero, an offset into the COFF
+/// string table.
+fn coff_symbol_name(data: &[u8], sym_offset: usize, string_table: Option<usize>) -> Option<&[u8]> {
+    let raw = data.get(sym_offset..sym_offset.checked_add(8)?)?;
+    if read_u32_at(data, sym_offset)? == 0 {
+        let offset = read_u32_at(data, sym_offset.checked_add(4)?)? as usize;
+        let tail = data.get(string_table?.checked_add(offset)?..)?;
+        let end = tail.iter().position(|&b| b == 0)?;
+        return Some(&tail[..end]);
+    }
+    let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    Some(&raw[..len])
 }
 
 /// Find an IAT thunk stub in .text for the given IAT entry RVA.
@@ -1064,6 +1122,140 @@ mod tests {
 
         let result = find_iat_thunk(&data, &ctx, iat_rva);
         assert_eq!(result, Some(text_va + thunk_offset_in_text as u64));
+    }
+
+    /// One COFF symbol record: a short name, the offset inside its section, the section
+    /// number, the type and the storage class.
+    fn coff_symbol(name: &str, value: u32, section: u16, sym_type: u16, class: u8) -> [u8; 18] {
+        let mut rec = [0u8; 18];
+        let bytes = name.as_bytes();
+        assert!(bytes.len() <= 8, "use a short name in the tests");
+        rec[..bytes.len()].copy_from_slice(bytes);
+        rec[8..12].copy_from_slice(&value.to_le_bytes());
+        rec[12..14].copy_from_slice(&section.to_le_bytes());
+        rec[14..16].copy_from_slice(&sym_type.to_le_bytes());
+        rec[16] = class;
+        rec
+    }
+
+    /// A buffer holding only what [`parse_coff_text_data_ranges`] reads: the two COFF
+    /// header fields at +8 and +12, and the symbol records they point at.
+    fn coff_blob(symbols: &[[u8; 18]]) -> Vec<u8> {
+        const COFF_OFF: usize = 0x40;
+        const SYMTAB_OFF: u32 = 0x100;
+        let mut data = vec![0u8; SYMTAB_OFF as usize];
+        data[COFF_OFF + 8..COFF_OFF + 12].copy_from_slice(&SYMTAB_OFF.to_le_bytes());
+        data[COFF_OFF + 12..COFF_OFF + 16].copy_from_slice(&(symbols.len() as u32).to_le_bytes());
+        for sym in symbols {
+            data.extend_from_slice(sym);
+        }
+        // Room for the (empty) string table behind the symbols.
+        data.extend_from_slice(&[0u8; 4]);
+        data
+    }
+
+    /// `.text` at VA 0x140001000, 0x1000 bytes, and the section list that goes with it.
+    fn text_and_sections() -> (TextSection, Vec<PeSection>) {
+        let text = TextSection {
+            va: 0x1_4000_1000,
+            offset: 0x400,
+            size: 0x1000,
+        };
+        let sections = vec![PeSection {
+            name: ".text".to_string(),
+            virtual_address: text.va,
+            virtual_size: text.size,
+            raw_offset: text.offset,
+            raw_size: text.size,
+            characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE,
+        }];
+        (text, sections)
+    }
+
+    #[test]
+    fn a_data_symbol_is_placed_relative_to_its_section() {
+        let (text, sections) = text_and_sections();
+        // A data array at offset 0x200 inside .text, and a function behind it: the range
+        // has to start at the section's VA plus the value, and stop at the function.
+        let data = coff_blob(&[
+            coff_symbol("ctors", 0x200, 1, 0x00, COFF_SYM_CLASS_EXTERNAL),
+            coff_symbol("work", 0x240, 1, 0x20, COFF_SYM_CLASS_EXTERNAL),
+        ]);
+        let ranges = parse_coff_text_data_ranges(&data, 0x40, &text, &sections);
+        assert_eq!(ranges, vec![(text.va + 0x200, 0x40)]);
+    }
+
+    #[test]
+    fn the_last_data_symbol_runs_to_the_end_of_the_text() {
+        let (text, sections) = text_and_sections();
+        let data = coff_blob(&[coff_symbol(
+            "ctors",
+            0xF00,
+            1,
+            0x00,
+            COFF_SYM_CLASS_EXTERNAL,
+        )]);
+        let ranges = parse_coff_text_data_ranges(&data, 0x40, &text, &sections);
+        assert_eq!(ranges, vec![(text.va + 0xF00, 0x100)]);
+    }
+
+    #[test]
+    fn the_symbols_a_compiler_puts_in_the_code_are_not_data() {
+        let (text, sections) = text_and_sections();
+        // What a MinGW image really holds: a section symbol per code fragment, labels from
+        // inline assembly, functions, and routines written in assembly that carry no
+        // function type but share their address with a section symbol.
+        let data = coff_blob(&[
+            coff_symbol(".text", 0x000, 1, 0x00, COFF_SYM_CLASS_STATIC),
+            coff_symbol(".text", 0x100, 1, 0x00, COFF_SYM_CLASS_STATIC),
+            coff_symbol("chkstk", 0x100, 1, 0x00, COFF_SYM_CLASS_EXTERNAL),
+            coff_symbol(".l_end", 0x180, 1, 0x00, 6),
+            coff_symbol("main", 0x200, 1, 0x20, COFF_SYM_CLASS_EXTERNAL),
+            // A symbol of another section must be ignored, whatever its value.
+            coff_symbol("elsewhr", 0x000, 2, 0x00, COFF_SYM_CLASS_EXTERNAL),
+        ]);
+        let ranges = parse_coff_text_data_ranges(&data, 0x40, &text, &sections);
+        assert!(ranges.is_empty(), "excluded code as data: {ranges:?}");
+    }
+
+    #[test]
+    fn a_function_symbol_beats_a_data_symbol_at_the_same_address() {
+        let (text, sections) = text_and_sections();
+        let data = coff_blob(&[
+            coff_symbol("thunk", 0x300, 1, 0x00, COFF_SYM_CLASS_EXTERNAL),
+            coff_symbol("thunk_f", 0x300, 1, 0x20, COFF_SYM_CLASS_EXTERNAL),
+        ]);
+        let ranges = parse_coff_text_data_ranges(&data, 0x40, &text, &sections);
+        assert!(ranges.is_empty(), "{ranges:?}");
+    }
+
+    #[test]
+    fn a_symbol_past_the_end_of_the_text_is_ignored() {
+        let (text, sections) = text_and_sections();
+        let data = coff_blob(&[
+            coff_symbol("far", 0xFFFF_F000, 1, 0x00, COFF_SYM_CLASS_EXTERNAL),
+            coff_symbol("ctors", 0x400, 1, 0x00, COFF_SYM_CLASS_EXTERNAL),
+        ]);
+        let ranges = parse_coff_text_data_ranges(&data, 0x40, &text, &sections);
+        assert_eq!(ranges, vec![(text.va + 0x400, 0xC00)]);
+    }
+
+    #[test]
+    fn a_truncated_symbol_table_yields_no_ranges() {
+        let (text, sections) = text_and_sections();
+        let mut data = coff_blob(&[coff_symbol(
+            "ctors",
+            0x200,
+            1,
+            0x00,
+            COFF_SYM_CLASS_EXTERNAL,
+        )]);
+        // Claim a symbol table far larger than the file.
+        data[0x40 + 12..0x40 + 16].copy_from_slice(&1_000_000u32.to_le_bytes());
+        assert!(parse_coff_text_data_ranges(&data, 0x40, &text, &sections).is_empty());
+        // And a count whose byte length overflows a usize offset.
+        data[0x40 + 12..0x40 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_coff_text_data_ranges(&data, 0x40, &text, &sections).is_empty());
     }
 
     #[test]
