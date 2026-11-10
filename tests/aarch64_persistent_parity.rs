@@ -12,7 +12,9 @@
 //! * the bitmap is cleared on the first pass, as `__AFL_LOOP` does;
 //! * v0-v7, FPCR and FPSR are put back for every iteration;
 //! * the forkserver exits when the control pipe closes and takes a child that is parked in
-//!   SIGSTOP with it.
+//!   SIGSTOP with it;
+//! * a process serves exactly `--persistent-count` test cases, for a count of 1, of 2 and
+//!   of u32::MAX as for any other.
 //!
 //! Static-only as far as real hardware goes: the generated code runs in the AArch64
 //! interpreter of `aarch64_common::emu`, around a fake kernel that implements the system
@@ -27,7 +29,7 @@ use aarch64_common::*;
 use truant::AArch64TrampolineGenerator;
 use truant::arch::aarch64::generate_persistent_wrapper_aarch64;
 use truant::traits::TrampolineGenerator;
-use truant::trampoline::PersistentWrapperParams;
+use truant::trampoline::{DATA_SIZE, PD_COUNTER, PersistentWrapperParams};
 
 /// The target with `f` wrapped for persistent mode, rewritten.
 fn persistent(elf: &[u8], forkserver: bool, defer: bool, count: u32) -> Vec<u8> {
@@ -120,6 +122,11 @@ const WRAPPER_VA: u64 = 0x62_1000;
 /// The wrapper around `f` as the generator makes it, decoded: with the deferred forkserver
 /// in front of it or without.
 fn wrapper(include_forkserver: bool) -> Vec<Insn> {
+    wrapper_for(include_forkserver, 1000)
+}
+
+/// [`wrapper`] for `persistent_count` iterations per process.
+fn wrapper_for(include_forkserver: bool, persistent_count: u32) -> Vec<Insn> {
     let displaced = 0xD2A0_0C09u32.to_le_bytes(); // mov x9, #0x600000
     let w = generate_persistent_wrapper_aarch64(&PersistentWrapperParams {
         wrapper_va: WRAPPER_VA,
@@ -128,7 +135,7 @@ fn wrapper(include_forkserver: bool) -> Vec<Insn> {
         persistent_addr: FUNC,
         displaced_bytes: &displaced,
         displaced_len: 4,
-        persistent_count: 1000,
+        persistent_count,
         include_forkserver,
     })
     .expect("wrapper");
@@ -878,4 +885,220 @@ fn the_forkserver_kills_a_parked_child_before_it_exits_at_end_of_file() {
     let plain = init_code(false);
     assert!(positions(&plain, "mov x1, #9").is_empty());
     assert!(positions(&plain, "mov x8, #0x81").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// --persistent-count
+// ---------------------------------------------------------------------------
+
+/// Where a process of the rewritten file `out` keeps its iteration counter: in the
+/// persistent data, which the patcher puts behind the coverage data at the start of the
+/// segment it adds (the one at the highest address).
+fn counter_va(out: &[u8]) -> u64 {
+    let (segment_va, ..) = load_segments(out).into_iter().max_by_key(|s| s.0).unwrap();
+    segment_va + DATA_SIZE + PD_COUNTER
+}
+
+/// The `kill` calls process `pid` made.
+fn kills_by(world: &World, pid: u64) -> usize {
+    let kill = |call: &&(u64, u64)| **call == (pid, SYS_KILL);
+    world.syscalls.iter().filter(kill).count()
+}
+
+#[test]
+fn a_process_serves_exactly_as_many_test_cases_as_the_count_says() {
+    // One: every test case is a process of its own, which never stops itself. Two: a
+    // process stops once and ends with its second test case. Five stands for the rest.
+    for defer in DEFER {
+        for count in [1u32, 2, 5] {
+            let label = format!("defer {defer}, count {count}");
+            let out = persistent(&target_elf(0), true, defer, count);
+            let mut fz = Fuzzer::new(&out);
+            fz.handshake();
+            let mut maps = Vec::new();
+            // Two processes use up their iterations and a third one starts.
+            for run in 0..2 * count + 1 {
+                let pid = u64::from(101 + run / count);
+                let iteration = run % count + 1;
+                fz.clear_map();
+                let e = fz.exec();
+                assert_eq!(e.outcome, Outcome::WantsInput, "{label}, run {run}: {e:?}");
+                assert_eq!((e.pid(), e.status()), (pid, 0), "{label}, run {run}");
+                // Its last iteration ends the process; after any other it waits, stopped.
+                let state = if iteration == count {
+                    PState::Reaped
+                } else {
+                    STOPPED
+                };
+                assert_eq!(fz.world.proc(pid).state, state, "{label}, run {run}");
+                let ran = records(&fz.world, pid).len();
+                assert_eq!(ran, iteration as usize, "{label}, run {run}");
+                maps.push(fz.map_hits());
+            }
+            assert_eq!(fz.world.procs.len(), 4, "{label}: three children");
+
+            // Whether a test case was the first, a later or the last one of its process, it
+            // left the same map, and the function was called the same way.
+            assert!(!maps[0].is_empty(), "{label}: no coverage");
+            for (run, map) in maps.iter().enumerate() {
+                assert_eq!(map, &maps[0], "{label}, run {run}");
+            }
+            for pid in 101..=103 {
+                let log = records(&fz.world, pid);
+                for (i, record) in log.iter().enumerate() {
+                    assert_eq!(
+                        record,
+                        &expected_record(log[0].sp),
+                        "{label}, process {pid}, iteration {}",
+                        i + 1
+                    );
+                }
+            }
+
+            // A process stops itself after every iteration but its last, and the forkserver
+            // resumes it as often: count - 1 times for each of the two that are through.
+            let stops = count as usize - 1;
+            assert_eq!(kills_by(&fz.world, 101), stops, "{label}");
+            assert_eq!(kills_by(&fz.world, 102), stops, "{label}");
+            assert_eq!(kills_by(&fz.world, 103), stops.min(1), "{label}");
+            assert_eq!(kills_by(&fz.world, 100), 2 * stops, "{label}");
+        }
+    }
+}
+
+#[test]
+fn the_largest_count_is_counted_down_in_all_its_32_bits() {
+    for defer in DEFER {
+        let label = format!("defer {defer}");
+        let out = persistent(&target_elf(0), true, defer, u32::MAX);
+        let counter = counter_va(&out);
+        let left = |fz: &Fuzzer, pid: u64| fz.world.proc(pid).m.mem.read_u32(counter).unwrap();
+        let set_left = |fz: &mut Fuzzer, pid: u64, n: u32| {
+            let p = fz.world.procs.iter_mut().find(|p| p.pid == pid).unwrap();
+            p.m.mem.write_u32(counter, n).unwrap();
+        };
+        // One more test case for process 101, and what became of it.
+        let one_more = |fz: &mut Fuzzer| {
+            let e = fz.exec();
+            assert_eq!(e.outcome, Outcome::WantsInput, "{label}: {e:?}");
+            assert_eq!((e.pid(), e.status()), (101, 0), "{label}: {e:?}");
+            fz.world.proc(101).state
+        };
+
+        let mut fz = Fuzzer::new(&out);
+        fz.handshake();
+        // The count arrives whole, and every test case takes one off.
+        for run in 1..=4 {
+            assert_eq!(one_more(&mut fz), STOPPED, "{label}, run {run}");
+            assert_eq!(left(&fz, 101), u32::MAX - run, "{label}, run {run}");
+        }
+        // Nobody waits for four thousand million test cases: skip ahead. The upper half of
+        // the counter counts too: 0x1_0000 left is not none left.
+        set_left(&mut fz, 101, 0x1_0000);
+        assert_eq!(one_more(&mut fz), STOPPED, "{label}");
+        assert_eq!(left(&fz, 101), 0xFFFF, "{label}");
+        // The process ends with the test case that takes the counter to zero, not sooner.
+        set_left(&mut fz, 101, 2);
+        assert_eq!(one_more(&mut fz), STOPPED, "{label}");
+        assert_eq!(left(&fz, 101), 1, "{label}");
+        assert_eq!(one_more(&mut fz), PState::Reaped, "{label}");
+
+        // Its successor starts with the whole count again.
+        let e = fz.exec();
+        assert_eq!((e.pid(), e.status()), (102, 0), "{label}: {e:?}");
+        assert_eq!(fz.world.proc(102).state, STOPPED, "{label}");
+        assert_eq!(left(&fz, 102), u32::MAX - 1, "{label}");
+        // The counter kept to its four bytes: what is saved next to it (the stack pointer
+        // comes right behind) was there for all seven iterations of the first process.
+        let log = records(&fz.world, 101);
+        assert_eq!(log.len(), 7, "{label}");
+        for (i, record) in log.iter().enumerate() {
+            assert_eq!(
+                record,
+                &expected_record(log[0].sp),
+                "{label}, iteration {}",
+                i + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn the_count_is_loaded_whole_and_counted_down_as_a_32_bit_word() {
+    let loads: [(u32, &[&str]); 4] = [
+        (1, &["mov x10, #1"]),
+        (2, &["mov x10, #2"]),
+        (0x1_0000, &["mov x10, #0", "movk x10, #1, lsl #16"]),
+        (
+            u32::MAX,
+            &["mov x10, #0xffff", "movk x10, #0xffff, lsl #16"],
+        ),
+    ];
+    for include_forkserver in [false, true] {
+        for (count, load) in loads {
+            let label = format!("forkserver {include_forkserver}, count {count:#x}");
+            let insns = wrapper_for(include_forkserver, count);
+            let texts = |range: std::ops::Range<usize>| -> Vec<String> {
+                insns[range].iter().map(Insn::text).collect()
+            };
+            // The counter is the 32-bit word at offset 4 of the persistent data. It is
+            // written in two places. The first pass sets it, behind the last of its saves:
+            let stores = positions(&insns, "str w10, [x9, #4]");
+            assert_eq!(stores.len(), 2, "{label}");
+            let set = stores[0];
+            assert_eq!(texts(set - load.len()..set), load, "{label}");
+            assert_eq!(
+                insns[set - load.len() - 1].text(),
+                "stp q6, q7, [x9, #0xd0]",
+                "{label}"
+            );
+            // and the end of an iteration takes one off and looks at what is left.
+            let down = stores[1];
+            assert_eq!(
+                texts(down - 4..down),
+                [
+                    "adrp x9, #0x620000",
+                    "add x9, x9, #0x10",
+                    "ldr w10, [x9, #4]",
+                    "subs w10, w10, #1"
+                ],
+                "{label}"
+            );
+            let done = &insns[down + 1];
+            assert_eq!(done.mnemonic, "b.eq", "{label}: {}", done.text());
+            // Nothing left: the process exits. Otherwise it stops itself, with the kill
+            // that follows (getpid comes first).
+            let target = branch_target(done).unwrap();
+            let exit = insns.iter().position(|i| i.addr == target).unwrap();
+            assert_eq!(
+                texts(exit..exit + 3),
+                ["mov x0, #0", "mov x8, #0x5e", "svc #0"],
+                "{label}"
+            );
+            assert_eq!(
+                texts(down + 2..down + 4),
+                ["mov x8, #0xac", "svc #0"],
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_count_of_zero_is_refused_for_an_aarch64_binary_too() {
+    // The check is the one every format and architecture shares. It matters here as it
+    // does on x86-64: the wrapper takes one off before it looks, so a counter that starts
+    // at zero would be good for 2^32 iterations.
+    for defer in DEFER {
+        let message = rewrite_error(&target_elf(0), |c| {
+            c.forkserver = true;
+            c.persistent_addr = Some(FUNC);
+            c.persistent_count = 0;
+            c.defer = defer;
+        });
+        assert!(
+            message.contains("persistent_count"),
+            "defer {defer}: {message}"
+        );
+    }
 }
