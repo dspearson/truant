@@ -14,7 +14,9 @@
 //! * the forkserver exits when the control pipe closes and takes a child that is parked in
 //!   SIGSTOP with it;
 //! * a process serves exactly `--persistent-count` test cases, for a count of 1, of 2 and
-//!   of u32::MAX as for any other.
+//!   of u32::MAX as for any other;
+//! * a test case that kills its process is reported with its wait status, and the next one
+//!   gets a new process.
 //!
 //! Static-only as far as real hardware goes: the generated code runs in the AArch64
 //! interpreter of `aarch64_common::emu`, around a fake kernel that implements the system
@@ -1101,4 +1103,125 @@ fn a_count_of_zero_is_refused_for_an_aarch64_binary_too() {
             "defer {defer}: {message}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// A test case that kills its process
+// ---------------------------------------------------------------------------
+
+/// `_start: x9 = DATA_VA; bl g; exit_group(0)` and a `g` that kills its own process with
+/// SIGKILL when the word at [`DATA_VA`] is not zero, assembled with llvm-mc. To a
+/// forkserver that is a test case that crashed: a child that died from a signal. (A fault
+/// in the interpreter ends the whole test, so the target cannot simply crash.)
+fn self_killing_elf() -> (Vec<u8>, u64) {
+    let g = TEXT_VA + 20;
+    let text = words(&[
+        0xD2A0_0C09, // _start: mov x9, #0x600000
+        0x9400_0004, //         bl g
+        0xD280_0000, //         mov x0, #0
+        0xD280_0BC8, //         mov x8, #94
+        0xD400_0001, //         svc #0
+        0xD2A0_0C09, // g:      mov x9, #0x600000
+        0xF940_012A, //         ldr x10, [x9]
+        0xB400_00CA, //         cbz x10, 1f
+        0xD280_1588, //         mov x8, #172      (getpid)
+        0xD400_0001, //         svc #0
+        0xD280_0121, //         mov x1, #9        (SIGKILL)
+        0xD280_1028, //         mov x8, #129      (kill)
+        0xD400_0001, //         svc #0
+        RET,         // 1:      ret
+    ]);
+    let symbols = [Sym::func("_start", TEXT_VA, 20), Sym::func("g", g, 36)];
+    (build_elf_with_data(&text, TEXT_VA, &symbols, &[0u8; 8]), g)
+}
+
+/// Whether the next run of `g` in process `pid`, and in every process forked from it from
+/// now on, is the one that kills it.
+fn set_deadly(world: &mut World, pid: u64, deadly: bool) {
+    let p = world.procs.iter_mut().find(|p| p.pid == pid).unwrap();
+    p.m.mem.write_u64(DATA_VA, u64::from(deadly)).unwrap();
+}
+
+/// One test case: the pid and the wait status the forkserver reports, and the state the
+/// child is left in.
+fn one_test_case(fz: &mut Fuzzer) -> (u64, u32, PState) {
+    let e = fz.exec();
+    assert_eq!(e.outcome, Outcome::WantsInput, "{e:?}");
+    (e.pid(), e.status(), fz.world.proc(e.pid()).state)
+}
+
+#[test]
+fn a_test_case_that_kills_its_process_is_reported_and_the_next_one_gets_a_new_process() {
+    const KILLED: u32 = SIGKILL as u32; // the wait status of a process that signal 9 ended
+    let (elf, g) = self_killing_elf();
+    for defer in DEFER {
+        let label = format!("defer {defer}");
+        let out = rewrite_bytes(&elf, |c| {
+            c.forkserver = true;
+            c.persistent_addr = Some(g);
+            c.defer = defer;
+        })
+        .expect("rewrite")
+        .1;
+        let mut fz = Fuzzer::new(&out);
+        fz.handshake();
+        // An ordinary test case, then one that kills the process in a resumed iteration.
+        // The fuzzer gets the wait status as it is.
+        assert_eq!(one_test_case(&mut fz), (101, 0, STOPPED), "{label}");
+        set_deadly(&mut fz.world, 101, true);
+        assert_eq!(
+            one_test_case(&mut fz),
+            (101, KILLED, PState::Reaped),
+            "{label}"
+        );
+        // The next test case is a new process, as persistent as the first.
+        assert_eq!(one_test_case(&mut fz), (102, 0, STOPPED), "{label}");
+        assert_eq!(one_test_case(&mut fz), (102, 0, STOPPED), "{label}");
+        // The same in the first iteration of a process (102 has to go first).
+        set_deadly(&mut fz.world, 102, true);
+        assert_eq!(
+            one_test_case(&mut fz),
+            (102, KILLED, PState::Reaped),
+            "{label}"
+        );
+        set_deadly(&mut fz.world, 100, true);
+        assert_eq!(
+            one_test_case(&mut fz),
+            (103, KILLED, PState::Reaped),
+            "{label}"
+        );
+        set_deadly(&mut fz.world, 100, false);
+        assert_eq!(one_test_case(&mut fz), (104, 0, STOPPED), "{label}");
+
+        // The forkserver resumed a parked child three times and sent no other signal: the
+        // pid of a process that is gone is not one to resume.
+        assert_eq!(kills_by(&fz.world, 100), 3, "{label}");
+        // And when the fuzzer hangs up, the one child that is parked goes with it.
+        fz.world.ctrl_closed = true;
+        assert_eq!(fz.world.run(), Outcome::Exited(0), "{label}");
+        assert_eq!(fz.world.proc(104).state, PState::Zombie(KILLED), "{label}");
+        assert_eq!(kills_by(&fz.world, 100), 4, "{label}");
+        assert_eq!(fz.world.procs.len(), 5, "{label}");
+    }
+}
+
+#[test]
+fn a_plain_forkserver_reports_a_test_case_that_kills_its_process() {
+    // Without persistent mode: every test case is a process, and what it died from is
+    // what the fuzzer is told.
+    let (elf, _) = self_killing_elf();
+    let out = rewrite_bytes(&elf, |c| c.forkserver = true)
+        .expect("rewrite")
+        .1;
+    let mut fz = Fuzzer::new(&out);
+    fz.handshake();
+    assert_eq!(one_test_case(&mut fz), (101, 0, PState::Reaped));
+    set_deadly(&mut fz.world, 100, true);
+    assert_eq!(
+        one_test_case(&mut fz),
+        (102, SIGKILL as u32, PState::Reaped)
+    );
+    set_deadly(&mut fz.world, 100, false);
+    assert_eq!(one_test_case(&mut fz), (103, 0, PState::Reaped));
+    assert_eq!(kills_by(&fz.world, 100), 0);
 }
