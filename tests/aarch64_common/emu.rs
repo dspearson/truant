@@ -127,7 +127,7 @@ impl Mem {
 // ---------------------------------------------------------------------------------------
 
 /// Registers of one thread of execution.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cpu {
     pub x: [u64; 31],
     pub sp: u64,
@@ -206,6 +206,11 @@ pub struct Machine {
     pub steps: u64,
     /// Every instruction address executed, for tests that care about the path.
     pub trace: Option<Vec<u64>>,
+    /// Addresses to watch: whenever the instruction at one of them is about to be executed,
+    /// a copy of the registers goes to `seen` (its `pc` says which address it was). A forked
+    /// process inherits both, so a child's `seen` starts with what its parent saw.
+    pub watch: Vec<u64>,
+    pub seen: Vec<Cpu>,
 }
 
 fn sign_extend(v: u64, bits: u32) -> i64 {
@@ -286,6 +291,8 @@ impl Machine {
             mem,
             steps: 0,
             trace: None,
+            watch: Vec::new(),
+            seen: Vec::new(),
         }
     }
 
@@ -329,6 +336,9 @@ impl Machine {
             };
             if let Some(t) = &mut self.trace {
                 t.push(pc);
+            }
+            if self.watch.contains(&pc) {
+                self.seen.push(self.cpu.clone());
             }
             self.steps += 1;
             match self.exec(word, pc) {

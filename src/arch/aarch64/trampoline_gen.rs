@@ -874,10 +874,19 @@ fn emit_forkserver(a: &mut Asm, persistent_data_va: Option<u64>, done: Label) ->
 ///   +4:   counter (u32)
 ///   +8:   save_sp (u64)
 ///   +16:  save_lr (u64)
-///   +24:  save_x0 .. save_x7 (8 x u64)
+///   +24:  save_x0 .. save_x8 (9 x u64)
 const PD_SAVE_SP: u32 = 8;
 const PD_SAVE_LR: u32 = 16;
 const PD_SAVE_ARGS: u32 = 24;
+/// The general-purpose registers a function receives from its caller: x0-x7 hold arguments,
+/// x8 the address a function that returns a large structure writes its result to.
+const SAVED_ARGS: u32 = 9;
+/// Where the wrapper's use of the area ends.
+const PD_END: u32 = PD_SAVE_ARGS + SAVED_ARGS * 8;
+
+// The ELF patcher reserves `PERSISTENT_DATA_SIZE` bytes for the area, whatever the
+// architecture, and puts the hook data right behind it: the layout has to fit.
+const _: () = assert!(PD_END as u64 <= crate::trampoline::PERSISTENT_DATA_SIZE);
 
 /// Generate a persistent mode wrapper for ELF AArch64 binaries.
 ///
@@ -916,14 +925,14 @@ pub fn generate_persistent_wrapper_aarch64(
     let iteration_boundary = a.label();
     let exit_child = a.label();
 
-    // x0-x7 <-> the save area; x9 must hold the address of the persistent data.
+    // x0-x8 <-> the save area; x9 must hold the address of the persistent data.
     let save_args = |a: &mut Asm| {
-        for reg in 0..8u32 {
+        for reg in 0..SAVED_ARGS {
             a.emit(asm::encode_str_imm_base(reg, 9, PD_SAVE_ARGS + reg * 8));
         }
     };
     let load_args = |a: &mut Asm| {
-        for reg in 0..8u32 {
+        for reg in 0..SAVED_ARGS {
             a.emit(asm::encode_ldr_imm(reg, 9, PD_SAVE_ARGS + reg * 8));
         }
     };
@@ -939,8 +948,8 @@ pub fn generate_persistent_wrapper_aarch64(
         a.emit(asm::encode_movz(10, 1));
         a.emit(asm::encode_strb_imm(10, 9, PD_FS_STARTED as u32));
 
-        // The forkserver clobbers the argument registers (system calls, clone's result):
-        // keep them where the child finds them again.
+        // The forkserver clobbers the argument registers (system calls, clone's result)
+        // and x8 (the system call number): keep them where the child finds them again.
         save_args(&mut a);
 
         // Save callee-saved regs to stack
@@ -979,7 +988,7 @@ pub fn generate_persistent_wrapper_aarch64(
     a.emit(asm::encode_ldrb_imm(10, 9, PD_FIRST_PASS as u32));
     a.cbz_w(10, setup_and_run); // not the first pass
 
-    // First pass: first_pass = 0; save SP, LR and the argument registers so that every
+    // First pass: first_pass = 0; save SP, LR, the argument registers and x8 so that every
     // iteration calls the function the way it was called the first time.
     a.emit(asm::encode_strb_imm(31, 9, PD_FIRST_PASS as u32));
     a.emit(asm::encode_add_from_sp(10, 0)); // x10 = sp ("mov x10, sp" would copy xzr)
@@ -1041,7 +1050,7 @@ pub fn generate_persistent_wrapper_aarch64(
     a.adr_va(9, data_va + PREV_LOC_OFFSET)?;
     a.emit(asm::encode_strh_zero(9, 0));
 
-    // Restore SP and LR (x0-x7 are restored in setup_and_run)
+    // Restore SP and LR (x0-x8 are restored in setup_and_run)
     a.adr_va(9, persistent_data_va)?;
     a.emit(asm::encode_ldr_imm(10, 9, PD_SAVE_SP));
     a.emit(asm::encode_add_imm(31, 10, 0)); // sp = x10 ("mov sp, x10" would write xzr)

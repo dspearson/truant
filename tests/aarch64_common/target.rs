@@ -25,6 +25,8 @@ use super::*;
 pub const START: u64 = TEXT_VA;
 /// The function the tests wrap.
 pub const FUNC: u64 = TEXT_VA + 0x28;
+/// Where `f` goes on behind its first instruction, the one a wrapper displaces.
+pub const FUNC_BODY: u64 = FUNC + 4;
 /// Where `f` keeps its call counter.
 pub const COUNTER_VA: u64 = DATA_VA;
 /// Where the log starts; each record is [`RECORD_SIZE`] bytes.
