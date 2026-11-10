@@ -1071,6 +1071,12 @@ fn persistent_window(
 ) -> Result<plan::PersistentWindow> {
     let aarch64 = ctx.architecture() == CpuArchitecture::AArch64;
     let min = if aarch64 { 4 } else { 5 };
+    if aarch64 && !addr.is_multiple_of(4) {
+        anyhow::bail!(
+            "address 0x{addr:x} is not the start of an instruction (AArch64 instructions are \
+             4 bytes long and 4-byte aligned)"
+        );
+    }
     let len = match format {
         BinaryFormat::Elf => {
             let elf = ctx
@@ -1101,6 +1107,15 @@ fn persistent_window(
                 .downcast_ref::<MachOBinaryContext>()
                 .ok_or_else(|| anyhow::anyhow!("expected a Mach-O context"))?;
             if aarch64 {
+                // One instruction is displaced. Nothing further down checks where it is.
+                let text = &macho.inner().text;
+                if addr < text.va || addr - text.va >= text.size {
+                    anyhow::bail!(
+                        "address 0x{addr:x} is not in the __text section (0x{:x}..0x{:x})",
+                        text.va,
+                        text.va.saturating_add(text.size)
+                    );
+                }
                 min
             } else {
                 macho_disasm::extract_displaced_bytes_macho(data, macho.inner(), addr, min)?.1
