@@ -290,6 +290,7 @@ pub fn rewrite_fat(config: &RewriteConfig) -> Result<RewriteResult> {
         persistent_mode: config.persistent_addr.is_some(),
         hooks_applied: 0,
         hook_preload_lib_path: None,
+        hook_plan: None,
     };
     let mut companions = Companions::default();
 
@@ -328,6 +329,14 @@ pub fn rewrite_fat(config: &RewriteConfig) -> Result<RewriteResult> {
         total.blocks_skipped += result.blocks_skipped;
         total.heap_san_intercepted += result.heap_san_intercepted;
         total.hooks_applied += result.hooks_applied;
+        if let Some(plan) = &result.hook_plan {
+            // One plan per slice: the addresses differ between architectures.
+            let all = total.hook_plan.get_or_insert_with(String::new);
+            all.push_str(&format!(
+                "slice {i} (cputype 0x{:08x}):\n{plan}",
+                slice.cpu_type
+            ));
+        }
         if !config.dry_run {
             // Of several slices the last one is reported, as before.
             total.segment_va = result.segment_va;
@@ -587,6 +596,7 @@ mod tests {
             persistent_mode: false,
             hooks_applied: 0,
             hook_preload_lib_path: hook.then(|| named(".hook_preload.dylib")),
+            hook_plan: None,
         }
     }
 

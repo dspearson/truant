@@ -60,7 +60,8 @@ pub struct RewriteConfig {
     pub output: PathBuf,
     /// Whether to include the forkserver loop in the init code.
     pub forkserver: bool,
-    /// Dry run: analyse and report without writing output.
+    /// Dry run: analyse, check the options, resolve the hooks and report, without writing
+    /// anything. With `hooks` set the result carries the hook plan as text.
     pub dry_run: bool,
     /// Enable guard-page heap sanitiser (intercepts malloc/free/calloc/realloc/memalign/aligned_alloc/posix_memalign).
     pub heap_san: bool,
@@ -119,6 +120,9 @@ pub struct RewriteResult {
     pub hooks_applied: usize,
     /// Path to companion hook preload .so (for .so-based hooks).
     pub hook_preload_lib_path: Option<PathBuf>,
+    /// For a dry run with `hooks` set: what the rewrite would do for every hook, as text
+    /// (see [`hooks::describe_hook_plan`]). `None` in every other case.
+    pub hook_plan: Option<String>,
 }
 
 /// Result of a post-rewrite validation run.
@@ -707,22 +711,6 @@ fn rewrite_impl(
         }
     };
 
-    if config.dry_run {
-        return Ok(RewriteResult {
-            blocks_instrumented: blocks.len(),
-            blocks_skipped: 0,
-            segment_va: 0,
-            segment_size: 0,
-            output_path: None,
-            heap_san_intercepted: 0,
-            preload_lib_path: None,
-            sidecar_san_lib_path: None,
-            persistent_mode: config.persistent_addr.is_some(),
-            hooks_applied: 0,
-            hook_preload_lib_path: None,
-        });
-    }
-
     // Mutual exclusivity check
     if config.heap_san && config.sidecar_san {
         return Err(TruantError::InvalidConfig(
@@ -778,6 +766,7 @@ fn rewrite_impl(
     };
 
     // --- Hook resolution (if configured) ---
+    let mut hook_plan = None;
     let resolved_hooks = if let Some(ref hooks_path) = config.hooks {
         let hook_config =
             hooks::parse_hook_config(hooks_path).context("failed to parse hook config")?;
@@ -788,7 +777,7 @@ fn rewrite_impl(
                     .into(),
             ));
         }
-        match binary_format {
+        let resolved = match binary_format {
             BinaryFormat::Elf => {
                 let elf_ctx = ctx
                     .as_any()
@@ -826,7 +815,11 @@ fn rewrite_impl(
                 rh
             }
             BinaryFormat::Fat => unreachable!("fat binaries handled above"),
+        };
+        if config.dry_run {
+            hook_plan = Some(hooks::describe_hook_plan(&hook_config, &resolved));
         }
+        resolved
     } else {
         Vec::new()
     };
@@ -848,6 +841,25 @@ fn rewrite_impl(
     )
     .map_err(|e| TruantError::InvalidConfig(format!("{e:#}")))?
     .blocks;
+
+    // A dry run stops here: the options, the hooks and the patch plan have been checked
+    // like a real rewrite would check them, and nothing has been written.
+    if config.dry_run {
+        return Ok(RewriteResult {
+            blocks_instrumented: blocks.len(),
+            blocks_skipped: 0,
+            segment_va: 0,
+            segment_size: 0,
+            output_path: None,
+            heap_san_intercepted: 0,
+            preload_lib_path: None,
+            sidecar_san_lib_path: None,
+            persistent_mode: config.persistent_addr.is_some(),
+            hooks_applied: 0,
+            hook_preload_lib_path: None,
+            hook_plan,
+        });
+    }
 
     // Create format-specific patcher
     let patcher: Box<dyn traits::Patcher> = match binary_format {
@@ -898,6 +910,7 @@ fn rewrite_impl(
             persistent_mode: config.persistent_addr.is_some(),
             hooks_applied: patch_result.hooks_applied,
             hook_preload_lib_path: None,
+            hook_plan: None,
         };
         *capture = patch_result.data;
         return Ok(result);
@@ -1044,6 +1057,7 @@ fn rewrite_impl(
         persistent_mode: config.persistent_addr.is_some(),
         hooks_applied: patch_result.hooks_applied,
         hook_preload_lib_path,
+        hook_plan: None,
     })
 }
 

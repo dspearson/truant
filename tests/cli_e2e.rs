@@ -88,3 +88,113 @@ fn log_lines_are_plain_text_when_stderr_is_not_a_terminal() {
         );
     }
 }
+
+/// `--dry-run --hooks` resolves the hooks and prints where each one lands. It used to stop
+/// before looking at the hook file at all, so a dry run "passed" with a file full of
+/// mistakes and told the user nothing about the hooks.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_dry_run_with_hooks_prints_the_plan_and_checks_the_hooks() {
+    let dir = test_dir();
+    let bin = compile_bin(
+        dir.path(),
+        "dry",
+        r#"
+__attribute__((noinline)) int twice(int x) { return x * 2 + 1; }
+int main(int argc, char **argv) { (void)argv; return twice(argc + 20); }
+"#,
+    );
+    let twice = find_symbol_va(&bin, "twice").expect("the symbol twice");
+    let out_path = dir.path().join("dry.out");
+
+    // A good hook file: the plan names the hook, its address, its mode and its handler.
+    let hooks = write_hooks(
+        dir.path(),
+        "good",
+        "[[hook]]\ntarget = \"twice\"\nmode = \"pre\"\nshellcode = [0xC3]\n",
+    );
+    let out = truant()
+        .arg(&bin)
+        .arg("-o")
+        .arg(&out_path)
+        .arg("--dry-run")
+        .arg("--hooks")
+        .arg(&hooks)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("dry run:"), "{stdout}");
+    assert!(stdout.contains("hook plan: 1 hook"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("hook[0] twice -> 0x{twice:x}")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("mode: pre"), "{stdout}");
+    assert!(stdout.contains("handler: shellcode, 1 byte"), "{stdout}");
+    assert!(stdout.contains("patch: displaces"), "{stdout}");
+    assert!(!out_path.exists(), "a dry run writes nothing");
+
+    // Without --hooks there is no plan.
+    let out = truant().arg(&bin).arg("--dry-run").output().unwrap();
+    assert!(out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hook plan"));
+
+    // Mistakes in the hook file fail the dry run with the reason, as they fail a rewrite.
+    for (name, text, mentions) in [
+        (
+            "unknown",
+            "[[hook]]\ntarget = \"no_such_function\"\nmode = \"pre\"\nshellcode = [0xC3]\n",
+            "no_such_function",
+        ),
+        (
+            "typo",
+            "[[hook]]\ntarget = \"twice\"\nmode = \"pre\"\nshellcod = [0xC3]\n",
+            "shellcod",
+        ),
+        (
+            "two-replaces",
+            "[[hook]]\ntarget = \"twice\"\nmode = \"replace\"\nshellcode = [0xC3]\n\
+             [[hook]]\ntarget = \"twice\"\nmode = \"replace\"\nshellcode = [0xC3]\n",
+            "replace",
+        ),
+    ] {
+        let hooks = write_hooks(dir.path(), name, text);
+        let out = truant()
+            .arg(&bin)
+            .arg("-o")
+            .arg(&out_path)
+            .arg("--dry-run")
+            .arg("--hooks")
+            .arg(&hooks)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{name}: {stderr}");
+        assert!(stderr.contains(mentions), "{name}: {stderr}");
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("hook plan"),
+            "{name}: no plan for a hook file that is wrong"
+        );
+        assert!(!out_path.exists(), "{name}: a dry run writes nothing");
+    }
+
+    // The other options are checked too: a persistent address that is no code is refused.
+    let out = truant()
+        .arg(&bin)
+        .args(["--dry-run", "--persistent-addr", "0x10"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--persistent-addr"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

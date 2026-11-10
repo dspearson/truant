@@ -66,7 +66,10 @@ fn main() -> Result<()> {
             Arg::new("dry_run")
                 .long("dry-run")
                 .action(ArgAction::SetTrue)
-                .help("Analyse and report without writing output"),
+                .help(
+                    "Analyse, check the options and report without writing output; with \
+                     --hooks, print where every hook lands",
+                ),
         )
         .arg(
             Arg::new("validate")
@@ -334,6 +337,10 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
             "dry run: {} basic blocks detected",
             result.blocks_instrumented
         );
+        // With --hooks: where every hook lands and what its patch displaces.
+        if let Some(plan) = &result.hook_plan {
+            print!("{plan}");
+        }
     } else {
         println!(
             "rewritten: {} ({} blocks instrumented, {} skipped)",

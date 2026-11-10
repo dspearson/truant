@@ -76,6 +76,14 @@ truant /usr/bin/target -o target_hooked --hooks hooks.toml --no-coverage
 ./target_hooked
 ```
 
+To check a hook file without writing anything, add `--dry-run`: the hooks are resolved and
+checked exactly as for a rewrite, and the plan is printed (the address each target resolved
+to, the mode, the handler and the instruction bytes the patch displaces).
+
+```sh
+truant /usr/bin/target --dry-run --hooks hooks.toml
+```
+
 ### Hook by address
 
 ```sh
