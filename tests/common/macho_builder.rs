@@ -113,11 +113,14 @@ pub struct FixupsSpec {
     /// `DYLD_CHAINED_IMPORT` (1), `_ADDEND` (2) or `_ADDEND64` (3).
     pub imports_format: u32,
     pub imports: Vec<FixupImport>,
-    /// `DYLD_CHAINED_PTR_64` (2) or `DYLD_CHAINED_PTR_64_OFFSET` (6).
+    /// The `DYLD_CHAINED_PTR_*` format of the pointers; see [`ptr_format`].
     pub pointer_format: u16,
     /// Index (among the `LC_SEGMENT_64` commands) of the one segment that has fixups, and
-    /// the in-page offset of the first element of its chain.
+    /// the in-page offset of the first element of the chain of its first page.
     pub data_segment: Option<(usize, u16)>,
+    /// The chain start of every page of that segment (`0xFFFF`: a page without fixups), for
+    /// a segment with more than one page; replaces the single start in `data_segment`.
+    pub page_starts: Vec<u16>,
 }
 
 impl Default for FixupsSpec {
@@ -132,8 +135,175 @@ impl Default for FixupsSpec {
             }],
             pointer_format: 2,
             data_segment: None,
+            page_starts: Vec::new(),
         }
     }
+}
+
+/// The pointer formats of chained fixups (`DYLD_CHAINED_PTR_*` in `<mach-o/fixup-chains.h>`)
+/// that hold 64-bit user-space pointers.
+pub mod ptr_format {
+    /// arm64e: the target of a plain rebase is an address. Fixups are 8 bytes apart.
+    pub const ARM64E: u16 = 1;
+    /// The target of a rebase is an address. Fixups are a multiple of 4 bytes apart.
+    pub const PTR_64: u16 = 2;
+    /// Like `PTR_64`, but the target is an offset from the start of the image.
+    pub const PTR_64_OFFSET: u16 = 6;
+    /// arm64e: the target of a plain rebase is an offset from the start of the image.
+    pub const ARM64E_USERLAND: u16 = 9;
+    /// Like `ARM64E_USERLAND`, with 24-bit import ordinals in binds.
+    pub const ARM64E_USERLAND24: u16 = 12;
+
+    /// True for the arm64e formats, whose pointers can be authenticated (signed).
+    pub fn is_arm64e(format: u16) -> bool {
+        matches!(format, ARM64E | ARM64E_USERLAND | ARM64E_USERLAND24)
+    }
+
+    /// Bytes between two fixups per unit of the `next` field, and the width of that field.
+    pub fn stride_and_next_bits(format: u16) -> Option<(u64, u32)> {
+        match format {
+            PTR_64 | PTR_64_OFFSET => Some((4, 12)),
+            ARM64E | ARM64E_USERLAND | ARM64E_USERLAND24 => Some((8, 11)),
+            _ => None,
+        }
+    }
+}
+
+/// One 8-byte slot of a data segment in a file with chained fixups, for [`encode_chain`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// Not a fixup: these bytes, which dyld leaves alone.
+    Raw(u64),
+    /// A rebase: a pointer to `target`, an address in the image as linked.
+    Rebase(u64),
+    /// A rebase whose pointer gets this value in its top byte (`high8`).
+    TaggedRebase(u64, u8),
+    /// An authenticated rebase (arm64e formats only): a signed pointer to `target`.
+    AuthRebase {
+        target: u64,
+        diversity: u16,
+        addr_div: bool,
+        key: u8,
+    },
+    /// A bind: a pointer to the import with this ordinal, plus `addend`.
+    Bind { ordinal: u32, addend: u32 },
+    /// An authenticated bind (arm64e formats only).
+    AuthBind {
+        ordinal: u32,
+        diversity: u16,
+        addr_div: bool,
+        key: u8,
+    },
+}
+
+/// The in-page offset of the first fixup among `slots` (consecutive 8-byte slots from the
+/// start of a page), as it goes into `page_start`: `0xFFFF` if none of them is a fixup.
+pub fn chain_start(slots: &[Slot]) -> u16 {
+    slots
+        .iter()
+        .position(|s| !matches!(s, Slot::Raw(_)))
+        .map_or(0xFFFF, |i| (i * 8) as u16)
+}
+
+/// The bytes of `slots`, consecutive 8-byte slots of one page, as one fixup chain in the
+/// pointer format `format`: every fixup carries the distance to the next one, the last a
+/// zero. `base` is the address of the start of the image (its `__TEXT` segment).
+pub fn encode_chain(format: u16, base: u64, slots: &[Slot]) -> Vec<u8> {
+    let (stride, next_bits) = ptr_format::stride_and_next_bits(format)
+        .unwrap_or_else(|| panic!("the builder cannot encode pointer format {format}"));
+    let arm64e = ptr_format::is_arm64e(format);
+    let relative = matches!(
+        format,
+        ptr_format::PTR_64_OFFSET | ptr_format::ARM64E_USERLAND | ptr_format::ARM64E_USERLAND24
+    );
+    let field = |value: u64, bits: u32, what: &str| -> u64 {
+        assert!(
+            value >> bits == 0,
+            "{what} 0x{value:x} needs more than {bits} bits"
+        );
+        value
+    };
+    let auth_bits = |diversity: u16, addr_div: bool, key: u8| -> u64 {
+        (u64::from(diversity) << 32)
+            | (u64::from(addr_div) << 48)
+            | (field(u64::from(key), 2, "key") << 49)
+    };
+
+    let mut out = Vec::with_capacity(slots.len() * 8);
+    for (i, slot) in slots.iter().enumerate() {
+        // Distance to the next fixup, in strides.
+        let next = slots[i + 1..]
+            .iter()
+            .position(|s| !matches!(s, Slot::Raw(_)))
+            .map_or(0, |d| (d as u64 + 1) * 8 / stride);
+        let link = field(next, next_bits, "next") << 51;
+        let rebase = |target: u64, high8: u8| -> u64 {
+            let (bits, shift) = if arm64e { (43, 43) } else { (36, 36) };
+            let target = if relative {
+                target.checked_sub(base).expect("target below the image")
+            } else {
+                target
+            };
+            field(target, bits, "rebase target") | (u64::from(high8) << shift) | link
+        };
+        let word = match *slot {
+            Slot::Raw(value) => value,
+            Slot::Rebase(target) => rebase(target, 0),
+            Slot::TaggedRebase(target, high8) => rebase(target, high8),
+            Slot::AuthRebase {
+                target,
+                diversity,
+                addr_div,
+                key,
+            } => {
+                assert!(arm64e, "only arm64e formats have authenticated rebases");
+                // Always an offset from the start of the image, 32 bits wide.
+                let offset = target.checked_sub(base).expect("target below the image");
+                field(offset, 32, "authenticated rebase target")
+                    | auth_bits(diversity, addr_div, key)
+                    | link
+                    | (1 << 63)
+            }
+            Slot::Bind { ordinal, addend } => {
+                if arm64e {
+                    let bits = if format == ptr_format::ARM64E_USERLAND24 {
+                        24
+                    } else {
+                        16
+                    };
+                    field(u64::from(ordinal), bits, "bind ordinal")
+                        | (field(u64::from(addend), 19, "bind addend") << 32)
+                        | link
+                        | (1 << 62)
+                } else {
+                    field(u64::from(ordinal), 24, "bind ordinal")
+                        | (field(u64::from(addend), 8, "bind addend") << 24)
+                        | link
+                        | (1 << 63)
+                }
+            }
+            Slot::AuthBind {
+                ordinal,
+                diversity,
+                addr_div,
+                key,
+            } => {
+                assert!(arm64e, "only arm64e formats have authenticated binds");
+                let bits = if format == ptr_format::ARM64E_USERLAND24 {
+                    24
+                } else {
+                    16
+                };
+                field(u64::from(ordinal), bits, "bind ordinal")
+                    | auth_bits(diversity, addr_div, key)
+                    | link
+                    | (1 << 62)
+                    | (1 << 63)
+            }
+        };
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out
 }
 
 /// A section placed in the `__DATA` segment.
@@ -454,6 +624,42 @@ impl MachoBuilder {
         self.page as usize
     }
 
+    /// The segment commands of the order, in order.
+    fn segment_lcs(&self) -> impl Iterator<Item = &Lc> {
+        self.order
+            .iter()
+            .filter(|l| matches!(l, Lc::PageZero | Lc::Text | Lc::Data | Lc::LinkEdit))
+    }
+
+    /// The contents of the `__data` section a file gets when none is given: 16 bytes of
+    /// filler. When the fixups are said to start in it (`fixups.data_segment`), the slots
+    /// from that start on are rebases to the start of `__text`, so that the chain is one
+    /// dyld can walk.
+    fn default_data(&self, text_off: usize) -> Vec<u8> {
+        const FILLER: u64 = 0x5A5A_5A5A_5A5A_5A5A;
+        let format = self.fixups.pointer_format;
+        let chain_from = match self.fixups.data_segment {
+            Some((seg, start))
+                if self.segment_lcs().nth(seg) == Some(&Lc::Data)
+                    && self.fixups.page_starts.is_empty()
+                    && ptr_format::stride_and_next_bits(format).is_some() =>
+            {
+                Some(usize::from(start))
+            }
+            _ => None,
+        };
+        let target = Slot::Rebase(self.base + text_off as u64);
+        let slots = match chain_from {
+            Some(0) => [target, target],
+            Some(8) => [Slot::Raw(FILLER), target],
+            _ => [Slot::Raw(FILLER), Slot::Raw(FILLER)],
+        };
+        match chain_from {
+            Some(_) => encode_chain(format, self.base, &slots),
+            None => vec![0x5A; 0x10],
+        }
+    }
+
     /// Sizes that do not depend on the contents of the load commands.
     fn layout(&self) -> Layout {
         let lc_total: usize = self
@@ -470,7 +676,7 @@ impl MachoBuilder {
                     name: "__data".into(),
                     segname: "__DATA".into(),
                     flags: 0,
-                    content: vec![0x5A; 0x10],
+                    content: self.default_data(text_off),
                 }]
             } else {
                 self.data_sections.clone()
@@ -579,7 +785,7 @@ impl MachoBuilder {
             blobs.push(("function_variant_fixups", vec![0x28; 16]));
         }
         if has(&Lc::ChainedFixups) {
-            blobs.push(("chained_fixups", self.chained_fixups_blob()));
+            blobs.push(("chained_fixups", self.chained_fixups_blob_in(layout)));
         }
         if has(&Lc::CodeSignature) {
             blobs.push(("code_signature", vec![0xCC; self.codesig_size]));
@@ -589,6 +795,10 @@ impl MachoBuilder {
 
     /// A chained-fixups blob for the segment list of this builder.
     pub fn chained_fixups_blob(&self) -> Vec<u8> {
+        self.chained_fixups_blob_in(&self.layout())
+    }
+
+    fn chained_fixups_blob_in(&self, layout: &Layout) -> Vec<u8> {
         let spec = &self.fixups;
         let nseg = self.segments();
         let starts_offset = 32usize;
@@ -598,14 +808,28 @@ impl MachoBuilder {
         let header_len = align(4 + 4 * nseg, 8);
         let mut pool = Vec::new();
         if let Some((seg, page_start)) = spec.data_segment {
+            let page_starts = if spec.page_starts.is_empty() {
+                vec![page_start]
+            } else {
+                spec.page_starts.clone()
+            };
+            // dyld finds the pages of the segment through this: its distance from the start
+            // of the image (the header, at the start of __TEXT).
+            let segment_offset = match self.segment_lcs().nth(seg) {
+                Some(Lc::Data) => layout.data_off,
+                Some(Lc::LinkEdit) => layout.linkedit_off,
+                _ => 0,
+            };
             seg_offsets[seg] = (header_len + pool.len()) as u32;
-            put_u32(&mut pool, 24); // size
+            put_u32(&mut pool, (22 + 2 * page_starts.len()) as u32); // size
             pool.extend_from_slice(&(self.page as u16).to_le_bytes());
             pool.extend_from_slice(&spec.pointer_format.to_le_bytes());
-            put_u64(&mut pool, 0); // segment_offset (filled in by nobody; unused here)
+            put_u64(&mut pool, segment_offset as u64);
             put_u32(&mut pool, 0); // max_valid_pointer
-            pool.extend_from_slice(&1u16.to_le_bytes()); // page_count
-            pool.extend_from_slice(&page_start.to_le_bytes());
+            pool.extend_from_slice(&(page_starts.len() as u16).to_le_bytes()); // page_count
+            for start in &page_starts {
+                pool.extend_from_slice(&start.to_le_bytes());
+            }
         }
         let mut starts = Vec::new();
         put_u32(&mut starts, nseg as u32);
@@ -1315,6 +1539,246 @@ pub fn parse_chained_fixups(d: &[u8], off: usize, size: usize) -> Result<ParsedF
         imports,
         pointer_formats,
     })
+}
+
+/// What a fixup of a chain makes of its slot when dyld applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixupTarget {
+    /// A rebase: a pointer to this address of the image as linked (dyld adds the slide).
+    /// A `high8` of the fixup is in its top byte.
+    Rebase(u64),
+    /// An authenticated rebase (arm64e): a pointer to `va`, signed as the other fields say.
+    AuthRebase {
+        va: u64,
+        diversity: u16,
+        addr_div: bool,
+        key: u8,
+    },
+    /// A bind: the address of the import with this ordinal, plus `addend`.
+    Bind { ordinal: u32, addend: u32 },
+    /// An authenticated bind (arm64e).
+    AuthBind {
+        ordinal: u32,
+        diversity: u16,
+        addr_div: bool,
+        key: u8,
+    },
+}
+
+/// One fixup found by walking the chains of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainedFixup {
+    /// Address of the 8-byte slot in the image as linked, and where it is in the file.
+    pub va: u64,
+    pub file_off: usize,
+    /// The slot as stored.
+    pub raw: u64,
+    pub target: FixupTarget,
+}
+
+/// The per-segment record (`dyld_chained_starts_in_segment`) of segment `index` in the
+/// chained-fixups blob `blob`, or `None` if the segment has no fixups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentStarts {
+    pub size: u32,
+    pub page_size: u16,
+    pub pointer_format: u16,
+    pub segment_offset: u64,
+    pub max_valid_pointer: u32,
+    pub page_starts: Vec<u16>,
+}
+
+fn get_u16(d: &[u8], off: usize) -> Result<u16, String> {
+    off.checked_add(2)
+        .and_then(|end| d.get(off..end))
+        .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| format!("offset {off} is outside the {}-byte fixups blob", d.len()))
+}
+
+fn get_u32(d: &[u8], off: usize) -> Result<u32, String> {
+    off.checked_add(4)
+        .and_then(|end| d.get(off..end))
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| format!("offset {off} is outside the {}-byte fixups blob", d.len()))
+}
+
+fn get_u64(d: &[u8], off: usize) -> Result<u64, String> {
+    off.checked_add(8)
+        .and_then(|end| d.get(off..end))
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| format!("offset {off} is outside the {} bytes", d.len()))
+}
+
+/// The per-segment records of a chained-fixups blob, one entry per segment the blob
+/// describes (`None`: no fixups in that segment).
+pub fn chained_segment_starts(blob: &[u8]) -> Result<Vec<Option<SegmentStarts>>, String> {
+    let starts = get_u32(blob, 4)? as usize;
+    let seg_count = get_u32(blob, starts)? as usize;
+    let mut out = Vec::new();
+    for i in 0..seg_count {
+        let rel = get_u32(blob, starts + 4 + i * 4)? as usize;
+        if rel == 0 {
+            out.push(None);
+            continue;
+        }
+        let at = starts + rel;
+        let page_count = usize::from(get_u16(blob, at + 20)?);
+        let mut page_starts = Vec::with_capacity(page_count);
+        for page in 0..page_count {
+            page_starts.push(get_u16(blob, at + 22 + page * 2)?);
+        }
+        out.push(Some(SegmentStarts {
+            size: get_u32(blob, at)?,
+            page_size: get_u16(blob, at + 4)?,
+            pointer_format: get_u16(blob, at + 6)?,
+            segment_offset: get_u64(blob, at + 8)?,
+            max_valid_pointer: get_u32(blob, at + 16)?,
+            page_starts,
+        }));
+    }
+    Ok(out)
+}
+
+/// What the fixup `raw` of pointer format `format` resolves to, and the distance in bytes
+/// to the next fixup of its chain (0: it is the last).
+fn decode_fixup(raw: u64, format: u16, image_base: u64) -> Result<(FixupTarget, u64), String> {
+    let (stride, next_bits) = ptr_format::stride_and_next_bits(format)
+        .ok_or_else(|| format!("pointer format {format} is not one the inspector reads"))?;
+    let next = ((raw >> 51) & ((1 << next_bits) - 1)) * stride;
+    let bits = |shift: u32, width: u32| (raw >> shift) & ((1u64 << width) - 1);
+    let relative = matches!(
+        format,
+        ptr_format::PTR_64_OFFSET | ptr_format::ARM64E_USERLAND | ptr_format::ARM64E_USERLAND24
+    );
+    // dyld: the unpacked target (high8 in the top byte) plus the slide, or plus the address
+    // of the header for the formats that store an offset.
+    let rebase = |target: u64, high8: u64| -> u64 {
+        let unpacked = target | (high8 << 56);
+        if relative {
+            image_base.wrapping_add(unpacked)
+        } else {
+            unpacked
+        }
+    };
+    let target = if ptr_format::is_arm64e(format) {
+        let (auth, bind) = (bits(63, 1) == 1, bits(62, 1) == 1);
+        let ordinal_bits = if format == ptr_format::ARM64E_USERLAND24 {
+            24
+        } else {
+            16
+        };
+        let (diversity, addr_div, key) = (bits(32, 16) as u16, bits(48, 1) == 1, bits(49, 2) as u8);
+        match (auth, bind) {
+            (false, false) => FixupTarget::Rebase(rebase(bits(0, 43), bits(43, 8))),
+            (false, true) => FixupTarget::Bind {
+                ordinal: bits(0, ordinal_bits) as u32,
+                addend: bits(32, 19) as u32,
+            },
+            // An authenticated rebase is an offset from the header in every arm64e format.
+            (true, false) => FixupTarget::AuthRebase {
+                va: image_base.wrapping_add(bits(0, 32)),
+                diversity,
+                addr_div,
+                key,
+            },
+            (true, true) => FixupTarget::AuthBind {
+                ordinal: bits(0, ordinal_bits) as u32,
+                diversity,
+                addr_div,
+                key,
+            },
+        }
+    } else if bits(63, 1) == 1 {
+        FixupTarget::Bind {
+            ordinal: bits(0, 24) as u32,
+            addend: bits(24, 8) as u32,
+        }
+    } else {
+        FixupTarget::Rebase(rebase(bits(0, 36), bits(36, 8)))
+    };
+    Ok((target, next))
+}
+
+/// Walk every fixup chain of a file the way dyld does: for each segment the blob has a
+/// record for, for each of its pages, from the page's start along the `next` fields. The
+/// pages are found through the record's `segment_offset`, as dyld finds them. Fails on
+/// anything dyld could not follow (a chain that leaves its page or the file, a pointer
+/// format it does not know).
+pub fn walk_chained_fixups(d: &[u8]) -> Result<Vec<ChainedFixup>, String> {
+    let p = Parsed::parse(d)?;
+    let Some((off, size)) = p.linkedit_data(d, lc::DYLD_CHAINED_FIXUPS) else {
+        return Ok(Vec::new());
+    };
+    let blob = off
+        .checked_add(size)
+        .and_then(|end| d.get(off..end))
+        .ok_or("the fixups blob is outside the file")?;
+    let image_base = p.segment("__TEXT").ok_or("no __TEXT segment")?.vmaddr;
+
+    let mut out = Vec::new();
+    for (index, starts) in chained_segment_starts(blob)?.into_iter().enumerate() {
+        let Some(starts) = starts else { continue };
+        let page_size = u64::from(starts.page_size);
+        for (page, &start) in starts.page_starts.iter().enumerate() {
+            if start == 0xFFFF {
+                continue;
+            }
+            if u64::from(start) >= page_size {
+                return Err(format!(
+                    "segment #{index}: page {page} starts its chain at 0x{start:x}, outside the page"
+                ));
+            }
+            let page_va = image_base
+                .wrapping_add(starts.segment_offset)
+                .wrapping_add(page as u64 * page_size);
+            let mut at = u64::from(start);
+            loop {
+                if at + 8 > page_size {
+                    return Err(format!(
+                        "segment #{index}: the chain of page {page} leaves the page at 0x{at:x}"
+                    ));
+                }
+                let va = page_va.wrapping_add(at);
+                // The slot has to be in the file: in a segment, within its file contents.
+                let file_off = p
+                    .segments
+                    .iter()
+                    .find(|s| {
+                        va >= s.vmaddr
+                            && (va - s.vmaddr)
+                                .checked_add(8)
+                                .is_some_and(|end| end <= s.filesize)
+                    })
+                    .map(|s| s.fileoff.saturating_add(va - s.vmaddr) as usize)
+                    .ok_or_else(|| {
+                        format!(
+                            "segment #{index}: the fixup at 0x{va:x} is not in the file contents of any segment"
+                        )
+                    })?;
+                let raw = get_u64(d, file_off)?;
+                let (target, next) = decode_fixup(raw, starts.pointer_format, image_base)
+                    .map_err(|e| format!("segment #{index}: {e}"))?;
+                out.push(ChainedFixup {
+                    va,
+                    file_off,
+                    raw,
+                    target,
+                });
+                if next == 0 {
+                    break;
+                }
+                // A pointer is 8 bytes; dyld overwrites all of them when it applies a
+                // fixup, so a second fixup inside them is lost.
+                if next < 8 {
+                    return Err(format!(
+                        "segment #{index}: the fixup at 0x{va:x} overlaps the next one, {next} bytes on"
+                    ));
+                }
+                at += next;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The invariants a loader relies on, checked on a (rewritten) file. Returns every

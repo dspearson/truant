@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use crate::disasm::BasicBlock;
 use crate::hook_trampoline::TargetAbi;
 use crate::hooks::ResolvedHook;
-use crate::macho::MachOContext;
+use crate::macho::{InitEntryEncoding, MachOContext, ModInitFuncInfo};
 use crate::macho_trampoline;
 use crate::patcher::{InstrumentationOptions, PatchResult};
 use crate::traits::{BinaryContext, Patcher, TrampolineGenerator};
@@ -445,6 +445,39 @@ fn compute_layout(
     })
 }
 
+/// The `__mod_init_func` section of a dylib whose first entry `redirect_dylib_entry` points
+/// at the init code: the section, when it has an entry.
+fn redirected_init_section(ctx: &MachOContext) -> Option<&ModInitFuncInfo> {
+    ctx.mod_init_func_section
+        .as_ref()
+        .filter(|section| section.section_size >= 8)
+}
+
+/// The error for a first entry of `__mod_init_func` that cannot be pointed at the init code.
+fn unredirectable_init_entry(section: &ModInitFuncInfo, why: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "cannot hook the init code into __mod_init_func: its first entry (at 0x{:x}) cannot be \
+         redirected: {why}",
+        section.section_va
+    )
+}
+
+/// The initialiser that the init code of a dylib hands over to when it is done: the address
+/// of the one whose entry in the init section is redirected to the init code.
+///
+/// In a file with chained fixups that entry is a fixup, which the parser has decoded. If it
+/// is not a rebase the parser can read (it binds an imported function, no fixup chain
+/// reaches it, the pointer format is unknown), there is no address to hand over to and no
+/// correct way to point the entry at the init code: the rewrite is refused.
+fn original_initialiser(ctx: &MachOContext) -> Result<Option<u64>> {
+    if let Some(section) = redirected_init_section(ctx)
+        && let InitEntryEncoding::Unsupported(why) = &section.first_entry
+    {
+        return Err(unredirectable_init_entry(section, why));
+    }
+    Ok(ctx.mod_init_func_pointers.first().copied())
+}
+
 /// Generate init code and coverage trampolines.
 /// Returns (init_code, trampolines, blocks_skipped, current_va).
 fn generate_init_and_trampolines<'a>(
@@ -465,7 +498,7 @@ fn generate_init_and_trampolines<'a>(
     }
 
     let init_code = if ctx.is_dylib {
-        let chain_to = ctx.mod_init_func_pointers.first().copied();
+        let chain_to = original_initialiser(ctx)?;
         if layout.is_arm64 {
             macho_trampoline::generate_macho_dylib_init_aarch64(
                 layout.init_va,
@@ -2336,18 +2369,45 @@ fn build_chained_fixups_with_shmat(
 
 /// Redirect dylib entry to our init code.
 ///
-/// Strategy: If __mod_init_func exists and has pointers, overwrite the first
-/// 8-byte pointer. If __init_offsets exists, overwrite the first 4-byte offset.
+/// Strategy: If __mod_init_func exists and has pointers, make its first entry point at the
+/// init code. If __init_offsets exists, overwrite the first 4-byte offset.
 /// Our init chains to the original via JMP/BR.
 /// If neither exists, do nothing here — the caller will add LC_ROUTINES_64.
+///
+/// An entry of __mod_init_func is an address, unless the file has chained fixups: then it is
+/// a rebase, which is rewritten as one (`retarget_chained_rebase`). Writing an address over
+/// it would end the fixup chain of its page there, and in the pointer formats that store an
+/// offset dyld would make something else of it.
 fn redirect_dylib_entry(data: &mut [u8], ctx: &MachOContext, init_va: u64) -> Result<()> {
-    // Prefer __mod_init_func (64-bit absolute pointers)
-    if let Some(ref mod_init) = ctx.mod_init_func_section
-        && mod_init.section_size >= 8
-    {
+    // Prefer __mod_init_func (64-bit pointers)
+    if let Some(mod_init) = redirected_init_section(ctx) {
         let off = mod_init.section_offset as usize;
         if off + 8 <= data.len() {
-            data[off..off + 8].copy_from_slice(&init_va.to_le_bytes());
+            let entry = match &mod_init.first_entry {
+                InitEntryEncoding::Plain => init_va,
+                InitEntryEncoding::ChainedRebase { pointer_format } => {
+                    let raw = u64::from_le_bytes(
+                        data[off..off + 8].try_into().expect("slice is 8 bytes"),
+                    );
+                    crate::macho::retarget_chained_rebase(
+                        raw,
+                        *pointer_format,
+                        init_va,
+                        ctx.text_segment_vmaddr,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "cannot point the first entry of __mod_init_func (at 0x{:x}) at the \
+                             init code (0x{init_va:x})",
+                            mod_init.section_va
+                        )
+                    })?
+                }
+                InitEntryEncoding::Unsupported(why) => {
+                    return Err(unredirectable_init_entry(mod_init, why));
+                }
+            };
+            data[off..off + 8].copy_from_slice(&entry.to_le_bytes());
             tracing::info!(
                 "patched __mod_init_func[0] to 0x{:x} (chains to original)",
                 init_va,
