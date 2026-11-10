@@ -22,6 +22,7 @@ const CANARY: &str = include_str!("fixtures/sanitiser_canary.c");
 const QUARANTINE: &str = include_str!("fixtures/sanitiser_win_quarantine.c");
 const FOREIGN: &str = include_str!("fixtures/sanitiser_win_foreign.c");
 const NOGUARD: &str = include_str!("fixtures/sanitiser_win_noguard.c");
+const IAT: &str = include_str!("fixtures/sanitiser_win_iat.c");
 
 /// Calls the Windows DLL does not have.
 const NO_ALIGNED: [&str; 3] = ["-DNO_MEMALIGN", "-DNO_ALIGNED_ALLOC", "-DNO_POSIX_MEMALIGN"];
@@ -39,6 +40,13 @@ impl WindowsFixture {
     /// Build the DLL and compile `fixture` (with `defines` as extra `-D` options) into
     /// `prog.exe`. Returns None when mingw or wine is missing.
     fn build(fixture: &str, defines: &[&str]) -> Option<Self> {
+        Self::build_with(fixture, defines, true)
+    }
+
+    /// Like `build`, with the compiler options in `flags`. With `prelude` false the fixture
+    /// is an ordinary program: malloc, free, calloc and realloc are the C runtime's imports,
+    /// which the DLL has to take over, rather than calls to the DLL.
+    fn build_with(fixture: &str, flags: &[&str], prelude: bool) -> Option<Self> {
         if !require_tools(&["x86_64-w64-mingw32-gcc", "wine64"]) {
             return None;
         }
@@ -50,17 +58,15 @@ impl WindowsFixture {
 
         std::fs::write(dir.path().join("prelude.h"), PRELUDE).unwrap();
         std::fs::write(dir.path().join("fixture.c"), fixture).unwrap();
-        let out = Command::new("x86_64-w64-mingw32-gcc")
-            .current_dir(dir.path())
-            .args([
-                "-O1",
-                "-Wall",
-                "-D__USE_MINGW_ANSI_STDIO=1",
-                "-include",
-                "prelude.h",
-            ])
+        let mut cc = Command::new("x86_64-w64-mingw32-gcc");
+        cc.current_dir(dir.path())
+            .args(["-O1", "-Wall", "-D__USE_MINGW_ANSI_STDIO=1"]);
+        if prelude {
+            cc.args(["-include", "prelude.h"]);
+        }
+        let out = cc
             .arg(format!("-DTRUANT_DLL=\"{dll_name}\""))
-            .args(defines)
+            .args(flags)
             .args(["-o", "prog.exe", "fixture.c"])
             .output()
             .expect("mingw gcc should start");
@@ -74,6 +80,14 @@ impl WindowsFixture {
 
     fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// Does `prog.exe` import from the DLL `name`? (The import table holds the names as
+    /// plain ASCII.)
+    fn imports_from(&self, name: &str) -> bool {
+        let exe = std::fs::read(self.path().join("prog.exe")).unwrap();
+        exe.windows(name.len())
+            .any(|w| w.eq_ignore_ascii_case(name.as_bytes()))
     }
 
     /// Run `wine64 args...` in the directory with `env` added to the environment. A crash
@@ -319,5 +333,152 @@ fn windows_quarantine_is_bounded() {
             &[("TRUANT_HEAP_SAN_QUARANTINE_ENTRIES", "0")]
         ),
         "-----"
+    );
+}
+
+/// Run the program of `sanitiser_win_iat.c`, which makes a 16-byte block the way `how` says
+/// and writes one byte past it, and require the DLL to have stopped it.
+fn assert_overflow_is_caught(fixture: &WindowsFixture, how: &str) {
+    let got = fixture.run_with(&[how], &[]);
+    let stdout = String::from_utf8_lossy(&got.stdout);
+    assert!(
+        got.code == Some(CRASHED) && !stdout.contains("SURVIVED"),
+        "the DLL did not take over {how}: {}",
+        got.describe()
+    );
+}
+
+/// The DLL takes over the allocator of a program by patching its import table. A program
+/// built by MinGW for msvcrt.dll (the default) imports malloc, calloc and realloc from there.
+#[test]
+fn windows_takes_over_the_allocator_imported_from_msvcrt() {
+    let Some(fixture) = WindowsFixture::build_with(IAT, &[], false) else {
+        return;
+    };
+    assert!(
+        fixture.imports_from("msvcrt.dll"),
+        "not built for msvcrt.dll"
+    );
+    for how in ["malloc", "calloc", "realloc"] {
+        assert_overflow_is_caught(&fixture, how);
+    }
+}
+
+/// Can this MinGW build programs for the Universal CRT (`-mcrtdll=ucrt`)? Old ones cannot.
+fn mingw_builds_for_ucrt() -> bool {
+    if !require_tools(&["x86_64-w64-mingw32-gcc", "wine64"]) {
+        return false;
+    }
+    let dir = test_dir();
+    std::fs::write(dir.path().join("t.c"), "int main(void) { return 0; }\n").unwrap();
+    let ok = Command::new("x86_64-w64-mingw32-gcc")
+        .current_dir(dir.path())
+        .args(["-mcrtdll=ucrt", "-o", "t.exe", "t.c"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        eprintln!("SKIP: this MinGW cannot build for the Universal CRT (-mcrtdll=ucrt)");
+    }
+    ok
+}
+
+/// A program built for the Universal CRT (Visual C++ 2015 and later; MinGW with
+/// `-mcrtdll=ucrt`) imports malloc, calloc and realloc from api-ms-win-crt-heap-l1-1-0.dll and
+/// never names ucrtbase.dll. The DLL used to find the C runtime by the first two letters of
+/// the name of the imported DLL ("uc" or "ms") and so left such a program alone.
+#[test]
+fn windows_takes_over_the_allocator_imported_from_the_universal_crt() {
+    if !mingw_builds_for_ucrt() {
+        return;
+    }
+    let Some(fixture) = WindowsFixture::build_with(IAT, &["-mcrtdll=ucrt"], false) else {
+        return;
+    };
+    assert!(
+        fixture.imports_from("api-ms-win-crt-heap-l1-1-0.dll"),
+        "not built for the Universal CRT"
+    );
+    for how in ["malloc", "calloc", "realloc"] {
+        assert_overflow_is_caught(&fixture, how);
+    }
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> usize {
+    u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()) as usize
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> usize {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+}
+
+/// Where in the file the byte at relative virtual address `rva` of the PE image `exe` is.
+fn rva_to_offset(exe: &[u8], rva: usize) -> usize {
+    let pe = u32_at(exe, 0x3c);
+    let sections = pe + 24 + u16_at(exe, pe + 20);
+    (0..u16_at(exe, pe + 6))
+        .map(|i| sections + i * 40)
+        .find(|s| {
+            let start = u32_at(exe, s + 12);
+            rva >= start && rva < start + u32_at(exe, s + 8).max(u32_at(exe, s + 16))
+        })
+        .map(|s| u32_at(exe, s + 20) + rva - u32_at(exe, s + 12))
+        .unwrap_or_else(|| panic!("relative virtual address {rva:#x} is in no section"))
+}
+
+/// Clear the table of names (`OriginalFirstThunk`) in the import descriptors of the DLLs
+/// whose name starts with `prefix`, and return how many there were.
+fn clear_import_name_tables(exe: &mut [u8], prefix: &str) -> usize {
+    let pe = u32_at(exe, 0x3c);
+    let optional = pe + 24;
+    // The import table is the second of the data directories.
+    let directories = optional
+        + if u16_at(exe, optional) == 0x20b {
+            112
+        } else {
+            96
+        };
+    let mut descriptor = rva_to_offset(exe, u32_at(exe, directories + 8));
+    let mut found = Vec::new();
+    while u32_at(exe, descriptor + 12) != 0 {
+        let name_at = rva_to_offset(exe, u32_at(exe, descriptor + 12));
+        let name: Vec<u8> = exe[name_at..]
+            .iter()
+            .copied()
+            .take_while(|&c| c != 0)
+            .collect();
+        if String::from_utf8_lossy(&name)
+            .to_ascii_lowercase()
+            .starts_with(prefix)
+        {
+            found.push(descriptor);
+        }
+        descriptor += 20;
+    }
+    for &at in &found {
+        exe[at..at + 4].fill(0);
+    }
+    found.len()
+}
+
+/// Some linkers write programs whose import table has no table of names (the loader reads
+/// the names from the address table instead). The DLL cannot tell the functions apart there;
+/// it used to read the table from the start of the file and fault while it loaded. It leaves
+/// such an import alone now: the program runs, unchecked.
+#[test]
+fn windows_leaves_an_import_table_without_names_alone() {
+    let Some(fixture) = WindowsFixture::build_with(IAT, &[], false) else {
+        return;
+    };
+    let path = fixture.path().join("prog.exe");
+    let mut exe = std::fs::read(&path).unwrap();
+    assert_eq!(clear_import_name_tables(&mut exe, "msvcrt"), 1);
+    std::fs::write(&path, exe).unwrap();
+
+    let got = fixture.run_with(&["malloc"], &[]);
+    assert!(
+        got.code == Some(0) && String::from_utf8_lossy(&got.stdout).contains("SURVIVED"),
+        "{}",
+        got.describe()
     );
 }

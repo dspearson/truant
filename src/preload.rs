@@ -846,10 +846,6 @@ void *truant_valloc(size_t size) {
     return guard_alloc(size, PAGE_SIZE);
 }
 
-void *truant_memalign(size_t alignment, size_t size) {
-    return guard_alloc(size, alignment);
-}
-
 /* An alignment that is a power of two. guard_alloc masks the address with alignment - 1,
  * which for any other number puts the pointer, and the header in front of it, outside the
  * mapping. */
@@ -1279,20 +1275,26 @@ static void release(struct heap_meta *meta) {
     quarantine_add(base, total);
 }
 
-/* Original CRT function pointers */
+/* The C runtime's own malloc, free, calloc and realloc: what a block that is not ours is handed
+ * back to. patch_crt_imports takes them from the program's import table (the runtime the
+ * program really uses); resolve_crt fills in what the program did not import. */
 static void *(*orig_malloc)(size_t) = NULL;
 static void  (*orig_free)(void *) = NULL;
 static void *(*orig_calloc)(size_t, size_t) = NULL;
 static void *(*orig_realloc)(void *, size_t) = NULL;
 
 static void resolve_crt(void) {
-    HMODULE ucrt = GetModuleHandleA("ucrtbase.dll");
-    if (!ucrt) ucrt = GetModuleHandleA("msvcrt.dll");
-    if (!ucrt) return;
-    orig_malloc  = (void *(*)(size_t))GetProcAddress(ucrt, "malloc");
-    orig_free    = (void (*)(void *))GetProcAddress(ucrt, "free");
-    orig_calloc  = (void *(*)(size_t, size_t))GetProcAddress(ucrt, "calloc");
-    orig_realloc = (void *(*)(void *, size_t))GetProcAddress(ucrt, "realloc");
+    HMODULE crt = GetModuleHandleA("ucrtbase.dll");
+    if (!crt) crt = GetModuleHandleA("msvcrt.dll");
+    if (!crt) return;
+    if (!orig_malloc)
+        orig_malloc = (void *(*)(size_t))(void *)GetProcAddress(crt, "malloc");
+    if (!orig_free)
+        orig_free = (void (*)(void *))(void *)GetProcAddress(crt, "free");
+    if (!orig_calloc)
+        orig_calloc = (void *(*)(size_t, size_t))(void *)GetProcAddress(crt, "calloc");
+    if (!orig_realloc)
+        orig_realloc = (void *(*)(void *, size_t))(void *)GetProcAddress(crt, "realloc");
 }
 
 /* Exported functions — override CRT allocator */
@@ -1348,63 +1350,95 @@ __declspec(dllexport) void *truant_realloc(void *ptr, size_t new_size) {
 /* Dummy export for IAT import injection */
 __declspec(dllexport) void truant_heap_san_init(void) {}
 
+/* ---- Taking over the allocator of the program ----
+ * A program gets malloc, free, calloc and realloc from the C runtime DLL it imports them from:
+ *   msvcrt.dll, msvcr70.dll .. msvcr120.dll and their debug builds: Visual C++ 2002 to 2013,
+ *       and MinGW by default
+ *   ucrtbase.dll, ucrtbased.dll: the Universal CRT (Windows 10; MinGW with -mcrtdll=ucrt)
+ *   api-ms-win-crt-*.dll: the API sets of the Universal CRT. A program built by Visual C++ 2015
+ *       or later, or by MinGW for the Universal CRT, imports its allocator from
+ *       api-ms-win-crt-heap-l1-1-0.dll and never names ucrtbase.dll
+ *   crtdll.dll: the CRT of Windows 95 and NT 4
+ * vcruntime*.dll is not one of them: it holds memcpy, memset and the exception helpers, not the
+ * allocator. The DLLs used to be recognised by the first two letters of their names, "uc" or
+ * "ms", which finds the first two kinds only: a program built for the Universal CRT was left
+ * alone, without a word. */
+static char lower_ascii(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+/* Does `name` start with `prefix` (in lower case), whatever the case of `name`? */
+static int has_prefix(const char *name, const char *prefix) {
+    for (; *prefix; name++, prefix++)
+        if (lower_ascii(*name) != *prefix) return 0;
+    return 1;
+}
+
+static int is_crt_dll(const char *name) {
+    return has_prefix(name, "msvcr") || has_prefix(name, "ucrtbase") ||
+           has_prefix(name, "api-ms-win-crt-") || has_prefix(name, "crtdll");
+}
+
+static int same_name(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+/* Point the program's imports of malloc, free, calloc and realloc at the functions above, and
+ * remember what they pointed at: that is the runtime's own function, as the loader bound it. */
+static void patch_crt_imports(HMODULE exe) {
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)exe;
+    PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((char *)exe + dos->e_lfanew);
+    DWORD import_rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    if (!import_rva) return;
+
+    PIMAGE_IMPORT_DESCRIPTOR imp = (PIMAGE_IMPORT_DESCRIPTOR)((char *)exe + import_rva);
+    for (; imp->Name; imp++) {
+        const char *dll_name = (const char *)((char *)exe + imp->Name);
+        /* Without the table of names there is nothing to look at. */
+        if (!is_crt_dll(dll_name) || !imp->OriginalFirstThunk) continue;
+
+        PIMAGE_THUNK_DATA names = (PIMAGE_THUNK_DATA)((char *)exe + imp->OriginalFirstThunk);
+        PIMAGE_THUNK_DATA slots = (PIMAGE_THUNK_DATA)((char *)exe + imp->FirstThunk);
+        for (; names->u1.AddressOfData; names++, slots++) {
+            if (names->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
+            PIMAGE_IMPORT_BY_NAME ibn =
+                (PIMAGE_IMPORT_BY_NAME)((char *)exe + names->u1.AddressOfData);
+            const char *fn = (const char *)ibn->Name;
+
+            void *original = (void *)slots->u1.Function;
+            void *replacement = NULL;
+            if (same_name(fn, "malloc")) {
+                replacement = (void *)truant_malloc;
+                if (!orig_malloc) orig_malloc = (void *(*)(size_t))original;
+            } else if (same_name(fn, "free")) {
+                replacement = (void *)truant_free;
+                if (!orig_free) orig_free = (void (*)(void *))original;
+            } else if (same_name(fn, "calloc")) {
+                replacement = (void *)truant_calloc;
+                if (!orig_calloc) orig_calloc = (void *(*)(size_t, size_t))original;
+            } else if (same_name(fn, "realloc")) {
+                replacement = (void *)truant_realloc;
+                if (!orig_realloc) orig_realloc = (void *(*)(void *, size_t))original;
+            }
+            if (!replacement) continue;
+
+            DWORD old_prot;
+            VirtualProtect(&slots->u1.Function, sizeof(uintptr_t), PAGE_READWRITE, &old_prot);
+            slots->u1.Function = (uintptr_t)replacement;
+            VirtualProtect(&slots->u1.Function, sizeof(uintptr_t), old_prot, &old_prot);
+        }
+    }
+}
+
 BOOL WINAPI DllMain(HINSTANCE hDll, DWORD reason, LPVOID reserved) {
     (void)hDll; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
-        resolve_crt();
         quarantine_configure();
-        /* Patch IAT of the main module to redirect malloc/free/etc
-         * to our guard-page implementations. */
+        /* Redirect malloc/free/etc of the main module to our guard-page implementations. */
         HMODULE exe = GetModuleHandleA(NULL);
-        if (!exe) return TRUE;
-
-        /* Walk the IAT looking for ucrtbase.dll or msvcrt.dll imports */
-        PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)exe;
-        PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((char *)exe + dos->e_lfanew);
-        DWORD import_rva = nt->OptionalHeader.DataDirectory[1].VirtualAddress;
-        if (!import_rva) return TRUE;
-
-        PIMAGE_IMPORT_DESCRIPTOR imp = (PIMAGE_IMPORT_DESCRIPTOR)((char *)exe + import_rva);
-        for (; imp->Name; imp++) {
-            const char *dll_name = (const char *)((char *)exe + imp->Name);
-            /* Case-insensitive check for ucrtbase.dll or msvcrt.dll */
-            int is_crt = 0;
-            if ((dll_name[0] == 'u' || dll_name[0] == 'U') &&
-                (dll_name[1] == 'c' || dll_name[1] == 'C')) is_crt = 1;
-            if ((dll_name[0] == 'm' || dll_name[0] == 'M') &&
-                (dll_name[1] == 's' || dll_name[1] == 'S')) is_crt = 1;
-            if (!is_crt) continue;
-
-            PIMAGE_THUNK_DATA orig = (PIMAGE_THUNK_DATA)((char *)exe + imp->OriginalFirstThunk);
-            PIMAGE_THUNK_DATA thunk = (PIMAGE_THUNK_DATA)((char *)exe + imp->FirstThunk);
-
-            for (; orig->u1.AddressOfData; orig++, thunk++) {
-                if (orig->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
-                PIMAGE_IMPORT_BY_NAME ibn = (PIMAGE_IMPORT_BY_NAME)((char *)exe + orig->u1.AddressOfData);
-                const char *fn = (const char *)ibn->Name;
-
-                void *replacement = NULL;
-                if (fn[0] == 'm' && fn[1] == 'a' && fn[2] == 'l' && fn[3] == 'l' &&
-                    fn[4] == 'o' && fn[5] == 'c' && fn[6] == '\0')
-                    replacement = (void *)truant_malloc;
-                else if (fn[0] == 'f' && fn[1] == 'r' && fn[2] == 'e' && fn[3] == 'e' &&
-                         fn[4] == '\0')
-                    replacement = (void *)truant_free;
-                else if (fn[0] == 'c' && fn[1] == 'a' && fn[2] == 'l' && fn[3] == 'l' &&
-                         fn[4] == 'o' && fn[5] == 'c' && fn[6] == '\0')
-                    replacement = (void *)truant_calloc;
-                else if (fn[0] == 'r' && fn[1] == 'e' && fn[2] == 'a' && fn[3] == 'l' &&
-                         fn[4] == 'l' && fn[5] == 'o' && fn[6] == 'c' && fn[7] == '\0')
-                    replacement = (void *)truant_realloc;
-
-                if (replacement) {
-                    DWORD old_prot;
-                    VirtualProtect(&thunk->u1.Function, sizeof(uintptr_t), PAGE_READWRITE, &old_prot);
-                    thunk->u1.Function = (uintptr_t)replacement;
-                    VirtualProtect(&thunk->u1.Function, sizeof(uintptr_t), old_prot, &old_prot);
-                }
-            }
-        }
+        if (exe) patch_crt_imports(exe);
+        resolve_crt();
     }
     return TRUE;
 }
@@ -2087,5 +2121,95 @@ int truant_posix_memalign(void **, size_t, size_t);
             ),
             "-----"
         );
+    }
+
+    /// macOS has posix_memalign and valloc but no memalign: a source that names it does not
+    /// build against the macOS SDK. Only the checked-in text can be tested without a Mac.
+    #[test]
+    fn the_macos_source_has_no_memalign_but_posix_memalign() {
+        for (i, line) in PRELOAD_SOURCE_MACOS.lines().enumerate() {
+            assert!(
+                !line.replace("posix_memalign", "").contains("memalign"),
+                "line {}: {line}",
+                i + 1
+            );
+        }
+        assert!(PRELOAD_SOURCE_MACOS.contains("truant_posix_memalign"));
+    }
+
+    /// The Windows DLL finds the allocator of a program by the name of the DLL it imports it
+    /// from. That test is plain C, so build it with the host compiler and ask it about the
+    /// DLLs of every C runtime there is, and about some that are not one (no wine needed).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn windows_recognises_the_dll_of_every_c_runtime_by_its_name() {
+        if !have_tool("gcc") {
+            eprintln!("SKIP: gcc is not installed");
+            return;
+        }
+        let from = PRELOAD_SOURCE_WINDOWS
+            .find("static char lower_ascii(")
+            .expect("the name test is in the source");
+        let to = PRELOAD_SOURCE_WINDOWS
+            .find("static int same_name(")
+            .expect("the name test ends before same_name");
+        let td = tempfile::tempdir().expect("tempdir creation should succeed");
+        let program = format!(
+            "#include <stdio.h>\n{}\nint main(int argc, char **argv) {{\n    \
+             for (int i = 1; i < argc; i++) printf(\"%d\\n\", is_crt_dll(argv[i]));\n    \
+             return 0;\n}}\n",
+            &PRELOAD_SOURCE_WINDOWS[from..to]
+        );
+        std::fs::write(td.path().join("names.c"), program).expect("write names.c");
+        let cc = std::process::Command::new("gcc")
+            .args(["-Wall", "-Wextra", "-Werror", "-o", "names", "names.c"])
+            .current_dir(td.path())
+            .output()
+            .expect("gcc should start");
+        assert!(
+            cc.status.success(),
+            "names.c does not compile:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+
+        // (name, is it the DLL of a C runtime with malloc and free in it?)
+        let names = [
+            // msvcrt.dll: MinGW by default; and Visual C++ 2002 to 2013, with the debug builds
+            ("msvcrt.dll", true),
+            ("MSVCRT.DLL", true),
+            ("msvcr71.dll", true),
+            ("MSVCR100.dll", true),
+            ("msvcr120d.dll", true),
+            // the Universal CRT, and its API sets, which a Visual C++ 2015 program names
+            ("ucrtbase.dll", true),
+            ("UCRTBASED.DLL", true),
+            ("api-ms-win-crt-heap-l1-1-0.dll", true),
+            ("API-MS-WIN-CRT-HEAP-L1-1-0.DLL", true),
+            ("crtdll.dll", true),
+            // not a C runtime, or one without an allocator
+            ("kernel32.dll", false),
+            ("vcruntime140.dll", false),
+            ("msvcp140.dll", false),
+            ("mswsock.dll", false),
+            ("ucrt.dll", false),
+            ("api-ms-win-core-heap-l1-1-0.dll", false),
+            ("", false),
+        ];
+        let out = std::process::Command::new(td.path().join("names"))
+            .args(names.iter().map(|(name, _)| *name))
+            .output()
+            .expect("names should start");
+        let got: Vec<&str> = std::str::from_utf8(&out.stdout)
+            .expect("names prints text")
+            .lines()
+            .collect();
+        assert_eq!(got.len(), names.len(), "{got:?}");
+        for ((name, expected), got) in names.iter().zip(got) {
+            assert_eq!(
+                got == "1",
+                *expected,
+                "{name:?}: expected {expected}, got {got}"
+            );
+        }
     }
 }
