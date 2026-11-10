@@ -49,8 +49,14 @@ const COND_EQ: u32 = 0x0;
 const COND_NE: u32 = 0x1;
 /// HS (unsigned higher or same, a.k.a. CS): the loops compare addresses.
 const COND_HS: u32 = 0x2;
+/// LO (unsigned lower, a.k.a. CC)
+const COND_LO: u32 = 0x3;
 /// HI (unsigned higher)
 const COND_HI: u32 = 0x8;
+
+/// Size of the coverage map in bytes. The trampolines index it with a 16-bit edge (see the
+/// mask in `generate_trampoline`).
+const MAP_SIZE: u32 = 1 << 16;
 
 /// SIGCHLD signal number (for clone-as-fork: clone(SIGCHLD, 0, 0, 0, 0))
 const SIGCHLD: u32 = 17;
@@ -1033,6 +1039,25 @@ pub fn generate_persistent_wrapper_aarch64(
     save_args(&mut a);
     a.mov32(10, persistent_count);
     a.emit(asm::encode_str_w_imm_base(10, 9, PD_COUNTER as u32));
+
+    // Start the first iteration with an empty bitmap, as afl-fuzz's own __AFL_LOOP does.
+    // What ran before this point (the program's start-up code, when the forkserver sits at
+    // the entry point) is not part of the loop, and later iterations do not repeat it:
+    // keeping it would make the first execution in a process differ from the rest. The
+    // registers are saved; x9 and x10 are free until setup_and_run sets them again.
+    let clear_map = a.label();
+    let map_done = a.label();
+    a.adr_va(9, data_va)?;
+    a.emit(asm::encode_ldr_reg(10, 9)); // x10 = the map, 0 when no bitmap is attached
+    a.cbz(10, map_done);
+    a.mov32(9, MAP_SIZE);
+    a.emit(asm::encode_add_reg(9, 10, 9)); // x9 = its end
+    a.bind(clear_map);
+    a.emit(asm::encode_str_reg(31, 10)); // str xzr, [x10]
+    a.emit(asm::encode_add_imm(10, 10, 8));
+    a.emit(asm::encode_cmp_reg(10, 9));
+    a.b_cond(COND_LO, clear_map);
+    a.bind(map_done);
 
     // === Section B: .setup_and_run ===
     a.bind(setup_and_run);

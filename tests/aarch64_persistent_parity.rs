@@ -8,7 +8,8 @@
 //!   the function runs once, with every register as its caller set it, and the program
 //!   carries on;
 //! * `prev_loc` is reset at the start of every iteration, the first one of a process
-//!   included.
+//!   included;
+//! * the bitmap is cleared on the first pass, as `__AFL_LOOP` does.
 //!
 //! Static-only as far as real hardware goes: the generated code runs in the AArch64
 //! interpreter of `aarch64_common::emu`, around a fake kernel that implements the system
@@ -512,5 +513,111 @@ fn prev_loc_is_cleared_on_the_way_into_every_iteration() {
         // It comes before the displaced instruction, so before any block of the function.
         let displaced = positions(&insns, "mov x9, #0x600000");
         assert!(displaced.len() == 1 && displaced[0] > i);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The bitmap on the first pass
+// ---------------------------------------------------------------------------
+
+#[test]
+fn coverage_is_the_same_for_every_iteration_of_the_same_input() {
+    // With the forkserver in the init code a new process runs the program's start-up code
+    // before it reaches the function. Those blocks are in the map of the first iteration
+    // of every process and of no later one, unless the first pass starts with an empty
+    // map. (Behind a deferred forkserver nothing instrumented runs before the first pass.)
+    for defer in DEFER {
+        let out = persistent(&target_elf(0), true, defer, 3);
+        let mut fz = Fuzzer::new(&out);
+        fz.handshake();
+        let first = hits_of_one_run(&mut fz);
+        assert!(!first.is_empty(), "defer {defer}: no coverage");
+        // Three iterations per process: seven executions take three processes.
+        for run in 2..=7 {
+            assert_eq!(
+                hits_of_one_run(&mut fz),
+                first,
+                "defer {defer}, execution {run}"
+            );
+        }
+        assert_eq!(fz.world.procs.len(), 4, "defer {defer}");
+    }
+}
+
+#[test]
+fn the_first_pass_empties_the_bitmap_and_later_ones_leave_it_alone() {
+    for defer in DEFER {
+        let out = persistent(&target_elf(0), true, defer, 3);
+        let mut fz = Fuzzer::new(&out);
+        fz.handshake();
+        // What an iteration records by itself, from the second one of a process.
+        fz.exec();
+        let iteration = hits_of_one_run(&mut fz);
+        assert_eq!(iteration.len(), 1, "defer {defer}: {iteration:?}");
+        fz.exec();
+
+        // A new process finds a map that is full, from the first byte to the last.
+        fz.world.shm.borrow_mut().fill(0x55);
+        let e = fz.exec();
+        assert_eq!((e.pid(), e.status()), (102, 0), "defer {defer}: {e:?}");
+        let hits = fz.map_hits();
+        assert!(
+            hits == iteration,
+            "defer {defer}: the first pass did not start with an empty map, {} bytes are set",
+            hits.len()
+        );
+
+        // A resumed one adds to what is there: emptying the map between test cases is the
+        // fuzzer's business.
+        let marker = (iteration[0].0 + 1) % SHM_SIZE;
+        fz.world.shm.borrow_mut()[marker] = 0x77;
+        let e = fz.exec();
+        assert_eq!((e.pid(), e.status()), (102, 0), "defer {defer}: {e:?}");
+        let map = fz.world.bitmap();
+        assert_eq!(
+            (map[marker], map[iteration[0].0]),
+            (0x77, 2),
+            "defer {defer}"
+        );
+    }
+}
+
+#[test]
+fn the_first_pass_clears_exactly_the_64_kib_map() {
+    for include_forkserver in [false, true] {
+        let insns = wrapper(include_forkserver);
+        let stores = positions(&insns, "str xzr, [x10]");
+        assert_eq!(stores.len(), 1, "forkserver {include_forkserver}");
+        let i = stores[0];
+        // x10 = the map, from the pointer the init code stored in the coverage data; no map,
+        // no loop. x9 = its end, 0x10000 bytes on.
+        let texts = |range: std::ops::Range<usize>| -> Vec<String> {
+            insns[range].iter().map(Insn::text).collect()
+        };
+        assert_eq!(
+            texts(i - 7..i - 4),
+            ["adrp x9, #0x620000", "add x9, x9, #0", "ldr x10, [x9]"]
+        );
+        let skip = &insns[i - 4];
+        assert_eq!(skip.mnemonic, "cbz", "{}", skip.text());
+        assert!(skip.ops.starts_with("x10, "), "{}", skip.text());
+        assert_eq!(
+            texts(i - 3..i),
+            ["mov x9, #0", "movk x9, #1, lsl #16", "add x9, x10, x9"]
+        );
+        // The loop: eight bytes at a time while x10 is below the end.
+        assert_eq!(texts(i + 1..i + 3), ["add x10, x10, #8", "cmp x10, x9"]);
+        let again = &insns[i + 3];
+        assert_eq!(
+            (again.mnemonic.as_str(), branch_target(again)),
+            ("b.lo", Some(insns[i].addr))
+        );
+        assert_eq!(branch_target(skip), Some(insns[i + 4].addr));
+        // It belongs to the first pass: behind the flag that marks it, before the code
+        // every iteration runs (which starts with the reset of prev_loc).
+        let first_pass = positions(&insns, "strb wzr, [x9]");
+        let every_iteration = positions(&insns, "strh wzr, [x9]");
+        assert!(first_pass.len() == 1 && first_pass[0] < i);
+        assert!(every_iteration.len() == 1 && every_iteration[0] > i);
     }
 }
