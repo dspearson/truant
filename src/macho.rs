@@ -127,6 +127,7 @@ const LC_DYLD_CHAINED_FIXUPS: u32 = 0x80000034;
 const LC_LOAD_DYLIB: u32 = 0x0C;
 const LC_LOAD_WEAK_DYLIB: u32 = 0x80000018;
 const LC_REEXPORT_DYLIB: u32 = 0x8000001F;
+const LC_LOAD_UPWARD_DYLIB: u32 = 0x8000_0023;
 const LC_LAZY_LOAD_DYLIB: u32 = 0x20;
 
 const CPU_TYPE_X86_64: u32 = 0x0100_0007;
@@ -628,7 +629,8 @@ impl MachOContext {
                 // Count dylib load commands to determine each dylib's 1-based ordinal.
                 // dylib_command layout: cmd(4) cmdsize(4) name_offset(4) ...
                 // The dylib name is a C string at offset (name_offset) from the LC start.
-                LC_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB | LC_REEXPORT_DYLIB | LC_LAZY_LOAD_DYLIB => {
+                LC_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB | LC_REEXPORT_DYLIB | LC_LAZY_LOAD_DYLIB
+                | LC_LOAD_UPWARD_DYLIB => {
                     dylib_ordinal += 1;
                     // dylib_command: name is at offset 8+name_off from LC start (name_off at offset+8)
                     if cmdsize >= 16 {
