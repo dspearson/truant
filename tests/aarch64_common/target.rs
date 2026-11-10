@@ -13,8 +13,10 @@
 //!
 //! `f` is the function to wrap with `--persistent-addr`. Whatever the wrapper does between
 //! iterations shows in the log: arguments, stack pointer and floating-point state that are
-//! not put back make a later record differ from the first. The processes run in the
-//! interpreter of [`super::emu`].
+//! not put back make a later record differ from the first. A branch behind the first
+//! instruction of `f` ends its first basic block, so the rest of `f` is a block of its own
+//! with a coverage trampoline: every run of `f` leaves an edge in the bitmap. The processes
+//! run in the interpreter of [`super::emu`].
 
 #![allow(dead_code)]
 
@@ -59,6 +61,7 @@ const WORDS: &[u32] = &[
     0xD2800BC8, //         mov x8, #94
     0xD4000001, //         svc #0
     0xD2A00C09, // f:      mov x9, #0x600000
+    0x14000001, //         b .+4 (what follows is a basic block of its own)
     0xF940012A, //         ldr x10, [x9]
     0xD37AE54B, //         lsl x11, x10, #6
     0x8B09016B, //         add x11, x11, x9

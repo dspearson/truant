@@ -1036,6 +1036,11 @@ pub fn generate_persistent_wrapper_aarch64(
 
     // === Section B: .setup_and_run ===
     a.bind(setup_and_run);
+    // Every iteration, the first as well as a resumed one, starts with no previous
+    // location. Resetting only on resume made the first edge of the first execution in a
+    // process differ from all later ones, which the fuzzer reads as unstable coverage.
+    a.adr_va(9, data_va + PREV_LOC_OFFSET)?;
+    a.emit(asm::encode_strh_zero(9, 0));
     // The function returns to the iteration boundary.
     a.adr(30, iteration_boundary);
     a.adr_va(9, persistent_data_va)?;
@@ -1083,11 +1088,8 @@ pub fn generate_persistent_wrapper_aarch64(
     a.emit(asm::encode_movz(1, SIGSTOP as u16));
     a.syscall(SYS_KILL);
 
-    // After SIGCONT: clear prev_loc
-    a.adr_va(9, data_va + PREV_LOC_OFFSET)?;
-    a.emit(asm::encode_strh_zero(9, 0));
-
-    // Restore SP and LR (x0-x8 are restored in setup_and_run)
+    // After SIGCONT: restore SP and LR (x0-x8 are restored and prev_loc is reset in
+    // setup_and_run)
     a.adr_va(9, persistent_data_va)?;
     a.emit(asm::encode_ldr_imm(10, 9, PD_SAVE_SP));
     a.emit(asm::encode_add_imm(31, 10, 0)); // sp = x10 ("mov sp, x10" would write xzr)

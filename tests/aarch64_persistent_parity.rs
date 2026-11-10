@@ -6,7 +6,9 @@
 //! * the wrapper loops, and stops itself with SIGSTOP, only when a fuzzer answered the
 //!   forkserver hello (the `active` flag); run by hand, or with a bitmap but no forkserver,
 //!   the function runs once, with every register as its caller set it, and the program
-//!   carries on.
+//!   carries on;
+//! * `prev_loc` is reset at the start of every iteration, the first one of a process
+//!   included.
 //!
 //! Static-only as far as real hardware goes: the generated code runs in the AArch64
 //! interpreter of `aarch64_common::emu`, around a fake kernel that implements the system
@@ -431,5 +433,84 @@ fn the_flag_is_set_behind_the_hello_and_tested_by_the_wrapper() {
         // return to its caller.
         let driven = insn_at(&insns, branch_target(&insns[i + 1]).unwrap());
         assert_eq!(driven.text(), "add sp, sp, #0x10");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prev_loc
+// ---------------------------------------------------------------------------
+
+/// Run one test case the way afl-fuzz does, with the map cleared first, and return the map
+/// bytes it set as (index, count).
+fn hits_of_one_run(fz: &mut Fuzzer) -> Vec<(usize, u8)> {
+    fz.clear_map();
+    let e = fz.exec();
+    assert_eq!(e.outcome, Outcome::WantsInput, "{e:?}");
+    assert_eq!(e.status(), 0, "{e:?}");
+    fz.map_hits()
+}
+
+#[test]
+fn the_edge_into_the_function_is_the_same_in_a_new_process_and_a_resumed_one() {
+    // `f` has one instrumented block, and the edge into it is (block id ^ prev_loc).
+    // prev_loc is whatever block ran last: in a new process the code that called `f`, in
+    // a resumed one the end of the iteration before. Unless every iteration starts with
+    // prev_loc cleared, the first execution in each process records a different edge than
+    // all the others, for the same input: afl-fuzz calls that an unstable target.
+    for defer in DEFER {
+        let out = persistent(&target_elf(0), true, defer, 3);
+        let mut fz = Fuzzer::new(&out);
+        fz.handshake();
+        let fresh = hits_of_one_run(&mut fz);
+        let resumed = hits_of_one_run(&mut fz);
+        let last = hits_of_one_run(&mut fz);
+        assert_eq!(
+            resumed.len(),
+            1,
+            "defer {defer}: a resumed iteration is one block of f: {resumed:?}"
+        );
+        assert_eq!(last, resumed, "defer {defer}");
+        let edge = resumed[0];
+        assert!(
+            fresh.contains(&edge),
+            "defer {defer}: the first iteration recorded {fresh:?}, a resumed one {resumed:?}"
+        );
+        // Three iterations were this process's share; the next one starts the same way.
+        let next = hits_of_one_run(&mut fz);
+        assert_eq!(fz.world.proc(102).state, STOPPED, "defer {defer}");
+        assert!(next.contains(&edge), "defer {defer}: {next:?}");
+    }
+}
+
+#[test]
+fn prev_loc_is_cleared_on_the_way_into_every_iteration() {
+    for include_forkserver in [false, true] {
+        let insns = wrapper(include_forkserver);
+        // One store of a zero halfword, to prev_loc: the coverage data + 8.
+        let clears = positions(&insns, "strh wzr, [x9]");
+        assert_eq!(clears.len(), 1, "forkserver {include_forkserver}");
+        let i = clears[0];
+        assert_eq!(
+            [insns[i - 2].text(), insns[i - 1].text()],
+            ["adrp x9, #0x620000", "add x9, x9, #8"]
+        );
+        // Both ways into an iteration begin there. The first pass falls into it, or skips
+        // to it when the function is entered again.
+        let start = insns[i - 2].addr;
+        let first_pass = positions(&insns, "ldrb w10, [x9]");
+        assert_eq!(first_pass.len(), 1);
+        let skip = &insns[first_pass[0] + 1];
+        assert_eq!(
+            (skip.mnemonic.as_str(), branch_target(skip)),
+            ("cbz", Some(start))
+        );
+        // And a resumed process branches back to it, behind the SIGSTOP.
+        let stop = positions(&insns, "mov x1, #0x13");
+        assert_eq!(stop.len(), 1);
+        let back = insns[stop[0]..].iter().find(|x| x.mnemonic == "b").unwrap();
+        assert_eq!(branch_target(back), Some(start));
+        // It comes before the displaced instruction, so before any block of the function.
+        let displaced = positions(&insns, "mov x9, #0x600000");
+        assert!(displaced.len() == 1 && displaced[0] > i);
     }
 }
