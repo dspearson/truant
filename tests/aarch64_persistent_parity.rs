@@ -9,7 +9,8 @@
 //!   carries on;
 //! * `prev_loc` is reset at the start of every iteration, the first one of a process
 //!   included;
-//! * the bitmap is cleared on the first pass, as `__AFL_LOOP` does.
+//! * the bitmap is cleared on the first pass, as `__AFL_LOOP` does;
+//! * v0-v7, FPCR and FPSR are put back for every iteration.
 //!
 //! Static-only as far as real hardware goes: the generated code runs in the AArch64
 //! interpreter of `aarch64_common::emu`, around a fake kernel that implements the system
@@ -619,5 +620,111 @@ fn the_first_pass_clears_exactly_the_64_kib_map() {
         let every_iteration = positions(&insns, "strh wzr, [x9]");
         assert!(first_pass.len() == 1 && first_pass[0] < i);
         assert!(every_iteration.len() == 1 && every_iteration[0] > i);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v0-v7, FPCR and FPSR
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_iteration_starts_with_the_floating_point_state_of_the_call() {
+    for defer in DEFER {
+        let out = persistent(&target_elf(0), true, defer, 4);
+        let mut fz = watching_fuzzer(&out);
+        // The program sets FPCR and q0 before it calls `f`. The other vector registers
+        // that carry arguments and FPSR get values of their own here; nothing before the
+        // call touches them.
+        let cpu = &mut fz.world.procs[0].m.cpu;
+        for (i, q) in cpu.q.iter_mut().enumerate().take(8).skip(1) {
+            *q = 0xC0DE_0000_0000_0000_F00D_0000_0000_0000 + i as u128;
+        }
+        cpu.fpsr = 0x0000_0011; // inexact and invalid-operation, left from earlier arithmetic
+        fz.handshake();
+        for run in 1..=3 {
+            let e = fz.exec();
+            assert_eq!(
+                (e.pid(), e.status()),
+                (101, 0),
+                "defer {defer}, run {run}: {e:?}"
+            );
+            // `f` itself leaves another q0 and another FPCR behind. Change the rest as
+            // well, as a function that computes something would.
+            scribble(&mut fz.world, 101);
+        }
+
+        // What the function saw each time, in its own log: fpcr and q0 next to x0, x1, sp.
+        let (call, bodies) = calls(&fz.world, 101);
+        let log = records(&fz.world, 101);
+        assert_eq!(log.len(), 3, "defer {defer}");
+        for (i, record) in log.iter().enumerate() {
+            assert_eq!(
+                record,
+                &expected_record(call.sp),
+                "defer {defer}, iteration {}",
+                i + 1
+            );
+        }
+        // And register by register, where its body begins.
+        assert_eq!(bodies.len(), 3, "defer {defer}");
+        assert_eq!(
+            (call.fpcr, call.fpsr, call.q[0]),
+            (FPCR_CALL, 0x11, u128::from_le_bytes(PATTERN_A))
+        );
+        for (i, body) in bodies.iter().enumerate() {
+            let label = format!("defer {defer}, iteration {}", i + 1);
+            assert_eq!(body.q[..8], call.q[..8], "{label}: v0-v7");
+            assert_eq!(body.fpcr, call.fpcr, "{label}: FPCR");
+            assert_eq!(body.fpsr, call.fpsr, "{label}: FPSR");
+        }
+    }
+}
+
+#[test]
+fn the_wrapper_saves_and_reloads_v0_to_v7_fpcr_and_fpsr() {
+    for include_forkserver in [false, true] {
+        let insns = wrapper(include_forkserver);
+        let label = format!("forkserver {include_forkserver}");
+        let one = |text: String| -> usize {
+            let at = positions(&insns, &text);
+            assert_eq!(at.len(), 1, "{label}: `{text}`");
+            at[0]
+        };
+        // Saved on the first pass: behind the flag that marks it, before the code of every
+        // iteration, which starts with the reset of prev_loc.
+        let first_pass = one("strb wzr, [x9]".into());
+        let every_iteration = one("strh wzr, [x9]".into());
+        // Loaded again behind the SIGSTOP, before the branch back into the loop.
+        let stop = one("mov x1, #0x13".into());
+
+        let mut saves = Vec::new();
+        let mut loads = Vec::new();
+        // The control and the status register go through x10 into two 8-byte slots.
+        for (register, slot) in [("fpcr", 0x60), ("fpsr", 0x68)] {
+            let read = one(format!("mrs x10, {register}"));
+            assert_eq!(insns[read + 1].text(), format!("str x10, [x9, #{slot:#x}]"));
+            saves.push(read);
+            let write = one(format!("msr {register}, x10"));
+            assert_eq!(
+                insns[write - 1].text(),
+                format!("ldr x10, [x9, #{slot:#x}]")
+            );
+            loads.push(write);
+        }
+        // v0-v7 as four pairs of 128-bit registers, 16 bytes each from 0x70 on.
+        for pair in 0..4 {
+            let (a, b, slot) = (2 * pair, 2 * pair + 1, 0x70 + 0x20 * pair);
+            saves.push(one(format!("stp q{a}, q{b}, [x9, #{slot:#x}]")));
+            loads.push(one(format!("ldp q{a}, q{b}, [x9, #{slot:#x}]")));
+        }
+        for at in saves {
+            assert!(
+                first_pass < at && at < every_iteration,
+                "{label}: a save at {at}"
+            );
+        }
+        for at in loads {
+            assert!(stop < at, "{label}: a load at {at}");
+        }
     }
 }

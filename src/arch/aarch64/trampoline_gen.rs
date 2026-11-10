@@ -882,24 +882,41 @@ fn emit_forkserver(a: &mut Asm, persistent_data_va: Option<u64>, done: Label) ->
 // ============================================================
 
 /// Persistent data layout. The first eight bytes are the fields every architecture shares
-/// (`PD_*` in `crate::trampoline`); the rest is AArch64's.
+/// (`PD_*` in `crate::trampoline`, which the patcher uses too); the rest is AArch64's. The
+/// wrapper and the forkserver take every offset from these constants, and the size is
+/// checked against what the patcher reserves, so they cannot drift apart.
 ///
-///   +0:   first_pass (u8)
-///   +1:   child_stopped (u8)
-///   +2:   forkserver_started (u8)
-///   +4:   counter (u32)
-///   +8:   save_sp (u64)
-///   +16:  save_lr (u64)
-///   +24:  save_x0 .. save_x8 (9 x u64)
+/// | offset | field                                                              |
+/// |-------:|--------------------------------------------------------------------|
+/// |      0 | `first_pass` (u8, starts at 1)                                     |
+/// |      1 | `child_stopped` (u8): the forkserver's child is parked in SIGSTOP  |
+/// |      2 | `forkserver_started` (u8): the deferred forkserver has run         |
+/// |      3 | `active` (u8): a fuzzer answered the forkserver handshake          |
+/// |      4 | `counter` (u32): iterations left in this process                   |
+/// |      8 | saved sp                                                           |
+/// |     16 | saved x30                                                          |
+/// |     24 | saved x0..x8 (9 x u64)                                             |
+/// |     96 | saved FPCR (u64)                                                   |
+/// |    104 | saved FPSR (u64)                                                   |
+/// |    112 | saved v0..v7 (8 x 16 bytes)                                        |
 const PD_SAVE_SP: u32 = 8;
-const PD_SAVE_LR: u32 = 16;
-const PD_SAVE_ARGS: u32 = 24;
+const PD_SAVE_LR: u32 = PD_SAVE_SP + 8;
+const PD_SAVE_ARGS: u32 = PD_SAVE_LR + 8;
 /// The general-purpose registers a function receives from its caller: x0-x7 hold arguments,
 /// x8 the address a function that returns a large structure writes its result to.
 const SAVED_ARGS: u32 = 9;
-/// Where the wrapper's use of the area ends.
-const PD_END: u32 = PD_SAVE_ARGS + SAVED_ARGS * 8;
+const PD_SAVE_FPCR: u32 = PD_SAVE_ARGS + SAVED_ARGS * 8;
+const PD_SAVE_FPSR: u32 = PD_SAVE_FPCR + 8;
+const PD_SAVE_VECTORS: u32 = PD_SAVE_FPSR + 8;
+/// v0-v7 hold the floating-point and vector arguments.
+const SAVED_VECTORS: u32 = 8;
+/// Size of the area: where the wrapper's use of it ends.
+const PD_END: u32 = PD_SAVE_VECTORS + SAVED_VECTORS * 16;
 
+// The AArch64 fields start behind the shared ones.
+const _: () = assert!(PD_SAVE_SP as u64 >= PD_COUNTER + 4);
+// The vector registers are stored in pairs, at offsets that are multiples of 16.
+const _: () = assert!(PD_SAVE_VECTORS.is_multiple_of(16) && SAVED_VECTORS.is_multiple_of(2));
 // The ELF patcher reserves `PERSISTENT_DATA_SIZE` bytes for the area, whatever the
 // architecture, and puts the hook data right behind it: the layout has to fit.
 const _: () = assert!(PD_END as u64 <= crate::trampoline::PERSISTENT_DATA_SIZE);
@@ -1037,6 +1054,17 @@ pub fn generate_persistent_wrapper_aarch64(
     a.emit(asm::encode_str_imm_base(10, 9, PD_SAVE_SP));
     a.emit(asm::encode_str_imm_base(30, 9, PD_SAVE_LR));
     save_args(&mut a);
+    // The same for v0-v7, FPCR and FPSR. The vector registers carry floating-point and
+    // vector arguments, and the function leaves them different (a result in v0, say); it
+    // may set a rounding mode in FPCR, and its arithmetic raises exception flags in FPSR.
+    a.emit(asm::encode_mrs(10, asm::SYSREG_FPCR));
+    a.emit(asm::encode_str_imm_base(10, 9, PD_SAVE_FPCR));
+    a.emit(asm::encode_mrs(10, asm::SYSREG_FPSR));
+    a.emit(asm::encode_str_imm_base(10, 9, PD_SAVE_FPSR));
+    for n in (0..SAVED_VECTORS).step_by(2) {
+        let offset = (PD_SAVE_VECTORS + n * 16) as i32;
+        a.emit(asm::encode_stp_q_offset(n, n + 1, 9, offset));
+    }
     a.mov32(10, persistent_count);
     a.emit(asm::encode_str_w_imm_base(10, 9, PD_COUNTER as u32));
 
@@ -1113,9 +1141,19 @@ pub fn generate_persistent_wrapper_aarch64(
     a.emit(asm::encode_movz(1, SIGSTOP as u16));
     a.syscall(SYS_KILL);
 
-    // After SIGCONT: restore SP and LR (x0-x8 are restored and prev_loc is reset in
-    // setup_and_run)
+    // After SIGCONT: put v0-v7, FPCR and FPSR back, so that the next iteration starts with
+    // the floating-point state the function was first called with.
     a.adr_va(9, persistent_data_va)?;
+    a.emit(asm::encode_ldr_imm(10, 9, PD_SAVE_FPCR));
+    a.emit(asm::encode_msr(asm::SYSREG_FPCR, 10));
+    a.emit(asm::encode_ldr_imm(10, 9, PD_SAVE_FPSR));
+    a.emit(asm::encode_msr(asm::SYSREG_FPSR, 10));
+    for n in (0..SAVED_VECTORS).step_by(2) {
+        let offset = (PD_SAVE_VECTORS + n * 16) as i32;
+        a.emit(asm::encode_ldp_q_offset(n, n + 1, 9, offset));
+    }
+
+    // Restore SP and LR (x0-x8 are restored and prev_loc is reset in setup_and_run)
     a.emit(asm::encode_ldr_imm(10, 9, PD_SAVE_SP));
     a.emit(asm::encode_add_imm(31, 10, 0)); // sp = x10 ("mov sp, x10" would write xzr)
     a.emit(asm::encode_ldr_imm(30, 9, PD_SAVE_LR));
@@ -2490,5 +2528,273 @@ mod tests {
             has_sigstop_19,
             "should contain MOVZ x1, #19 (Linux SIGSTOP)"
         );
+    }
+
+    // ── The persistent data layout ──
+
+    /// What is known about x0-x30 at one point of the code: the address a register holds,
+    /// when the code computed one with `adrp` (+ `add`), or nothing.
+    type Known = [Option<u64>; 31];
+
+    /// What two paths that meet agree on.
+    fn meet(a: &Known, b: &Known) -> Known {
+        std::array::from_fn(|n| if a[n] == b[n] { a[n] } else { None })
+    }
+
+    /// The number of a general-purpose register operand (`x9`, `w9`); `None` for `sp`, the
+    /// zero register, vector and system registers.
+    fn reg_number(operand: &str) -> Option<usize> {
+        let digits = operand
+            .strip_prefix('x')
+            .or_else(|| operand.strip_prefix('w'))?;
+        digits.parse().ok().filter(|&n| n <= 30)
+    }
+
+    /// The value of an immediate operand (`#0x18`, `#-0x10`, `#8`).
+    fn immediate(operand: &str) -> Option<i64> {
+        let text = operand.strip_prefix('#')?;
+        let (negative, text) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let value = match text.strip_prefix("0x") {
+            Some(hex) => i64::from_str_radix(hex, 16).ok()?,
+            None => text.parse().ok()?,
+        };
+        Some(if negative { -value } else { value })
+    }
+
+    /// Base register and displacement of the memory operand in an operand string.
+    fn memory_operand(operands: &str) -> Option<(&str, i64)> {
+        let inner = &operands[operands.find('[')? + 1..operands.find(']')?];
+        let mut parts = inner.split(", ");
+        let base = parts.next()?;
+        let displacement = match parts.next() {
+            Some(text) => immediate(text).expect("a register index is not expected here"),
+            None => 0,
+        };
+        Some((base, displacement))
+    }
+
+    /// Every load and store of the persistent wrapper that goes through an address the
+    /// wrapper computed must land in one of its two data areas, at an offset the layout
+    /// defines, and together they must use the persistent area up to `PD_END`. A drifted
+    /// offset would read or write another field, or the hook data behind the area.
+    ///
+    /// AArch64 has no instruction that names a data address by itself, so the check follows
+    /// the registers through the code: straight on, along every forward branch, and back
+    /// along the loops (where what was assumed at the loop head must still hold).
+    #[test]
+    fn persistent_wrapper_touches_only_its_own_data() {
+        use crate::trampoline::DATA_SIZE;
+        use capstone::prelude::*;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let cs = Capstone::new()
+            .arm64()
+            .mode(arch::arm64::ArchMode::Arm)
+            .build()
+            .expect("capstone");
+
+        for include_forkserver in [false, true] {
+            let wrapper_va = 0x70_1000u64;
+            let data_va = 0x6F_E000u64;
+            let persistent_data_va = data_va + DATA_SIZE;
+            let wrapper =
+                generate_persistent_wrapper_aarch64(&crate::trampoline::PersistentWrapperParams {
+                    wrapper_va,
+                    persistent_data_va,
+                    data_va,
+                    persistent_addr: 0x40_1000,
+                    displaced_bytes: &asm::encode_nop(),
+                    displaced_len: 4,
+                    persistent_count: 1000,
+                    include_forkserver,
+                })
+                .unwrap();
+            let code_range = wrapper_va..wrapper_va + wrapper.code.len() as u64;
+            let insns = cs.disasm_all(&wrapper.code, wrapper_va).expect("decode");
+            assert_eq!(insns.len() * 4, wrapper.code.len(), "undecodable word");
+
+            let mut known: Known = [None; 31];
+            // Whether the instruction before falls into this one.
+            let mut falls_in = true;
+            // What forward branches (and `adr`, for code entered through a register)
+            // bring to their targets, and what every instruction was checked with.
+            let mut arriving: BTreeMap<u64, Known> = BTreeMap::new();
+            let mut checked_with: BTreeMap<u64, Known> = BTreeMap::new();
+            let mut persistent_touched = BTreeSet::new();
+            let mut coverage_touched = BTreeSet::new();
+            let mut highest_end = 0u64;
+
+            for insn in insns.iter() {
+                let at = insn.address();
+                let mnemonic = insn.mnemonic().unwrap_or("");
+                let operands = insn.op_str().unwrap_or("");
+                let text = format!("{mnemonic} {operands}");
+                let ops: Vec<&str> = match memory_operand(operands) {
+                    // Only what stands before the memory operand: the registers moved.
+                    Some(_) => operands[..operands.find('[').unwrap()]
+                        .split(", ")
+                        .filter(|o| !o.is_empty())
+                        .collect(),
+                    None => operands.split(", ").filter(|o| !o.is_empty()).collect(),
+                };
+
+                if let Some(state) = arriving.remove(&at) {
+                    known = if falls_in {
+                        meet(&known, &state)
+                    } else {
+                        state
+                    };
+                } else {
+                    assert!(falls_in, "nothing leads to `{text}` at {at:#x}");
+                }
+                falls_in = true;
+                checked_with.insert(at, known);
+
+                // The access.
+                if let Some((base, displacement)) = memory_operand(operands)
+                    && base != "sp"
+                {
+                    let size = match (mnemonic, ops[0].as_bytes()[0]) {
+                        ("strb" | "ldrb", _) => 1,
+                        ("strh" | "ldrh", _) => 2,
+                        (_, b'w') => 4,
+                        (_, b'x') => 8,
+                        (_, b'q') => 16,
+                        _ => panic!("`{text}`: what size is this access?"),
+                    };
+                    let count = if matches!(mnemonic, "stp" | "ldp") {
+                        2
+                    } else {
+                        1
+                    };
+                    let register = reg_number(base).expect("a general-purpose base register");
+                    match known[register] {
+                        Some(address) => {
+                            let start = address.wrapping_add(displacement as u64);
+                            let end = start + size * count;
+                            let pd_end = persistent_data_va + u64::from(PD_END);
+                            if start >= persistent_data_va && end <= pd_end {
+                                for n in 0..count {
+                                    persistent_touched
+                                        .insert(start + n * size - persistent_data_va);
+                                }
+                                highest_end = highest_end.max(end);
+                            } else if start >= data_va && end <= data_va + DATA_SIZE {
+                                coverage_touched.insert((start - data_va, size));
+                            } else {
+                                panic!(
+                                    "forkserver={include_forkserver}: `{text}` at {at:#x} \
+                                     accesses {start:#x}..{end:#x}, outside the data areas"
+                                );
+                            }
+                        }
+                        // The one pointer the wrapper does not compute is the bitmap's,
+                        // which it reads from the coverage data to clear the map.
+                        None => assert_eq!(text, "str xzr, [x10]", "at {at:#x}"),
+                    }
+                }
+
+                // What the instruction does to the registers.
+                let destination = ops.first().and_then(|o| reg_number(o));
+                match mnemonic {
+                    "adrp" => known[destination.unwrap()] = immediate(ops[1]).map(|v| v as u64),
+                    "adr" => {
+                        known[destination.unwrap()] = None;
+                        // Code whose address is taken is entered with anything in the
+                        // registers (the function returns to the iteration boundary).
+                        let target = immediate(ops[1]).unwrap() as u64;
+                        assert!(code_range.contains(&target) && target > at, "`{text}`");
+                        arriving.insert(target, [None; 31]);
+                    }
+                    "add" => {
+                        if let Some(d) = destination {
+                            let source = reg_number(ops[1]).and_then(|s| known[s]);
+                            known[d] = match (source, ops.get(2).and_then(|o| immediate(o))) {
+                                (Some(address), Some(offset)) => {
+                                    Some(address.wrapping_add(offset as u64))
+                                }
+                                _ => None,
+                            };
+                        }
+                    }
+                    "ldp" => {
+                        for operand in &ops[..2] {
+                            if let Some(d) = reg_number(operand) {
+                                known[d] = None;
+                            }
+                        }
+                    }
+                    "svc" => known[0] = None,
+                    "str" | "strb" | "strh" | "stp" | "cmp" | "msr" | "nop" => {}
+                    // Branches: what is known travels to the target.
+                    "b" | "cbz" | "cbnz" | "tbz" | "tbnz" | "b.eq" | "b.ne" | "b.lo" => {
+                        let target = immediate(ops.last().unwrap()).unwrap() as u64;
+                        if target > at && code_range.contains(&target) {
+                            let merged = match arriving.get(&target) {
+                                Some(other) => meet(other, &known),
+                                None => known,
+                            };
+                            arriving.insert(target, merged);
+                        } else if code_range.contains(&target) {
+                            // Back to a loop head: what it was checked with must hold.
+                            let assumed = checked_with[&target];
+                            for n in 0..31 {
+                                assert!(
+                                    assumed[n].is_none() || assumed[n] == known[n],
+                                    "`{text}` at {at:#x}: x{n} is not what {target:#x} assumed"
+                                );
+                            }
+                        }
+                        falls_in = mnemonic != "b";
+                    }
+                    // Everything else the generator emits writes its first operand.
+                    "mov" | "movk" | "ldr" | "ldrb" | "mrs" | "sub" | "subs" | "and" => {
+                        if let Some(d) = destination {
+                            known[d] = None;
+                        }
+                    }
+                    other => panic!("`{text}`: the check does not know `{other}`"),
+                }
+            }
+            assert!(
+                arriving.is_empty(),
+                "a branch leaves the wrapper: {arriving:?}"
+            );
+
+            // The whole area is used, and nothing beyond it.
+            assert_eq!(
+                highest_end,
+                persistent_data_va + u64::from(PD_END),
+                "forkserver={include_forkserver}: the last slot is unused"
+            );
+            let mut expected: BTreeSet<u64> = [
+                PD_FIRST_PASS,
+                PD_ACTIVE,
+                PD_COUNTER,
+                u64::from(PD_SAVE_SP),
+                u64::from(PD_SAVE_LR),
+                u64::from(PD_SAVE_FPCR),
+                u64::from(PD_SAVE_FPSR),
+            ]
+            .into();
+            expected.extend((0..SAVED_ARGS).map(|n| u64::from(PD_SAVE_ARGS + n * 8)));
+            expected.extend((0..SAVED_VECTORS).map(|n| u64::from(PD_SAVE_VECTORS + n * 16)));
+            if include_forkserver {
+                expected.extend([PD_CHILD_STOPPED, PD_FS_STARTED]);
+            }
+            assert_eq!(
+                persistent_touched, expected,
+                "forkserver={include_forkserver}: the fields the wrapper uses"
+            );
+            // In the coverage data: the map pointer (8 bytes) and prev_loc (2 bytes).
+            assert_eq!(
+                coverage_touched,
+                BTreeSet::from([(0, 8), (PREV_LOC_OFFSET, 2)]),
+                "forkserver={include_forkserver}"
+            );
+        }
     }
 }

@@ -598,6 +598,49 @@ pub(crate) fn encode_strb_post_inc(wn: u32, xm: u32) -> [u8; 4] {
 }
 
 // ============================================================
+// Floating-point and vector state
+// ============================================================
+
+/// A system register the way MRS and MSR name it: the fields o0:op1:CRn:CRm:op2 of the
+/// instruction (the register is S<2 + o0>_<op1>_C<CRn>_C<CRm>_<op2>).
+const fn sysreg(o0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+    (o0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2
+}
+
+/// FPCR (S3_3_C4_C4_0), the floating-point control register: rounding mode, trap enables.
+pub(crate) const SYSREG_FPCR: u32 = sysreg(1, 3, 4, 4, 0);
+/// FPSR (S3_3_C4_C4_1), the floating-point status register: the cumulative exception flags.
+pub(crate) const SYSREG_FPSR: u32 = sysreg(1, 3, 4, 4, 1);
+
+/// Encode MRS xT, <system register> (read it).
+#[inline]
+pub(crate) fn encode_mrs(xt: u32, sysreg: u32) -> [u8; 4] {
+    (0xD530_0000u32 | (sysreg << 5) | xt).to_le_bytes()
+}
+
+/// Encode MSR <system register>, xT (write it).
+#[inline]
+pub(crate) fn encode_msr(sysreg: u32, xt: u32) -> [u8; 4] {
+    (0xD510_0000u32 | (sysreg << 5) | xt).to_le_bytes()
+}
+
+/// Encode STP qT, qT2, [xN, #offset] (two 128-bit vector registers, signed offset, no
+/// writeback). `offset` is in bytes, a multiple of 16 in -1024..=1008.
+#[inline]
+pub(crate) fn encode_stp_q_offset(qt: u32, qt2: u32, xn: u32, offset: i32) -> [u8; 4] {
+    let imm7 = ((offset / 16) as u32) & 0x7F;
+    (0xAD00_0000u32 | (imm7 << 15) | (qt2 << 10) | (xn << 5) | qt).to_le_bytes()
+}
+
+/// Encode LDP qT, qT2, [xN, #offset] (two 128-bit vector registers, signed offset, no
+/// writeback). `offset` is in bytes, a multiple of 16 in -1024..=1008.
+#[inline]
+pub(crate) fn encode_ldp_q_offset(qt: u32, qt2: u32, xn: u32, offset: i32) -> [u8; 4] {
+    let imm7 = ((offset / 16) as u32) & 0x7F;
+    (0xAD40_0000u32 | (imm7 << 15) | (qt2 << 10) | (xn << 5) | qt).to_le_bytes()
+}
+
+// ============================================================
 // Label-based assembler
 // ============================================================
 
@@ -845,5 +888,129 @@ impl Asm {
             self.code[fix.at..fix.at + 4].copy_from_slice(&word.to_le_bytes());
         }
         Ok(self.code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capstone::prelude::*;
+
+    /// What the encoders for the floating-point and vector state produce, next to the word
+    /// llvm-mc 21 assembles the text to (`llvm-mc -triple=aarch64 -show-encoding`).
+    fn state_encodings() -> Vec<([u8; 4], u32, &'static str)> {
+        vec![
+            (encode_mrs(10, SYSREG_FPCR), 0xD53B_440A, "mrs x10, fpcr"),
+            (encode_msr(SYSREG_FPCR, 10), 0xD51B_440A, "msr fpcr, x10"),
+            (encode_mrs(10, SYSREG_FPSR), 0xD53B_442A, "mrs x10, fpsr"),
+            (encode_msr(SYSREG_FPSR, 10), 0xD51B_442A, "msr fpsr, x10"),
+            (encode_mrs(0, SYSREG_FPCR), 0xD53B_4400, "mrs x0, fpcr"),
+            (encode_msr(SYSREG_FPCR, 30), 0xD51B_441E, "msr fpcr, x30"),
+            (encode_mrs(17, SYSREG_FPSR), 0xD53B_4431, "mrs x17, fpsr"),
+            (encode_msr(SYSREG_FPSR, 0), 0xD51B_4420, "msr fpsr, x0"),
+            (
+                encode_stp_q_offset(0, 1, 9, 112),
+                0xAD03_8520,
+                "stp q0, q1, [x9, #0x70]",
+            ),
+            (
+                encode_stp_q_offset(2, 3, 9, 144),
+                0xAD04_8D22,
+                "stp q2, q3, [x9, #0x90]",
+            ),
+            (
+                encode_stp_q_offset(4, 5, 9, 176),
+                0xAD05_9524,
+                "stp q4, q5, [x9, #0xb0]",
+            ),
+            (
+                encode_stp_q_offset(6, 7, 9, 208),
+                0xAD06_9D26,
+                "stp q6, q7, [x9, #0xd0]",
+            ),
+            (
+                encode_ldp_q_offset(0, 1, 9, 112),
+                0xAD43_8520,
+                "ldp q0, q1, [x9, #0x70]",
+            ),
+            (
+                encode_ldp_q_offset(2, 3, 9, 144),
+                0xAD44_8D22,
+                "ldp q2, q3, [x9, #0x90]",
+            ),
+            (
+                encode_ldp_q_offset(4, 5, 9, 176),
+                0xAD45_9524,
+                "ldp q4, q5, [x9, #0xb0]",
+            ),
+            (
+                encode_ldp_q_offset(6, 7, 9, 208),
+                0xAD46_9D26,
+                "ldp q6, q7, [x9, #0xd0]",
+            ),
+            // The ends of the offset range, other registers, and no offset at all.
+            (
+                encode_stp_q_offset(30, 31, 31, -1024),
+                0xAD20_7FFE,
+                "stp q30, q31, [sp, #-0x400]",
+            ),
+            (
+                encode_ldp_q_offset(30, 31, 31, -1024),
+                0xAD60_7FFE,
+                "ldp q30, q31, [sp, #-0x400]",
+            ),
+            (
+                encode_stp_q_offset(8, 17, 30, 1008),
+                0xAD1F_C7C8,
+                "stp q8, q17, [x30, #0x3f0]",
+            ),
+            (
+                encode_ldp_q_offset(8, 17, 30, 1008),
+                0xAD5F_C7C8,
+                "ldp q8, q17, [x30, #0x3f0]",
+            ),
+            (
+                encode_stp_q_offset(0, 1, 0, 0),
+                0xAD00_0400,
+                "stp q0, q1, [x0]",
+            ),
+            (
+                encode_ldp_q_offset(0, 1, 0, 0),
+                0xAD40_0400,
+                "ldp q0, q1, [x0]",
+            ),
+        ]
+    }
+
+    #[test]
+    fn state_encoders_agree_with_llvm_mc() {
+        for (bytes, expected, text) in state_encodings() {
+            assert_eq!(
+                u32::from_le_bytes(bytes),
+                expected,
+                "`{text}`: {:#010x} is not what llvm-mc emits",
+                u32::from_le_bytes(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn state_encoders_decode_as_what_was_meant() {
+        let cs = Capstone::new()
+            .arm64()
+            .mode(arch::arm64::ArchMode::Arm)
+            .build()
+            .expect("capstone");
+        for (bytes, _, text) in state_encodings() {
+            let insns = cs.disasm_all(&bytes, 0x1000).expect("disassembly");
+            let decoded: Vec<String> = insns
+                .iter()
+                .map(|i| {
+                    let (m, o) = (i.mnemonic().unwrap_or(""), i.op_str().unwrap_or(""));
+                    format!("{m} {o}").trim().to_string()
+                })
+                .collect();
+            assert_eq!(decoded, [text]);
+        }
     }
 }
