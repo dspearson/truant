@@ -5,6 +5,10 @@
 //! red zone, stack alignment, and displaced instruction relocation.
 //! PE32 (32-bit x86) trampolines use a smaller RegContext (40 bytes), cdecl
 //! calling convention, and absolute addresses instead of RIP-relative.
+//!
+//! Every call into a handler also keeps the hooked code's vector registers safe: the
+//! call is wrapped in `xsave`/`xrstor` where the CPU and the OS have them, see
+//! `XSAVE_COMPONENTS` and `emit_aligned_hook_call`.
 
 use anyhow::{Context, Result};
 
@@ -63,6 +67,49 @@ const RED_ZONE_NONE: i32 = 0;
 
 /// Windows x64 shadow space: 32 bytes above return address for any CALL.
 const SHADOW_SPACE: u8 = 32;
+
+/// The XSAVE state components that come back from a handler call as the hooked code had
+/// them: SSE (bit 1: xmm0-15 and MXCSR), AVX (2: the upper halves of ymm0-15) and AVX-512
+/// (5: k0-k7, 6: the upper halves of zmm0-15, 7: zmm16-31). `xsave` saves those of them
+/// that the OS has enabled (it ANDs the mask with XCR0).
+///
+/// Not in the mask:
+/// * the x87 stack (bit 0). It is not vector state, the trampolines have never saved it,
+///   and what a handler leaves in `st0` still reaches the hooked code (in 32-bit code that
+///   is where floating-point results travel);
+/// * state that an ordinary function does not use as scratch (PKRU, CET, the dead MPX);
+/// * the AMX tiles: 8 KiB that no handler touches without asking the kernel first, and
+///   more than the frame of a handler call may grow by (see [`emit_aligned_hook_call`]).
+const XSAVE_COMPONENTS: u32 = 0xE6;
+
+/// The smallest XSAVE area: the 512-byte legacy region and the 64-byte header.
+const XSAVE_MIN_SIZE: u32 = 576;
+
+/// Where the XSAVE header starts in the area, and its size. `xsave` only updates the
+/// first eight bytes of the header, and `xrstor` faults unless the rest is zero.
+const XSAVE_HEADER_OFFSET: u32 = 512;
+const XSAVE_HEADER_SIZE: u32 = 64;
+
+/// What the size cache of a handler call holds on a CPU, or under an OS, without XSAVE.
+/// (Zero means "not probed yet"; every real size is at least [`XSAVE_MIN_SIZE`].)
+const XSAVE_UNAVAILABLE: u32 = 1;
+
+/// CPUID leaf 1, ecx: the CPU has XSAVE (bit 26) and the OS has enabled it (bit 27).
+const CPUID_XSAVE_AND_OSXSAVE: u32 = (1 << 26) | (1 << 27);
+
+/// The bytes that hold the size cache of a handler call: a dword aligned to four bytes,
+/// wherever the trampoline is placed, and `int3` around it.
+const XSAVE_SIZE_CACHE_WINDOW: usize = 7;
+
+// x86-64 register numbers, as they appear in an instruction encoding.
+const REG_RCX: u8 = 1;
+const REG_RDX: u8 = 2;
+const REG_RSP: u8 = 4;
+const REG_RSI: u8 = 6;
+const REG_RDI: u8 = 7;
+const REG_R13: u8 = 13;
+const REG_R14: u8 = 14;
+const REG_R15: u8 = 15;
 
 // ---------------------------------------------------------------------------
 // ABI-abstraction helpers
@@ -148,32 +195,216 @@ fn emit_post_call_shadow(code: &mut Vec<u8>, windows_abi: bool) {
     }
 }
 
-/// Emit the call into a hook handler on a stack that is aligned for the ABI, whatever
-/// `rsp` was at the hook site.
+/// `mov dst, src` between two 64-bit registers.
+fn emit_mov_reg_reg(code: &mut Vec<u8>, dst: u8, src: u8) {
+    code.push(0x48 | ((src >> 3) << 2) | (dst >> 3));
+    code.push(0x89);
+    code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
+}
+
+/// Emit the four bytes of a 32-bit operand that is not known yet (a displacement for
+/// [`patch_rel32`], or an absolute address) and return their offset.
+fn emit_placeholder32(code: &mut Vec<u8>) -> usize {
+    code.extend_from_slice(&[0; 4]);
+    code.len() - 4
+}
+
+/// Point the rel32 operand at `operand`, the last four bytes of its instruction, to the
+/// code offset `target`.
+fn patch_rel32(code: &mut [u8], operand: usize, target: usize) -> Result<()> {
+    let rel = crate::addr::rel32(operand as u64 + 4, target as u64)?;
+    code[operand..operand + 4].copy_from_slice(&rel.to_le_bytes());
+    Ok(())
+}
+
+/// Emit the subroutine that works out how large an XSAVE area a handler call needs. It is
+/// entered with `call` and returns the size in `eax`, or [`XSAVE_UNAVAILABLE`] when the CPU
+/// or the OS has no XSAVE. It clobbers `eax`, `ebx`, `ecx`, `edx`, `esi` and `edi`, and
+/// pushes one word.
 ///
-/// The handler must be entered with `rsp % 16 == 8` (so `rsp % 16 == 0` at the `call`).
-/// A fixed `sub rsp, 8` is only right at a function entry; behind a `push` (a post hook
-/// after the displaced `push rbp`) or in the middle of a function the stack is off by 8.
-/// So align dynamically, and keep the unaligned `rsp` in the aligned frame itself rather
-/// than in a register: a handler is free to clobber callee-saved registers (the
+/// The size is the largest `offset + size` of the components of [`XSAVE_COMPONENTS`] that
+/// the CPU has (CPUID leaf 0xD), and at least [`XSAVE_MIN_SIZE`]. It goes by what the CPU
+/// has and not by what XCR0 enables at this moment, because an OS may enable more later
+/// (macOS turns AVX-512 on for a thread when it first uses it); `xsave` never writes more
+/// than the enabled components.
+///
+/// No instruction here needs a REX prefix or encodes an address, so the same bytes serve
+/// the 64-bit and the 32-bit trampolines, wherever they are placed.
+///
+/// ```text
+///   xor  eax, eax ; cpuid ; cmp eax, 0xD ; jb .none      ; is there a leaf 0xD?
+///   mov  eax, 1 ; cpuid                                  ; ecx = feature flags
+///   and  ecx, 0x0C000000 ; cmp ecx, 0x0C000000 ; jne .none   ; XSAVE and OSXSAVE
+///   mov  eax, 0xD ; xor ecx, ecx ; cpuid                 ; eax = the components the CPU has
+///   and  eax, XSAVE_COMPONENTS
+///   mov  esi, eax ; shr esi, 2                           ; bit 0 of esi: component 2
+///   mov  edi, 576                                        ; the size so far
+///   mov  ecx, 2                                          ; the component
+/// .next:
+///   shr  esi, 1 ; jnc .skip                              ; wanted, and the CPU has it?
+///   push rcx
+///   mov  eax, 0xD ; cpuid                                ; eax = its size, ebx = its offset
+///   add  eax, ebx
+///   pop  rcx
+///   cmp  eax, edi ; jbe .skip
+///   mov  edi, eax
+/// .skip:
+///   inc  ecx
+///   test esi, esi ; jnz .next                            ; more components?
+///   mov  eax, edi
+///   ret
+/// .none:
+///   mov  eax, 1
+///   ret
+/// ```
+fn emit_xsave_size_probe(code: &mut Vec<u8>) -> Result<()> {
+    let mut to_none = Vec::with_capacity(2);
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+    code.extend_from_slice(&[0x83, 0xF8, 0x0D]); // cmp eax, 0xD
+    to_none.push(emit_jcc_rel8(code, 0x72)); // jb .none
+
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+    code.extend_from_slice(&[0x81, 0xE1]); // and ecx, XSAVE | OSXSAVE
+    code.extend_from_slice(&CPUID_XSAVE_AND_OSXSAVE.to_le_bytes());
+    code.extend_from_slice(&[0x81, 0xF9]); // cmp ecx, XSAVE | OSXSAVE
+    code.extend_from_slice(&CPUID_XSAVE_AND_OSXSAVE.to_le_bytes());
+    to_none.push(emit_jcc_rel8(code, 0x75)); // jne .none
+
+    code.extend_from_slice(&[0xB8, 0x0D, 0x00, 0x00, 0x00]); // mov eax, 0xD
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+    code.push(0x25); // and eax, XSAVE_COMPONENTS
+    code.extend_from_slice(&XSAVE_COMPONENTS.to_le_bytes());
+    code.extend_from_slice(&[0x89, 0xC6]); // mov esi, eax
+    code.extend_from_slice(&[0xC1, 0xEE, 0x02]); // shr esi, 2
+    code.push(0xBF); // mov edi, XSAVE_MIN_SIZE
+    code.extend_from_slice(&XSAVE_MIN_SIZE.to_le_bytes());
+    code.extend_from_slice(&[0xB9, 0x02, 0x00, 0x00, 0x00]); // mov ecx, 2
+
+    let next = code.len();
+    code.extend_from_slice(&[0xD1, 0xEE]); // shr esi, 1
+    let jnc_skip = emit_jcc_rel8(code, 0x73); // jnc .skip
+    code.push(0x51); // push rcx
+    code.extend_from_slice(&[0xB8, 0x0D, 0x00, 0x00, 0x00]); // mov eax, 0xD
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+    code.extend_from_slice(&[0x01, 0xD8]); // add eax, ebx
+    code.push(0x59); // pop rcx
+    code.extend_from_slice(&[0x39, 0xF8]); // cmp eax, edi
+    let jbe_skip = emit_jcc_rel8(code, 0x76); // jbe .skip
+    code.extend_from_slice(&[0x89, 0xC7]); // mov edi, eax
+    let skip = code.len();
+    patch_rel8(code, jnc_skip, skip)?;
+    patch_rel8(code, jbe_skip, skip)?;
+    code.extend_from_slice(&[0xFF, 0xC1]); // inc ecx
+    code.extend_from_slice(&[0x85, 0xF6]); // test esi, esi
+    let jnz_next = emit_jcc_rel8(code, 0x75); // jnz .next
+    patch_rel8(code, jnz_next, next)?;
+    code.extend_from_slice(&[0x89, 0xF8]); // mov eax, edi
+    code.push(0xC3); // ret
+
+    let none = code.len();
+    for operand in to_none {
+        patch_rel8(code, operand, none)?;
+    }
+    code.push(0xB8); // mov eax, XSAVE_UNAVAILABLE
+    code.extend_from_slice(&XSAVE_UNAVAILABLE.to_le_bytes());
+    code.push(0xC3); // ret
+    Ok(())
+}
+
+/// Emit the size cache of a handler call, [`XSAVE_SIZE_CACHE_WINDOW`] bytes that are never
+/// executed, and return the offset of its dword. The dword starts as zero: not probed yet.
+///
+/// Two threads may store the size at the same time while a third reads it, so the store
+/// must not be torn: the dword is aligned to four bytes in memory. `current_va` is the
+/// address of `code[0]`.
+fn emit_xsave_size_cache(code: &mut Vec<u8>, current_va: u64) -> usize {
+    let pad = ((4 - (current_va.wrapping_add(code.len() as u64)) % 4) % 4) as usize;
+    code.resize(code.len() + pad, 0xCC);
+    let cache = code.len();
+    code.extend_from_slice(&0u32.to_le_bytes());
+    code.resize(code.len() + XSAVE_SIZE_CACHE_WINDOW - 4 - pad, 0xCC);
+    cache
+}
+
+/// Emit the call into a hook handler: on a stack that is aligned for the ABI, whatever
+/// `rsp` was at the hook site, and with the hooked code's vector state put back afterwards.
+///
+/// **Alignment.** The handler must be entered with `rsp % 16 == 8` (so `rsp % 16 == 0` at
+/// the `call`). A fixed `sub rsp, 8` is only right at a function entry; behind a `push` (a
+/// post hook after the displaced `push rbp`) or in the middle of a function the stack is
+/// off by 8. So align dynamically, and keep the unaligned `rsp` in the aligned frame itself
+/// rather than in a register: a handler is free to clobber callee-saved registers (the
 /// trampoline restores them from the RegContext), but it never writes to the caller's
 /// frame above its own return address.
 ///
+/// **Vector state.** The callers save xmm0-15 with `movdqu` in the 256 bytes below the
+/// RegContext, and restore them from there after the handler (so a handler can still read
+/// and edit them at `RegContext - 256 + 16 * n`). That is all of a register only on a CPU
+/// without AVX. A handler that uses AVX or AVX-512, or calls something that does (the
+/// string functions of glibc end with `vzeroupper`, which zeroes the upper half of every
+/// ymm register), would destroy the rest. So the frame also holds an XSAVE area for
+/// [`XSAVE_COMPONENTS`]: saved before the call, restored after it and before the callers
+/// reload xmm0-15, which leaves the upper halves alone.
+///
+/// The size of the area depends on the CPU. The first time a call site runs it asks CPUID
+/// ([`emit_xsave_size_probe`]) and keeps the answer in a dword of its own inside the block
+/// ([`emit_xsave_size_cache`]); the segment that holds the trampolines is writable in every
+/// format. On a CPU or under an OS without XSAVE the frame is the plain aligned one, as it
+/// was before the area existed.
+///
 /// ```text
-/// mov  rax, rsp        ; rax is saved in the RegContext and is reloaded below
-/// and  rsp, -16
-/// push rax             ; two pushes keep rsp 16-aligned; [rsp] = the old rsp
-/// push rax
-/// sub  rsp, 32         ; Windows x64 shadow space, allocated after aligning
-/// <load handler into rax>
-/// call rax
-/// add  rsp, 32
-/// pop  rsp             ; rsp = [rsp] = the old rsp
+///   mov  r13, <arg1> ; mov r14, <arg2>    ; park the arguments: the probe clobbers them
+///   mov  eax, [size]                      ; 0: not probed, 1: no XSAVE, else the size
+///   test eax, eax ; jnz .sized
+///   call .probe
+///   mov  [size], eax
+/// .sized:
+///   mov  r15, rsp                         ; the unaligned rsp
+///   cmp  eax, 1 ; je .plain
+///   sub  rsp, rax ; and rsp, -64          ; the area: `xsave` wants it 64-byte aligned
+///   push r15 ; push r15                   ; [rsp] = the old rsp, [rsp+8] != 0: an area
+///   lea  rcx, [rsp+16+512] ; xor edx, edx
+///   mov  [rcx], rdx ... mov [rcx+56], rdx ; zero the header of the area
+///   mov  eax, XSAVE_COMPONENTS            ; edx:eax = the components
+///   xsave64 [rsp+16]
+///   jmp  .call
+/// .probe: ... ret
+/// [size]: .long 0
+/// .plain:
+///   and  rsp, -16
+///   push 0 ; push r15                     ; [rsp] = the old rsp, [rsp+8] = 0: no area
+/// .call:
+///   mov  <arg1>, r13 ; mov <arg2>, r14
+///   sub  rsp, 32                          ; Windows x64 shadow space, after aligning
+///   <load handler into rax>
+///   call rax
+///   add  rsp, 32
+///   cmp  qword [rsp+8], 0 ; je .done
+///   mov  eax, XSAVE_COMPONENTS ; xor edx, edx
+///   xrstor64 [rsp+16]
+/// .done:
+///   pop  rsp                              ; rsp = [rsp] = the old rsp
 /// ```
 ///
-/// `and` clobbers the flags, which is fine: they are in the RegContext and restored from
-/// there. The caller has already set up the handler's arguments (`rdi`/`rcx`, `rsi`/`rdx`)
-/// relative to the unaligned `rsp`.
+/// Both frames leave `rsp` 16-byte aligned at the `call`: 64-byte aligned less two pushes,
+/// or 16-byte aligned less two pushes. Nothing is stored below `rsp`, so a signal that
+/// arrives in the middle finds everything in place.
+///
+/// Every general register and the flags are in the RegContext and are restored from it,
+/// so the block may use them freely; it leaves `rbp` alone, so that a handler that walks
+/// frame pointers still finds the frames of the hooked code. The caller has set up the
+/// handler's arguments (`rdi`/`rcx`, `rsi`/`rdx`); the block hands them over unchanged.
+///
+/// The area is 832 bytes with AVX, and with AVX-512 2432 (the layout of AMD) or 2688 (that
+/// of Intel): together with the padding less than a page below memory that the callers
+/// have just written, so `rsp` can be lowered in one step without probing for a guard page
+/// (Windows grows a stack one page at a time).
+///
+/// `current_va` is the address of `code[0]`. The block has the same length at every
+/// address.
 fn emit_aligned_hook_call(
     code: &mut Vec<u8>,
     current_va: u64,
@@ -181,14 +412,85 @@ fn emit_aligned_hook_call(
     hook_data_va: u64,
     shellcode_va: Option<u64>,
     windows_abi: bool,
-) {
-    code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+) -> Result<()> {
+    // Where the XSAVE area is in the frame: above the two words pushed below it.
+    const AREA: u8 = 16;
+    let (arg1, arg2) = if windows_abi {
+        (REG_RCX, REG_RDX)
+    } else {
+        (REG_RDI, REG_RSI)
+    };
+
+    emit_mov_reg_reg(code, REG_R13, arg1);
+    emit_mov_reg_reg(code, REG_R14, arg2);
+
+    // eax = the size of the XSAVE area: cached, or probed and then cached.
+    code.extend_from_slice(&[0x8B, 0x05]); // mov eax, [rip+size]
+    let load_size = emit_placeholder32(code);
+    code.extend_from_slice(&[0x85, 0xC0]); // test eax, eax
+    let jnz_sized = emit_jcc_rel8(code, 0x75); // jnz .sized
+    code.push(0xE8); // call .probe
+    let call_probe = emit_placeholder32(code);
+    code.extend_from_slice(&[0x89, 0x05]); // mov [rip+size], eax
+    let store_size = emit_placeholder32(code);
+    let sized = code.len();
+    patch_rel8(code, jnz_sized, sized)?;
+
+    emit_mov_reg_reg(code, REG_R15, REG_RSP);
+    code.extend_from_slice(&[0x83, 0xF8, XSAVE_UNAVAILABLE as u8]); // cmp eax, 1
+    code.extend_from_slice(&[0x0F, 0x84]); // je .plain
+    let je_plain = emit_placeholder32(code);
+
+    // The frame with an XSAVE area.
+    code.extend_from_slice(&[0x48, 0x29, 0xC4]); // sub rsp, rax
+    code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xC0]); // and rsp, -64
+    code.extend_from_slice(&[0x41, 0x57, 0x41, 0x57]); // push r15; push r15
+    code.extend_from_slice(&[0x48, 0x8D, 0x8C, 0x24]); // lea rcx, [rsp + AREA + header]
+    code.extend_from_slice(&(u32::from(AREA) + XSAVE_HEADER_OFFSET).to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+    code.extend_from_slice(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+    for offset in (8..XSAVE_HEADER_SIZE as u8).step_by(8) {
+        code.extend_from_slice(&[0x48, 0x89, 0x51, offset]); // mov [rcx+offset], rdx
+    }
+    code.push(0xB8); // mov eax, XSAVE_COMPONENTS (edx is zero)
+    code.extend_from_slice(&XSAVE_COMPONENTS.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x0F, 0xAE, 0x64, 0x24, AREA]); // xsave64 [rsp+AREA]
+    code.push(0xE9); // jmp .call
+    let jmp_call = emit_placeholder32(code);
+
+    // Off the usual path: the probe and the size cache.
+    let probe = code.len();
+    patch_rel32(code, call_probe, probe)?;
+    emit_xsave_size_probe(code)?;
+    let size = emit_xsave_size_cache(code, current_va);
+    patch_rel32(code, load_size, size)?;
+    patch_rel32(code, store_size, size)?;
+
+    // The plain frame.
+    let plain = code.len();
+    patch_rel32(code, je_plain, plain)?;
     code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
-    code.extend_from_slice(&[0x50, 0x50]); // push rax; push rax
+    code.extend_from_slice(&[0x6A, 0x00]); // push 0
+    code.extend_from_slice(&[0x41, 0x57]); // push r15
+
+    let call = code.len();
+    patch_rel32(code, jmp_call, call)?;
+    emit_mov_reg_reg(code, arg1, REG_R13);
+    emit_mov_reg_reg(code, arg2, REG_R14);
     emit_pre_call_shadow(code, windows_abi);
     emit_hook_call(code, current_va, source, hook_data_va, shellcode_va);
     emit_post_call_shadow(code, windows_abi);
+
+    code.extend_from_slice(&[0x48, 0x83, 0x7C, 0x24, 0x08, 0x00]); // cmp qword [rsp+8], 0
+    let je_done = emit_jcc_rel8(code, 0x74); // je .done
+    code.push(0xB8); // mov eax, XSAVE_COMPONENTS
+    code.extend_from_slice(&XSAVE_COMPONENTS.to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+    code.extend_from_slice(&[0x48, 0x0F, 0xAE, 0x6C, 0x24, AREA]); // xrstor64 [rsp+AREA]
+    let done = code.len();
+    patch_rel8(code, je_done, done)?;
     code.push(0x5C); // pop rsp
+    Ok(())
 }
 
 /// Return the red zone size for the given ABI.
@@ -559,7 +861,7 @@ fn generate_x86_64_chained_hook_trampoline(
             hook_data_va,
             shellcode_vas[i],
             windows_abi,
-        );
+        )?;
 
         // Fixup per-hook condition skip.
         if let Some(fixup_pos) = per_hook_fixup {
@@ -708,7 +1010,7 @@ fn generate_x86_64_mixed_chain_trampoline(
             hook_data_va,
             shellcode_vas[i],
             windows_abi,
-        );
+        )?;
 
         if let Some(fixup_pos) = cond_fixup {
             let target = code.len();
@@ -769,7 +1071,7 @@ fn generate_x86_64_mixed_chain_trampoline(
             hook_data_va,
             shellcode_vas[i],
             windows_abi,
-        );
+        )?;
 
         if let Some(fixup_pos) = cond_fixup {
             let target = code.len();
@@ -1010,6 +1312,10 @@ fn emit_restore_regs(code: &mut Vec<u8>) {
 ///
 /// Uses movdqu (unaligned 128-bit move) since stack alignment is not guaranteed
 /// to be 16-byte at this point.
+///
+/// These are the low 128 bits only, and the copies that a handler can read and edit
+/// (they sit right below the RegContext). The rest of the vector state is saved around
+/// each handler call, see [`emit_aligned_hook_call`].
 fn emit_save_xmm(code: &mut Vec<u8>) {
     // sub rsp, 256
     code.extend_from_slice(&[0x48, 0x81, 0xEC]);
@@ -1042,6 +1348,9 @@ fn emit_save_xmm(code: &mut Vec<u8>) {
 }
 
 /// Restore XMM0-XMM15 from the stack and deallocate (256 bytes).
+///
+/// The loads must stay legacy SSE `movdqu`: unlike its VEX form, it leaves bits 128 and
+/// up of the register alone, which `xrstor` has just put back after the handler call.
 fn emit_restore_xmm(code: &mut Vec<u8>) {
     for i in 0u8..16 {
         let offset = (i as i32) * 16;
@@ -1282,7 +1591,7 @@ fn generate_pre_hook_trampoline(
         hook_data_va,
         shellcode_va,
         windows_abi,
-    );
+    )?;
 
     // 7b. Fixup condition skip target (jumps here to skip the hook call).
     if let Some(fixup_pos) = cond_fixup {
@@ -1386,7 +1695,7 @@ fn generate_post_hook_trampoline(
         hook_data_va,
         shellcode_va,
         windows_abi,
-    );
+    )?;
 
     // 8b. Fixup condition skip target.
     if let Some(fixup_pos) = cond_fixup {
@@ -1482,7 +1791,7 @@ fn generate_replace_hook_trampoline(
         hook_data_va,
         shellcode_va,
         windows_abi,
-    );
+    )?;
 
     // 9. Restore all registers (hook may have modified RegContext)
     emit_restore_xmm(&mut code);
@@ -1943,7 +2252,7 @@ fn build_return_common_x86_64(
         rctx.hook_data_va,
         rctx.shellcode_va,
         windows_abi,
-    );
+    )?;
 
     if let Some(fixup_pos) = toggle_fixup {
         let target = code.len();
@@ -2092,7 +2401,8 @@ fn emit_restore_regs_pe32(code: &mut Vec<u8>) {
 }
 
 /// Emit the PE32 handler call: build the cdecl argument frame on a 16-byte aligned
-/// stack, load the handler address into eax, call it and restore `esp`.
+/// stack, load the handler address into eax, call it and restore `esp`, with the hooked
+/// code's vector state put back afterwards.
 ///
 /// The handler gets `RegContext*` and then `extra_args`. GCC for 32-bit Windows assumes
 /// `esp % 16 == 0` at every `call` (the i386 convention), but `esp` at a hook site can be
@@ -2100,39 +2410,129 @@ fn emit_restore_regs_pe32(code: &mut Vec<u8>) {
 /// frame itself, above the arguments, because a handler may clobber callee-saved
 /// registers and cdecl lets it overwrite its own argument slots.
 ///
+/// The PE32 trampolines save no vector register themselves (there is nothing like the
+/// `movdqu` area of the 64-bit ones), so without more a handler that touches xmm0-7, or
+/// calls a C runtime function that does, changes them under the hooked code. As in
+/// [`emit_aligned_hook_call`], the frame therefore holds an XSAVE area for
+/// [`XSAVE_COMPONENTS`] when the CPU and the OS have XSAVE, sized by the same probe and
+/// cached in a dword of the block; without XSAVE the frame is the plain one and nothing
+/// is saved, as before.
+///
 /// ```text
-/// mov  eax, esp            ; eax = &RegContext, the top of the trampoline's frame
-/// and  esp, -16
-/// sub  esp, 16             ; [esp+0..12) the arguments, [esp+12] the old esp
-/// mov  [esp+12], eax
-/// mov  [esp], eax          ; arg1 = &RegContext
-/// mov  dword [esp+4*n], x  ; the extra arguments
-/// <load handler into eax>
-/// call eax
-/// mov  esp, [esp+12]
+///   mov  eax, [size]                      ; 0: not probed, 1: no XSAVE, else the size
+///   test eax, eax ; jnz .sized
+///   call .probe
+///   mov  [size], eax
+/// .sized:
+///   mov  esi, esp                         ; esi = &RegContext, the unaligned esp
+///   cmp  eax, 1 ; je .plain
+///   sub  esp, eax ; and esp, -64          ; the area, 64-byte aligned
+///   sub  esp, 32                          ; the frame below it
+///   mov  [esp+16], esi                    ; [esp+16] != 0: there is an area
+///   lea  ecx, [esp+32+512] ; xor edx, edx
+///   mov  [ecx], edx ... mov [ecx+60], edx ; zero the header of the area
+///   mov  eax, XSAVE_COMPONENTS            ; edx:eax = the components
+///   xsave [esp+32]
+///   jmp  .call
+/// .probe: ... ret
+/// [size]: .long 0
+/// .plain:
+///   and  esp, -16
+///   sub  esp, 32
+///   and  dword [esp+16], 0                ; no area
+/// .call:
+///   mov  [esp+12], esi                    ; the old esp, above the three argument slots
+///   mov  [esp], esi                       ; arg1 = &RegContext
+///   mov  dword [esp+4*n], x               ; the extra arguments
+///   <load handler into eax>
+///   call eax
+///   cmp  dword [esp+16], 0 ; je .done
+///   mov  eax, XSAVE_COMPONENTS ; xor edx, edx
+///   xrstor [esp+32]
+/// .done:
+///   mov  esp, [esp+12]
 /// ```
 ///
-/// `and` clobbers the flags; they are in the RegContext and restored from it.
+/// `esp` is 16-byte aligned at the `call` in both frames (64-byte aligned less 32, or
+/// 16-byte aligned less 32). The flags and every general register are in the RegContext
+/// and restored from it; `ebp` is left alone for handlers that walk frame pointers.
 ///
-/// Returns the code offset of each extra argument's immediate, for later fix-ups.
+/// `current_va` is the address of `code[0]`. Returns the code offset of each extra
+/// argument's immediate, for later fix-ups.
 fn emit_hook_call_pe32(
     code: &mut Vec<u8>,
+    current_va: u64,
     source: &HookSource,
     hook_data_va: u64,
     shellcode_va: Option<u64>,
     extra_args: &[u32],
-) -> Vec<usize> {
-    // The frame has room for RegContext* and two more arguments.
+) -> Result<Vec<usize>> {
+    // The frame: three argument slots, the old esp, the "there is an area" word and
+    // padding up to the XSAVE area.
+    const OLD_ESP: u8 = 12;
+    const HAS_AREA: u8 = 16;
+    const AREA: u8 = 32;
     assert!(
         extra_args.len() <= 2,
         "PE32 hook call frame holds 3 arguments"
     );
 
-    code.extend_from_slice(&[0x89, 0xE0]); // mov eax, esp
+    // eax = the size of the XSAVE area: cached, or probed and then cached.
+    code.push(0xA1); // mov eax, [size]
+    let load_size = emit_placeholder32(code);
+    code.extend_from_slice(&[0x85, 0xC0]); // test eax, eax
+    let jnz_sized = emit_jcc_rel8(code, 0x75); // jnz .sized
+    code.push(0xE8); // call .probe
+    let call_probe = emit_placeholder32(code);
+    code.push(0xA3); // mov [size], eax
+    let store_size = emit_placeholder32(code);
+    let sized = code.len();
+    patch_rel8(code, jnz_sized, sized)?;
+
+    code.extend_from_slice(&[0x89, 0xE6]); // mov esi, esp
+    code.extend_from_slice(&[0x83, 0xF8, XSAVE_UNAVAILABLE as u8]); // cmp eax, 1
+    code.extend_from_slice(&[0x0F, 0x84]); // je .plain
+    let je_plain = emit_placeholder32(code);
+
+    // The frame with an XSAVE area.
+    code.extend_from_slice(&[0x29, 0xC4]); // sub esp, eax
+    code.extend_from_slice(&[0x83, 0xE4, 0xC0]); // and esp, -64
+    code.extend_from_slice(&[0x83, 0xEC, AREA]); // sub esp, 32
+    code.extend_from_slice(&[0x89, 0x74, 0x24, HAS_AREA]); // mov [esp+16], esi
+    code.extend_from_slice(&[0x8D, 0x8C, 0x24]); // lea ecx, [esp + AREA + header]
+    code.extend_from_slice(&(u32::from(AREA) + XSAVE_HEADER_OFFSET).to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+    code.extend_from_slice(&[0x89, 0x11]); // mov [ecx], edx
+    for offset in (4..XSAVE_HEADER_SIZE as u8).step_by(4) {
+        code.extend_from_slice(&[0x89, 0x51, offset]); // mov [ecx+offset], edx
+    }
+    code.push(0xB8); // mov eax, XSAVE_COMPONENTS (edx is zero)
+    code.extend_from_slice(&XSAVE_COMPONENTS.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0xAE, 0x64, 0x24, AREA]); // xsave [esp+AREA]
+    code.push(0xE9); // jmp .call
+    let jmp_call = emit_placeholder32(code);
+
+    // Off the usual path: the probe and the size cache, which 32-bit code addresses
+    // absolutely.
+    let probe = code.len();
+    patch_rel32(code, call_probe, probe)?;
+    emit_xsave_size_probe(code)?;
+    let size = emit_xsave_size_cache(code, current_va);
+    let size_va = va32(current_va + size as u64)?.to_le_bytes();
+    code[load_size..load_size + 4].copy_from_slice(&size_va);
+    code[store_size..store_size + 4].copy_from_slice(&size_va);
+
+    // The plain frame.
+    let plain = code.len();
+    patch_rel32(code, je_plain, plain)?;
     code.extend_from_slice(&[0x83, 0xE4, 0xF0]); // and esp, -16
-    code.extend_from_slice(&[0x83, 0xEC, 0x10]); // sub esp, 16
-    code.extend_from_slice(&[0x89, 0x44, 0x24, 0x0C]); // mov [esp+12], eax
-    code.extend_from_slice(&[0x89, 0x04, 0x24]); // mov [esp], eax   (arg1)
+    code.extend_from_slice(&[0x83, 0xEC, AREA]); // sub esp, 32
+    code.extend_from_slice(&[0x83, 0x64, 0x24, HAS_AREA, 0x00]); // and dword [esp+16], 0
+
+    let call = code.len();
+    patch_rel32(code, jmp_call, call)?;
+    code.extend_from_slice(&[0x89, 0x74, 0x24, OLD_ESP]); // mov [esp+12], esi
+    code.extend_from_slice(&[0x89, 0x34, 0x24]); // mov [esp], esi   (arg1)
     let mut fixups = Vec::with_capacity(extra_args.len());
     for (i, &arg) in extra_args.iter().enumerate() {
         // mov dword [esp + 4*(i+1)], imm32
@@ -2160,8 +2560,17 @@ fn emit_hook_call_pe32(
     }
 
     code.extend_from_slice(&[0xFF, 0xD0]); // call eax
-    code.extend_from_slice(&[0x8B, 0x64, 0x24, 0x0C]); // mov esp, [esp+12]
-    fixups
+
+    code.extend_from_slice(&[0x83, 0x7C, 0x24, HAS_AREA, 0x00]); // cmp dword [esp+16], 0
+    let je_done = emit_jcc_rel8(code, 0x74); // je .done
+    code.push(0xB8); // mov eax, XSAVE_COMPONENTS
+    code.extend_from_slice(&XSAVE_COMPONENTS.to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+    code.extend_from_slice(&[0x0F, 0xAE, 0x6C, 0x24, AREA]); // xrstor [esp+AREA]
+    let done = code.len();
+    patch_rel8(code, je_done, done)?;
+    code.extend_from_slice(&[0x8B, 0x64, 0x24, OLD_ESP]); // mov esp, [esp+12]
+    Ok(fixups)
 }
 
 /// Emit PE32 toggle check: load byte from absolute address, test, jz to skip.
@@ -2309,7 +2718,14 @@ fn generate_pe32_pre_hook_trampoline(
     };
 
     // 4. Call handler
-    emit_hook_call_pe32(&mut code, &hook.source, hook_data_va, shellcode_va, &[]);
+    emit_hook_call_pe32(
+        &mut code,
+        trampoline_va,
+        &hook.source,
+        hook_data_va,
+        shellcode_va,
+        &[],
+    )?;
 
     // 5. Fixup skips
     if let Some(fixup_pos) = cond_fixup {
@@ -2389,7 +2805,14 @@ fn generate_pe32_post_hook_trampoline(
     };
 
     // 5. Call handler
-    emit_hook_call_pe32(&mut code, &hook.source, hook_data_va, shellcode_va, &[]);
+    emit_hook_call_pe32(
+        &mut code,
+        trampoline_va,
+        &hook.source,
+        hook_data_va,
+        shellcode_va,
+        &[],
+    )?;
 
     // 6. Fixup skips
     if let Some(fixup_pos) = cond_fixup {
@@ -2446,8 +2869,14 @@ fn generate_pe32_replace_hook_trampoline(
 
     // 4. Call the handler with (RegContext*, stub_va). The stub address is not known
     // yet: emit a placeholder for arg2 and fix it up once the stub is placed.
-    let stub_fixup_pos =
-        emit_hook_call_pe32(&mut code, &hook.source, hook_data_va, shellcode_va, &[0])[0];
+    let stub_fixup_pos = emit_hook_call_pe32(
+        &mut code,
+        trampoline_va,
+        &hook.source,
+        hook_data_va,
+        shellcode_va,
+        &[0],
+    )?[0];
 
     // 5. Restore registers
     emit_restore_regs_pe32(&mut code);
@@ -2553,7 +2982,14 @@ fn generate_pe32_chained_hook_trampoline(
             None
         };
 
-        emit_hook_call_pe32(&mut code, &hook.source, hook_data_va, shellcode_vas[i], &[]);
+        emit_hook_call_pe32(
+            &mut code,
+            trampoline_va,
+            &hook.source,
+            hook_data_va,
+            shellcode_vas[i],
+            &[],
+        )?;
 
         if let Some(fixup_pos) = cond_fixup {
             let target = code.len();
@@ -2794,7 +3230,10 @@ fn build_return_entry_pe32(
 /// on top of the stack: slot address, register save, [toggle], handler call, restore, then
 /// `pop ecx; push dword [ecx]; mov dword [ecx], 0; ret`. Only ecx is clobbered after the
 /// final restore, and every i386 Windows calling convention treats it as caller-saved.
+/// `common_va` is where the code will be placed (the handler call addresses its size
+/// cache absolutely).
 fn build_return_common_pe32(
+    common_va: u64,
     pool_va: u64,
     hook: &ResolvedHook,
     rctx: &ReturnHookContext,
@@ -2820,11 +3259,12 @@ fn build_return_common_pe32(
 
     emit_hook_call_pe32(
         &mut code,
+        common_va,
         &hook.source,
         rctx.hook_data_va,
         rctx.shellcode_va,
         &[],
-    );
+    )?;
 
     if let Some(fixup_pos) = toggle_fixup {
         let target = code.len();
@@ -2855,9 +3295,9 @@ fn generate_return_hook_trampolines_pe32(
     );
     let common_va = stubs_va + RETURN_STUB_TABLE;
 
-    let probe = build_return_common_pe32(common_va, hook, rctx)?;
+    let probe = build_return_common_pe32(common_va, common_va, hook, rctx)?;
     let pool_va = return_pool_va(common_va, probe.len());
-    let common = build_return_common_pe32(pool_va, hook, rctx)?;
+    let common = build_return_common_pe32(common_va, pool_va, hook, rctx)?;
     anyhow::ensure!(
         common.len() == probe.len(),
         "return hook at 0x{:x}: the length of the return code depends on the pool address",
@@ -3101,10 +3541,30 @@ mod tests {
         }
     }
 
-    /// PE32: the handler's argument frame is built on an `esp` that was aligned to 16.
+    /// PE32: the handler's argument frame is built on an `esp` that was aligned to 16, with
+    /// or without an XSAVE area above it.
     #[test]
     fn test_pe32_handler_calls_align_the_stack_dynamically() {
-        let aligned_frame = [0x89, 0xE0, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x10];
+        // sub esp, eax; and esp, -64; sub esp, 32
+        let frame_with_area = [0x29, 0xC4, 0x83, 0xE4, 0xC0, 0x83, 0xEC, 0x20];
+        // and esp, -16; sub esp, 32
+        let plain_frame = [0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x20];
+        // mov esp, [esp+12]
+        let restore_esp = [0x8B, 0x64, 0x24, 0x0C];
+        let check = |name: &str, code: &[u8]| {
+            assert!(
+                code.windows(8).any(|w| w == frame_with_area),
+                "PE32 {name} hook must align esp before the call (XSAVE frame)"
+            );
+            assert!(
+                code.windows(6).any(|w| w == plain_frame),
+                "PE32 {name} hook must align esp before the call (plain frame)"
+            );
+            assert!(
+                code.windows(4).any(|w| w == restore_esp),
+                "PE32 {name} hook must restore esp after the call"
+            );
+        };
         for mode in [HookMode::Pre, HookMode::Post, HookMode::Replace] {
             let hook = make_test_hook_pe32(mode);
             let tramp = generate_hook_trampoline(
@@ -3116,29 +3576,855 @@ mod tests {
                 None,
             )
             .expect("PE32 trampoline");
-            assert!(
-                tramp.code.windows(8).any(|w| w == aligned_frame),
-                "PE32 {mode:?} hook must align esp before the call"
-            );
-            // `mov esp, [esp+12]` after the call restores the unaligned esp.
-            assert!(
-                tramp.code.windows(4).any(|w| w == [0x8B, 0x64, 0x24, 0x0C]),
-                "PE32 {mode:?} hook must restore esp after the call"
-            );
+            check(&format!("{mode:?}"), &tramp.code);
         }
         // The return hook's common code builds the same frame.
         let hook = make_test_hook_pe32(HookMode::Return);
         let (_, blob) =
             generate_return_hook_trampolines(&return_ctx(None), &hook, TargetAbi::Win32)
                 .expect("PE32 return hook");
+        check("return", &blob.code);
+    }
+
+    // -----------------------------------------------------------------------
+    // Vector state around handler calls (B5)
+    // -----------------------------------------------------------------------
+
+    /// Names for addresses inside a handler call block.
+    struct Labels(std::collections::BTreeMap<u64, &'static str>);
+
+    impl iced_x86::SymbolResolver for Labels {
+        fn symbol(
+            &mut self,
+            _instruction: &iced_x86::Instruction,
+            _operand: u32,
+            _instruction_operand: Option<u32>,
+            address: u64,
+            _address_size: u32,
+        ) -> Option<iced_x86::SymbolResult<'_>> {
+            self.0
+                .get(&address)
+                .map(|name| iced_x86::SymbolResult::with_str(address, name))
+        }
+    }
+
+    /// The labels of a handler call block, in the order in which its branches refer to
+    /// them: the head, the probe ([`emit_xsave_size_probe`]) and the tail.
+    const HOOK_CALL_BRANCHES: [&str; 10] = [
+        ".sized", ".probe", ".plain", ".call", ".none", ".none", ".skip", ".skip", ".next", ".done",
+    ];
+
+    /// Disassemble a handler call block (`code`, generated for the address `va`) the way
+    /// its documentation shows it: with its labels by name and the size cache as one line.
+    /// `handler_va` is what the block calls.
+    fn list_hook_call(bits: u32, code: &[u8], va: u64, handler_va: u64) -> Vec<String> {
+        use iced_x86::{FlowControl, Formatter, IntelFormatter, Mnemonic};
+        let insns = decode(bits, code, va);
+
+        // The size cache: the dword that the first load reads, inside the seven bytes
+        // that follow the second `ret` of the probe.
+        let load = insns
+            .iter()
+            .find(|i| i.mnemonic() == Mnemonic::Mov && i.op0_register() == iced_x86::Register::EAX)
+            .expect("the block starts by loading the cached size");
+        let size_va = if bits == 64 {
+            load.ip_rel_memory_address()
+        } else {
+            load.memory_displacement64()
+        };
+        let probe_va = insns
+            .iter()
+            .find(|i| i.mnemonic() == Mnemonic::Call && i.flow_control() == FlowControl::Call)
+            .expect("the block calls the probe")
+            .near_branch_target();
+        let window_va = insns
+            .iter()
+            .filter(|i| i.ip() >= probe_va && i.mnemonic() == Mnemonic::Ret)
+            .nth(1)
+            .expect("the probe has two exits")
+            .next_ip();
+        let window_end = window_va + XSAVE_SIZE_CACHE_WINDOW as u64;
         assert!(
-            blob.code.windows(8).any(|w| w == aligned_frame),
-            "PE32 return hook must align esp before the call"
+            window_va <= size_va && size_va + 4 <= window_end,
+            "the size cache {size_va:#x} is not in its window at {window_va:#x}"
         );
+        assert_eq!(size_va % 4, 0, "the size cache must be aligned");
+        let window = &code[(window_va - va) as usize..(window_end - va) as usize];
+        for (i, &byte) in window.iter().enumerate() {
+            let in_dword = (size_va..size_va + 4).contains(&(window_va + i as u64));
+            assert_eq!(
+                byte,
+                if in_dword { 0x00 } else { 0xCC },
+                "window {window:02x?}"
+            );
+        }
+
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(size_va, "size");
+        labels.insert(handler_va, "handler");
+        let branches = insns
+            .iter()
+            .filter(|i| !(window_va..window_end).contains(&i.ip()))
+            .filter(|i| i.near_branch_target() != 0);
+        for (branch, name) in branches.zip(HOOK_CALL_BRANCHES) {
+            let previous = labels.insert(branch.near_branch_target(), name);
+            assert!(
+                previous.is_none() || previous == Some(name),
+                "{name} and {previous:?} are the same address"
+            );
+        }
+        assert_eq!(
+            labels.len(),
+            8 + 2,
+            "eight code labels, the size cache and the handler: {labels:x?}"
+        );
+        assert_eq!(
+            labels.get(&window_end),
+            Some(&".plain"),
+            "the plain frame follows the size cache"
+        );
+
+        let mut formatter =
+            IntelFormatter::with_options(Some(Box::new(Labels(labels.clone()))), None);
+        formatter.options_mut().set_hex_prefix("0x");
+        formatter.options_mut().set_hex_suffix("");
+        formatter.options_mut().set_uppercase_hex(false);
+        formatter
+            .options_mut()
+            .set_space_after_operand_separator(false);
+        formatter.options_mut().set_show_branch_size(false);
+        formatter.options_mut().set_rip_relative_addresses(false);
+        let mut lines = Vec::new();
+        for insn in &insns {
+            if (window_va..window_end).contains(&insn.ip()) {
+                if insn.ip() == window_va {
+                    lines.push("[size]".to_string());
+                }
+                continue;
+            }
+            if let Some(name) = labels.get(&insn.ip()) {
+                lines.push(format!("{name}:"));
+            }
+            let mut text = String::new();
+            formatter.format(insn, &mut text);
+            lines.push(text);
+        }
+        lines
+    }
+
+    /// The probe as it must read in both modes; only the name of the pushed register
+    /// differs (`rcx` or `ecx`).
+    fn probe_listing(counter: &str) -> Vec<String> {
+        [
+            ".probe:",
+            "xor eax,eax",
+            "cpuid",
+            "cmp eax,0xd",
+            "jb .none",
+            "mov eax,1",
+            "cpuid",
+            "and ecx,0xc000000",
+            "cmp ecx,0xc000000",
+            "jne .none",
+            "mov eax,0xd",
+            "xor ecx,ecx",
+            "cpuid",
+            "and eax,0xe6",
+            "mov esi,eax",
+            "shr esi,2",
+            "mov edi,0x240",
+            "mov ecx,2",
+            ".next:",
+            "shr esi,1",
+            "jae .skip",
+            "push COUNTER",
+            "mov eax,0xd",
+            "cpuid",
+            "add eax,ebx",
+            "pop COUNTER",
+            "cmp eax,edi",
+            "jbe .skip",
+            "mov edi,eax",
+            ".skip:",
+            "inc ecx",
+            "test esi,esi",
+            "jne .next",
+            "mov eax,edi",
+            "ret",
+            ".none:",
+            "mov eax,1",
+            "ret",
+            "[size]",
+        ]
+        .iter()
+        .map(|line| line.replace("COUNTER", counter))
+        .collect()
+    }
+
+    fn lines(text: &[&str]) -> Vec<String> {
+        text.iter().map(|line| line.to_string()).collect()
+    }
+
+    /// The whole x86-64 block, both frames: what `emit_aligned_hook_call` documents. The
+    /// plain frame (a CPU without XSAVE) cannot run on a machine that has XSAVE, so this
+    /// listing is its proof: `.plain` aligns, pushes a zero where the other frame has a
+    /// non-zero word, and `je .done` then skips `xrstor`.
+    #[test]
+    fn test_x86_64_handler_call_block_listing() {
+        const VA: u64 = 0x60_0000;
+        const HANDLER: u64 = 0x50_0000;
+        let source = HookSource::Shellcode(vec![0xC3]);
+        for windows_abi in [false, true] {
+            let mut code = Vec::new();
+            emit_aligned_hook_call(
+                &mut code,
+                VA,
+                &source,
+                0x58_0000,
+                Some(HANDLER),
+                windows_abi,
+            )
+            .expect("block");
+            let (arg1, arg2) = if windows_abi {
+                ("rcx", "rdx")
+            } else {
+                ("rdi", "rsi")
+            };
+
+            let mut expected = vec![format!("mov r13,{arg1}"), format!("mov r14,{arg2}")];
+            expected.extend(lines(&[
+                "mov eax,[size]",
+                "test eax,eax",
+                "jne .sized",
+                "call .probe",
+                "mov [size],eax",
+                ".sized:",
+                "mov r15,rsp",
+                "cmp eax,1",
+                "je .plain",
+                "sub rsp,rax",
+                "and rsp,0xffffffffffffffc0",
+                "push r15",
+                "push r15",
+                "lea rcx,[rsp+0x210]",
+                "xor edx,edx",
+                "mov [rcx],rdx",
+                "mov [rcx+8],rdx",
+                "mov [rcx+0x10],rdx",
+                "mov [rcx+0x18],rdx",
+                "mov [rcx+0x20],rdx",
+                "mov [rcx+0x28],rdx",
+                "mov [rcx+0x30],rdx",
+                "mov [rcx+0x38],rdx",
+                "mov eax,0xe6",
+                "xsave64 [rsp+0x10]",
+                "jmp .call",
+            ]));
+            expected.extend(probe_listing("rcx"));
+            expected.extend(lines(&[
+                ".plain:",
+                "and rsp,0xfffffffffffffff0",
+                "push 0",
+                "push r15",
+                ".call:",
+            ]));
+            expected.push(format!("mov {arg1},r13"));
+            expected.push(format!("mov {arg2},r14"));
+            if windows_abi {
+                expected.push("sub rsp,0x20".to_string());
+            }
+            expected.extend(lines(&["lea rax,[handler]", "call rax"]));
+            if windows_abi {
+                expected.push("add rsp,0x20".to_string());
+            }
+            expected.extend(lines(&[
+                "cmp qword ptr [rsp+8],0",
+                "je .done",
+                "mov eax,0xe6",
+                "xor edx,edx",
+                "xrstor64 [rsp+0x10]",
+                ".done:",
+                "pop rsp",
+            ]));
+            assert_eq!(
+                list_hook_call(64, &code, VA, HANDLER),
+                expected,
+                "win={windows_abi}"
+            );
+        }
+    }
+
+    /// The whole PE32 block, both frames: what `emit_hook_call_pe32` documents.
+    #[test]
+    fn test_pe32_handler_call_block_listing() {
+        const VA: u64 = 0x60_0000;
+        const HANDLER: u64 = 0x50_0000;
+        let source = HookSource::Shellcode(vec![0xC3]);
+        let mut code = Vec::new();
+        let fixups =
+            emit_hook_call_pe32(&mut code, VA, &source, 0x58_0000, Some(HANDLER), &[0x1234])
+                .expect("block");
+        assert_eq!(fixups.len(), 1);
+        assert_eq!(code[fixups[0]..fixups[0] + 4], 0x1234u32.to_le_bytes());
+
+        let mut expected = lines(&[
+            "mov eax,[size]",
+            "test eax,eax",
+            "jne .sized",
+            "call .probe",
+            "mov [size],eax",
+            ".sized:",
+            "mov esi,esp",
+            "cmp eax,1",
+            "je .plain",
+            "sub esp,eax",
+            "and esp,0xffffffc0",
+            "sub esp,0x20",
+            "mov [esp+0x10],esi",
+            "lea ecx,[esp+0x220]",
+            "xor edx,edx",
+            "mov [ecx],edx",
+        ]);
+        expected.extend(
+            (4..64)
+                .step_by(4)
+                .map(|offset| format!("mov [ecx+{offset:#x}],edx")),
+        );
+        expected.extend(lines(&["mov eax,0xe6", "xsave [esp+0x20]", "jmp .call"]));
+        expected.extend(probe_listing("ecx"));
+        expected.extend(lines(&[
+            ".plain:",
+            "and esp,0xfffffff0",
+            "sub esp,0x20",
+            "and dword ptr [esp+0x10],0",
+            ".call:",
+            "mov [esp+0xc],esi",
+            "mov [esp],esi",
+            "mov dword ptr [esp+4],0x1234",
+            "mov eax,handler",
+            "call eax",
+            "cmp dword ptr [esp+0x10],0",
+            "je .done",
+            "mov eax,0xe6",
+            "xor edx,edx",
+            "xrstor [esp+0x20]",
+            ".done:",
+            "mov esp,[esp+0xc]",
+        ]));
+        // Offsets below 10 print without the hex prefix.
+        let expected: Vec<String> = expected
+            .into_iter()
+            .map(|line| line.replace("+0x4]", "+4]").replace("+0x8]", "+8]"))
+            .collect();
+        assert_eq!(list_hook_call(32, &code, VA, HANDLER), expected);
+    }
+
+    /// The size cache is a dword that several threads store to: it has to be aligned
+    /// wherever the block lands, and the block must not change its length with the
+    /// address (the generators measure a trampoline before they place the next).
+    #[test]
+    fn test_size_cache_is_aligned_at_every_address() {
+        let source = HookSource::Shellcode(vec![0xC3]);
+        for (bits, windows_abi) in [(64, false), (64, true), (32, false)] {
+            let mut lengths = std::collections::BTreeSet::new();
+            for va in 0x60_0000u64..0x60_0008 {
+                let mut code = Vec::new();
+                if bits == 64 {
+                    emit_aligned_hook_call(
+                        &mut code,
+                        va,
+                        &source,
+                        0x58_0000,
+                        Some(0x50_0000),
+                        windows_abi,
+                    )
+                    .expect("block");
+                } else {
+                    emit_hook_call_pe32(&mut code, va, &source, 0x58_0000, Some(0x50_0000), &[])
+                        .expect("block");
+                }
+                // The listing checks the window and the alignment of the dword.
+                let listing = list_hook_call(bits, &code, va, 0x50_0000);
+                assert_eq!(
+                    listing
+                        .iter()
+                        .filter(|line| line.contains("[size]"))
+                        .count(),
+                    3,
+                    "the load, the store and the cache itself"
+                );
+                lengths.insert(code.len());
+            }
+            assert_eq!(
+                lengths.len(),
+                1,
+                "bits={bits} win={windows_abi}: {lengths:?}"
+            );
+        }
+        // A PE32 trampoline above 4 GiB cannot address its cache.
+        let mut code = Vec::new();
         assert!(
-            blob.code.windows(4).any(|w| w == [0x8B, 0x64, 0x24, 0x0C]),
-            "PE32 return hook must restore esp after the call"
+            emit_hook_call_pe32(&mut code, u64::from(u32::MAX), &source, 0, Some(0), &[]).is_err()
         );
+    }
+
+    /// Every x86-64 trampoline that calls a handler does it through the block, once per
+    /// handler: one `xsave64`/`xrstor64` pair per `call rax`, and no handler call without.
+    #[test]
+    fn test_every_x86_64_handler_call_saves_the_vector_state() {
+        use iced_x86::{Code, Mnemonic};
+        fn check(name: &str, code: &[u8], va: u64, handlers: usize) {
+            let insns = decode(64, code, va);
+            let count =
+                |mnemonic: Mnemonic| insns.iter().filter(|i| i.mnemonic() == mnemonic).count();
+            let calls = insns.iter().filter(|i| i.code() == Code::Call_rm64).count();
+            assert_eq!(calls, handlers, "{name}: handler calls");
+            assert_eq!(count(Mnemonic::Xsave64), handlers, "{name}: xsave64");
+            assert_eq!(count(Mnemonic::Xrstor64), handlers, "{name}: xrstor64");
+        }
+        // Displaced code that decodes linearly, unlike a relocated `call`.
+        for abi in [TargetAbi::SysV64, TargetAbi::Win64] {
+            for mode in [HookMode::Pre, HookMode::Post, HookMode::Replace] {
+                let mut hook = make_test_hook(mode);
+                hook.condition = Some(condition("rax", CondOp::Ne, 0));
+                let tramp = generate_hook_trampoline(
+                    0x600000,
+                    &hook,
+                    0x500000,
+                    Some(0x500000),
+                    abi,
+                    Some(0x580000),
+                )
+                .expect("trampoline");
+                check(&format!("{mode:?}/{abi:?}"), &tramp.code, tramp.va, 1);
+            }
+            let (pre, post) = (
+                make_test_hook(HookMode::Pre),
+                make_test_hook(HookMode::Post),
+            );
+            for (name, hooks) in [
+                ("chain", vec![&pre, &pre, &pre]),
+                ("mixed chain", vec![&pre, &post, &post]),
+            ] {
+                let n = hooks.len();
+                let tramp = generate_chained_hook_trampoline(
+                    0x600000,
+                    &hooks,
+                    0x500000,
+                    &vec![Some(0x500000); n],
+                    abi,
+                    &vec![None; n],
+                )
+                .expect("chain");
+                check(&format!("{name}/{abi:?}"), &tramp.code, tramp.va, n);
+            }
+            let ret = make_test_hook(HookMode::Return);
+            let (entry, blob) =
+                generate_return_hook_trampolines(&return_ctx(Some(0x580100)), &ret, abi)
+                    .expect("return hook");
+            check(
+                &format!("return/{abi:?}"),
+                common_code(&blob),
+                blob.va + RETURN_STUB_TABLE,
+                1,
+            );
+            // The entry trampoline of a return hook calls no handler and saves nothing.
+            let entry_insns = decode(64, &entry.code, entry.va);
+            assert!(
+                !entry_insns
+                    .iter()
+                    .any(|i| i.mnemonic() == Mnemonic::Xsave64 || i.code() == Code::Call_rm64)
+            );
+        }
+    }
+
+    /// The PE32 counterpart: one `xsave`/`xrstor` pair per `call eax`.
+    #[test]
+    fn test_every_pe32_handler_call_saves_the_vector_state() {
+        use iced_x86::{Code, Mnemonic};
+        fn check(name: &str, code: &[u8], va: u64, handlers: usize) {
+            let insns = decode(32, code, va);
+            let count =
+                |mnemonic: Mnemonic| insns.iter().filter(|i| i.mnemonic() == mnemonic).count();
+            let calls = insns.iter().filter(|i| i.code() == Code::Call_rm32).count();
+            assert_eq!(calls, handlers, "{name}: handler calls");
+            assert_eq!(count(Mnemonic::Xsave), handlers, "{name}: xsave");
+            assert_eq!(count(Mnemonic::Xrstor), handlers, "{name}: xrstor");
+        }
+        for mode in [HookMode::Pre, HookMode::Post, HookMode::Replace] {
+            let mut hook = make_test_hook_pe32(mode);
+            hook.condition = Some(condition("eax", CondOp::Ne, 0));
+            let tramp = generate_hook_trampoline(
+                0x600000,
+                &hook,
+                0x500000,
+                Some(0x500000),
+                TargetAbi::Win32,
+                Some(0x580000),
+            )
+            .expect("trampoline");
+            check(&format!("{mode:?}"), &tramp.code, tramp.va, 1);
+        }
+        let pre = make_test_hook_pe32(HookMode::Pre);
+        let tramp = generate_chained_hook_trampoline(
+            0x600000,
+            &[&pre, &pre, &pre],
+            0x500000,
+            &[Some(0x500000); 3],
+            TargetAbi::Win32,
+            &[None; 3],
+        )
+        .expect("chain");
+        check("chain", &tramp.code, tramp.va, 3);
+        let ret = make_test_hook_pe32(HookMode::Return);
+        let (_, blob) =
+            generate_return_hook_trampolines(&return_ctx(Some(0x580100)), &ret, TargetAbi::Win32)
+                .expect("return hook");
+        check("return", common_code(&blob), blob.va + RETURN_STUB_TABLE, 1);
+    }
+
+    /// The size that CPUID leaf 0xD gives for [`XSAVE_COMPONENTS`], worked out in Rust.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[allow(unused_unsafe)] // the intrinsics are `unsafe fn` in older toolchains
+    fn xsave_area_size_from_cpuid() -> u32 {
+        use std::arch::x86_64::{__cpuid, __cpuid_count};
+        // SAFETY: every x86-64 CPU has CPUID.
+        unsafe {
+            if __cpuid(0).eax < 0xD {
+                return XSAVE_UNAVAILABLE;
+            }
+            if __cpuid(1).ecx & CPUID_XSAVE_AND_OSXSAVE != CPUID_XSAVE_AND_OSXSAVE {
+                return XSAVE_UNAVAILABLE;
+            }
+            let present = __cpuid_count(0xD, 0).eax & XSAVE_COMPONENTS;
+            let mut size = XSAVE_MIN_SIZE;
+            for component in 2..32 {
+                if present & (1 << component) != 0 {
+                    let leaf = __cpuid_count(0xD, component);
+                    size = size.max(leaf.eax + leaf.ebx);
+                }
+            }
+            size
+        }
+    }
+
+    /// Machine code in executable memory: a function that takes nothing and returns `eax`.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    struct Jit {
+        memory: *mut libc::c_void,
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    impl Jit {
+        const SIZE: usize = 4096;
+
+        /// `None` on a system that hands out no memory that is writable and executable.
+        fn new(code: &[u8]) -> Option<Jit> {
+            assert!(code.len() <= Self::SIZE);
+            // SAFETY: a fresh anonymous mapping, unmapped when the value is dropped.
+            let memory = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    Self::SIZE,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if memory == libc::MAP_FAILED {
+                eprintln!("SKIP: no writable and executable memory on this system");
+                return None;
+            }
+            // SAFETY: the mapping is writable and at least as long as the code.
+            unsafe {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), memory.cast::<u8>(), code.len());
+            }
+            Some(Jit { memory })
+        }
+
+        /// Where the code is.
+        fn address(&self) -> usize {
+            self.memory as usize
+        }
+
+        fn call(&self) -> u32 {
+            // SAFETY: the code is a function that takes nothing, returns eax and keeps the
+            // callee-saved registers (what `probe_function` builds).
+            unsafe {
+                let function =
+                    std::mem::transmute::<*mut libc::c_void, extern "C" fn() -> u32>(self.memory);
+                function()
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    impl Drop for Jit {
+        fn drop(&mut self) {
+            // SAFETY: the mapping of `new`, which nothing uses any more.
+            unsafe {
+                libc::munmap(self.memory, Self::SIZE);
+            }
+        }
+    }
+
+    /// The probe as a C function: `push rbx; call probe; pop rbx; ret; probe: ...` (the
+    /// probe clobbers `rbx`, which a C function has to keep).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    fn probe_function() -> Vec<u8> {
+        let mut code = vec![0x53, 0xE8, 0x02, 0x00, 0x00, 0x00, 0x5B, 0xC3];
+        emit_xsave_size_probe(&mut code).expect("probe");
+        code
+    }
+
+    /// Run the probe on this CPU: it must return what CPUID says, and `xsave` with the
+    /// mask of the trampolines must stay inside an area of that size.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn test_xsave_size_probe_on_this_cpu() {
+        let Some(probe) = Jit::new(&probe_function()) else {
+            return;
+        };
+        let size = probe.call();
+        assert_eq!(size, xsave_area_size_from_cpuid());
+
+        if size == XSAVE_UNAVAILABLE {
+            assert!(!std::is_x86_feature_detected!("avx"), "AVX needs XSAVE");
+            return;
+        }
+        assert!(size >= XSAVE_MIN_SIZE && size % 8 == 0, "{size}");
+        if std::is_x86_feature_detected!("avx") {
+            assert!(
+                size >= 832,
+                "the upper halves of ymm0-15 end at 832, got {size}"
+            );
+        }
+        if std::is_x86_feature_detected!("avx512f") {
+            // 64 + 512 + 1024 bytes more: right behind AVX on AMD, from 1088 on Intel.
+            assert!(
+                size >= 2432,
+                "the AVX-512 state ends at 2432 or later, got {size}"
+            );
+        }
+
+        #[repr(C, align(64))]
+        struct Area([u8; 8192]);
+        let mut area = Area([0xA5; 8192]);
+        area.0[XSAVE_HEADER_OFFSET as usize..][..XSAVE_HEADER_SIZE as usize].fill(0);
+        // SAFETY: the probe found XSAVE enabled; the area is 64-byte aligned, its header
+        // is zero, and it is larger than any XSAVE area.
+        unsafe {
+            std::arch::asm!(
+                "xsave64 [{area}]",
+                area = in(reg) area.0.as_mut_ptr(),
+                in("eax") XSAVE_COMPONENTS,
+                in("edx") 0u32,
+                options(nostack),
+            );
+        }
+        assert!(
+            area.0[size as usize..].iter().all(|&byte| byte == 0xA5),
+            "xsave wrote past the {size} bytes that the probe allows for"
+        );
+        let saved = u64::from_le_bytes(area.0[512..520].try_into().unwrap());
+        assert_eq!(
+            saved & !u64::from(XSAVE_COMPONENTS),
+            0,
+            "xsave saved components outside the mask: {saved:#x}"
+        );
+    }
+
+    /// A CPU as CPUID describes it to the probe.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    struct FakeCpu {
+        name: &'static str,
+        /// CPUID.0: eax, the highest leaf.
+        max_leaf: u32,
+        /// CPUID.1: ecx, the feature flags.
+        features: u32,
+        /// CPUID.(0xD, 0): eax, the state components that the CPU has.
+        components: u32,
+        /// CPUID.(0xD, n) for those of them from 2 up: `(n, size, offset)`.
+        layout: &'static [(u32, u32, u32)],
+        /// What the probe has to make of it.
+        size: u32,
+    }
+
+    /// What [`answer_cpuid`] works with: the code in which `ud2` stands for `cpuid`, and
+    /// the CPU to answer for.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    struct Emulation {
+        code: std::ops::Range<usize>,
+        cpu: &'static FakeCpu,
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    static EMULATION: std::sync::atomic::AtomicPtr<Emulation> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+    /// The SIGILL handler of [`test_xsave_size_probe_on_other_cpus`]: do what `cpuid` does
+    /// on the CPU of [`EMULATION`] and step over the `ud2` that took its place. Where
+    /// `cpuid` sets a register that the probe has no business reading, it gets junk.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    extern "C" fn answer_cpuid(
+        _signal: libc::c_int,
+        _info: *mut libc::siginfo_t,
+        context: *mut libc::c_void,
+    ) {
+        const JUNK: u32 = 0xDEAD_BEEF;
+        // SAFETY: the kernel gives a SA_SIGINFO handler the context of the interrupted code,
+        // and the test keeps what `EMULATION` points to alive while it points there.
+        unsafe {
+            let registers = &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs;
+            let emulation = EMULATION.load(std::sync::atomic::Ordering::SeqCst);
+            let rip = registers[libc::REG_RIP as usize] as usize;
+            if emulation.is_null() || !(*emulation).code.contains(&rip) {
+                // Somebody else's illegal instruction: let it happen again, unhandled.
+                libc::signal(libc::SIGILL, libc::SIG_DFL);
+                return;
+            }
+            let cpu = (*emulation).cpu;
+            let leaf = registers[libc::REG_RAX as usize] as u32;
+            let sub_leaf = registers[libc::REG_RCX as usize] as u32;
+            let [eax, ebx, ecx, edx] = match (leaf, sub_leaf) {
+                (0, _) => [cpu.max_leaf, JUNK, JUNK, JUNK],
+                (1, _) => [JUNK, JUNK, cpu.features, JUNK],
+                (0xD, 0) if cpu.max_leaf >= 0xD => [cpu.components, JUNK, JUNK, JUNK],
+                (0xD, n) if cpu.max_leaf >= 0xD => {
+                    match cpu.layout.iter().find(|component| component.0 == n) {
+                        Some(&(_, size, offset)) => [size, offset, JUNK, JUNK],
+                        None => [JUNK; 4],
+                    }
+                }
+                _ => [JUNK; 4],
+            };
+            registers[libc::REG_RAX as usize] = i64::from(eax);
+            registers[libc::REG_RBX as usize] = i64::from(ebx);
+            registers[libc::REG_RCX as usize] = i64::from(ecx);
+            registers[libc::REG_RDX as usize] = i64::from(edx);
+            registers[libc::REG_RIP as usize] += 2;
+        }
+    }
+
+    /// Run the probe on CPUs that are not here: `ud2` takes the place of every `cpuid` in
+    /// it, and a signal handler answers from a table. This is where the probe meets
+    /// AVX-512 in both layouts, components that it has to skip, and no XSAVE at all.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn test_xsave_size_probe_on_other_cpus() {
+        const ALL: u32 = u32::MAX;
+        const XSAVE: u32 = 1 << 26;
+        const OSXSAVE: u32 = 1 << 27;
+        const BOTH: u32 = XSAVE | OSXSAVE;
+        // x87, SSE, AVX, MPX (3, 4), AVX-512 (5, 6, 7) and PKRU (9), as Intel lays them out.
+        const INTEL: &[(u32, u32, u32)] = &[
+            (2, 256, 576),
+            (3, 64, 960),
+            (4, 64, 1024),
+            (5, 64, 1088),
+            (6, 512, 1152),
+            (7, 1024, 1664),
+            (9, 8, 2688),
+        ];
+        // The same without MPX, and the AMX tiles (17, 18) on top.
+        const INTEL_AMX: &[(u32, u32, u32)] = &[
+            (2, 256, 576),
+            (5, 64, 1088),
+            (6, 512, 1152),
+            (7, 1024, 1664),
+            (9, 8, 2688),
+            (17, 64, 2752),
+            (18, 8192, 2816),
+        ];
+        // AMD puts AVX-512 right behind AVX.
+        const AMD: &[(u32, u32, u32)] = &[
+            (2, 256, 576),
+            (5, 64, 832),
+            (6, 512, 896),
+            (7, 1024, 1408),
+            (9, 8, 2432),
+        ];
+        // No real CPU: the component that ends highest is not the last one.
+        const ANY_ORDER: &[(u32, u32, u32)] = &[(2, 256, 2000), (5, 64, 576)];
+        const NONE: u32 = XSAVE_UNAVAILABLE;
+        const fn fake(
+            name: &'static str,
+            max_leaf: u32,
+            features: u32,
+            components: u32,
+            layout: &'static [(u32, u32, u32)],
+            size: u32,
+        ) -> FakeCpu {
+            FakeCpu {
+                name,
+                max_leaf,
+                features,
+                components,
+                layout,
+                size,
+            }
+        }
+        // Name, highest leaf, feature flags, components, their layout, the expected size.
+        static CPUS: [FakeCpu; 11] = [
+            fake("Intel, AVX-512 and MPX", 0x16, ALL, 0x2FF, INTEL, 2688),
+            fake("Intel, AMX", 0x20, BOTH, 0x0006_02E7, INTEL_AMX, 2688),
+            fake("AMD, AVX-512", 0x10, ALL, 0x2E7, AMD, 2432),
+            fake("AMD, AVX and PKRU", 0x10, ALL, 0x207, AMD, 832),
+            fake("AVX, no leaf above 0xD", 0xD, ALL, 0x7, INTEL, 832),
+            fake("SSE only", 0xD, ALL, 0x3, &[], XSAVE_MIN_SIZE),
+            fake("any order", 0xD, ALL, 0x27, ANY_ORDER, 2256),
+            fake("no XSAVE", 0x16, !BOTH, 0x2FF, INTEL, NONE),
+            fake("XSAVE without the OS", 0x16, !OSXSAVE, 0x2FF, INTEL, NONE),
+            fake("OSXSAVE alone", 0x16, !XSAVE, 0x2FF, INTEL, NONE),
+            fake("no leaf 0xD", 0xC, ALL, 0x2FF, INTEL, NONE),
+        ];
+
+        let mut code = probe_function();
+        let cpuids: Vec<usize> = decode(64, &code, 0)
+            .iter()
+            .filter(|insn| insn.mnemonic() == iced_x86::Mnemonic::Cpuid)
+            .map(|insn| insn.ip() as usize)
+            .collect();
+        assert_eq!(cpuids.len(), 4, "the probe asks CPUID in four places");
+        for at in cpuids {
+            code[at..at + 2].copy_from_slice(&[0x0F, 0x0B]); // ud2
+        }
+        let Some(probe) = Jit::new(&code) else {
+            return;
+        };
+
+        let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+            answer_cpuid;
+        // SAFETY: all-zero is a valid `sigaction`; the handler only reads the tables above
+        // and writes the context it is given, and the old action is put back below.
+        let previous = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler as libc::sighandler_t;
+            action.sa_flags = libc::SA_SIGINFO;
+            libc::sigemptyset(&mut action.sa_mask);
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGILL, &action, &mut previous), 0);
+            previous
+        };
+
+        let mut sizes = Vec::new();
+        for cpu in &CPUS {
+            let mut emulation = Emulation {
+                code: probe.address()..probe.address() + code.len(),
+                cpu,
+            };
+            EMULATION.store(&mut emulation, std::sync::atomic::Ordering::SeqCst);
+            sizes.push((cpu.name, probe.call()));
+            EMULATION.store(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+        }
+        // SAFETY: `previous` is what `sigaction` returned above.
+        unsafe {
+            libc::sigaction(libc::SIGILL, &previous, std::ptr::null_mut());
+        }
+
+        let expected: Vec<(&str, u32)> = CPUS.iter().map(|cpu| (cpu.name, cpu.size)).collect();
+        assert_eq!(sizes, expected);
     }
 
     #[test]

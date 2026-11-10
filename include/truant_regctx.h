@@ -14,6 +14,13 @@
  *   - the program counter: rip (x86_64), eip (x86), pc (AArch64). It holds the
  *     hooked address (the target of the hook).
  *
+ * The vector registers are not in the context. On x86_64 and x86 a handler may
+ * use SSE, AVX and AVX-512 freely, and call library functions that do: the
+ * trampoline saves that state of the hooked code around the handler (with
+ * XSAVE) and puts it back afterwards, whatever the handler left in the
+ * registers. On a CPU or under an OS without XSAVE this covers xmm0-xmm15 on
+ * x86_64 and nothing on x86. The x87 stack is never saved.
+ *
  * On x86_64: pointer is in RDI (System V) or RCX (Windows).
  * On AArch64: pointer is in X0.
  * On x86 (PE32): pointer is on top of stack [ESP+4].
