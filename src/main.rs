@@ -372,37 +372,123 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
                 result.heap_san_intercepted,
             );
         }
-        if let Some(ref so_path) = result.preload_lib_path {
-            println!("  heap sanitiser: LD_PRELOAD library generated");
-            println!();
-            println!("  Run with:");
-            println!("    LD_PRELOAD={} {}", so_path.display(), output.display());
+        // The hints below are command lines: they have to work from any directory, so the
+        // program is named by its absolute path like the libraries are.
+        let program = std::path::absolute(&output).unwrap_or_else(|_| output.clone());
+        if let Some(ref lib) = result.preload_lib_path {
+            for line in companion_hint("heap sanitiser", lib, &program) {
+                println!("{line}");
+            }
         }
-        if let Some(ref so_path) = result.sidecar_san_lib_path {
-            println!("  sidecar sanitiser: LD_PRELOAD library generated");
-            println!();
-            println!("  Auto-detected when present next to target binary.");
-            println!("  Manual run:");
-            println!("    LD_PRELOAD={} {}", so_path.display(), output.display());
+        if let Some(ref lib) = result.sidecar_san_lib_path {
+            for line in companion_hint("sidecar sanitiser", lib, &program) {
+                println!("{line}");
+            }
+            println!("  (Auto-detected when present next to the target binary.)");
         }
         if result.hooks_applied > 0 {
             println!("  hooks: {} applied", result.hooks_applied);
         }
-        if let Some(ref so_path) = result.hook_preload_lib_path {
-            println!("  hook companion: LD_PRELOAD library generated");
-            println!();
-            println!("  Run with:");
-            println!("    LD_PRELOAD={} {}", so_path.display(), output.display());
+        if let Some(ref lib) = result.hook_preload_lib_path {
+            for line in companion_hint("hook companion", lib, &program) {
+                println!("{line}");
+            }
         }
     }
 
     Ok(())
 }
 
+/// A path as one word of a POSIX shell command line, quoted only when it has to be.
+fn shell_word(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./+-=:@%,".contains(c));
+    if plain {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+/// What to tell the user about the companion library `lib` that was generated for `what`
+/// ("heap sanitiser", ...): how the rewritten `program` gets to load it. The kind of
+/// library says which loader is involved: a Windows DLL is imported by the rewritten file
+/// itself, a macOS dylib is inserted by dyld, anything else by the ELF dynamic loader.
+fn companion_hint(what: &str, lib: &Path, program: &Path) -> Vec<String> {
+    let extension = lib.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if extension.eq_ignore_ascii_case("dll") {
+        return vec![
+            format!("  {what}: companion DLL generated: {}", lib.display()),
+            "  The rewritten program imports it: keep the DLL in the same directory as the \
+             program."
+                .to_string(),
+        ];
+    }
+    let variable = if extension == "dylib" {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    };
+    vec![
+        format!("  {what}: {variable} library generated"),
+        String::new(),
+        "  Run with:".to_string(),
+        format!("    {variable}={} {}", shell_word(lib), shell_word(program)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::colour_allowed;
+    use super::{colour_allowed, companion_hint, shell_word};
     use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn the_run_hint_names_the_right_loader_variable() {
+        let program = Path::new("/work/out");
+        let elf = companion_hint(
+            "heap sanitiser",
+            Path::new("/work/out.heap_san.so"),
+            program,
+        );
+        assert_eq!(
+            elf.last().unwrap(),
+            "    LD_PRELOAD=/work/out.heap_san.so /work/out"
+        );
+        assert!(elf[0].contains("heap sanitiser: LD_PRELOAD library"));
+
+        let macho = companion_hint(
+            "hook companion",
+            Path::new("/work/out.hook_preload.dylib"),
+            program,
+        );
+        assert_eq!(
+            macho.last().unwrap(),
+            "    DYLD_INSERT_LIBRARIES=/work/out.hook_preload.dylib /work/out"
+        );
+
+        // A DLL is not preloaded: the rewritten file imports it. No LD_PRELOAD line.
+        let pe = companion_hint(
+            "heap sanitiser",
+            Path::new("/work/out.exe.heap_san.dll"),
+            Path::new("/work/out.exe"),
+        );
+        assert!(pe.iter().all(|l| !l.contains("LD_PRELOAD")), "{pe:?}");
+        assert!(pe[0].contains("/work/out.exe.heap_san.dll"), "{pe:?}");
+        assert!(pe[1].contains("same directory"), "{pe:?}");
+    }
+
+    #[test]
+    fn paths_are_quoted_for_the_shell_only_when_needed() {
+        assert_eq!(shell_word(Path::new("/a/b-c_d.e+f")), "/a/b-c_d.e+f");
+        assert_eq!(shell_word(Path::new("/my dir/out")), "'/my dir/out'");
+        assert_eq!(shell_word(Path::new("/it's/out")), r"'/it'\''s/out'");
+        assert_eq!(shell_word(Path::new("/a/$HOME;rm")), "'/a/$HOME;rm'");
+        assert_eq!(shell_word(Path::new("")), "''");
+    }
 
     #[test]
     fn colour_only_on_a_terminal_and_never_with_no_color() {

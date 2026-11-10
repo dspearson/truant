@@ -135,10 +135,16 @@ fn printed_library_path_is_absolute_even_for_relative_arguments() {
             case.flag
         );
         assert!(lib.exists(), "{}: {lib:?} does not exist", case.flag);
+        // The program half of the line is absolute too: `out` alone is not even a command.
+        let program = PathBuf::from(program);
+        assert!(
+            program.is_absolute(),
+            "{}: the program {program:?} is not named by an absolute path\n{stdout}",
+            case.flag
+        );
 
-        // The library works when the program is started from another directory.
+        // The printed line works when it is run from another directory.
         let elsewhere = test_dir();
-        let program = work.path().join(program);
         let got = run_with_library(&program, &lib, elsewhere.path(), "overflow");
         assert_not_ignored(&got);
         if case.detects_overflow {
