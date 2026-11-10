@@ -337,17 +337,23 @@ fn damaged_elf_files_give_errors_not_panics() {
     }
 }
 
-/// The configuration `fuzz_elf_patch` derives from the last byte of its input (and the entry
-/// point from the ELF header), so that the checked-in inputs replay exactly what the fuzzer
-/// ran.
-fn fuzz_config(data: &[u8]) -> Option<truant::RewriteConfig> {
+/// The configuration the fuzz target of `format` derives from the last byte of its input
+/// (`fuzz_elf_patch` also takes the entry point from the ELF header; the PE and Mach-O
+/// targets only switch the forkserver and the coverage), so that the checked-in inputs
+/// replay exactly what the fuzzer ran.
+fn fuzz_config(format: &str, data: &[u8]) -> Option<truant::RewriteConfig> {
     let &flags = data.last()?;
+    let mut config = memory_config(Path::new("/nonexistent/output"));
+    config.forkserver = flags & 1 != 0;
+    if format != "elf" {
+        config.persistent_count = 1000;
+        config.no_coverage = flags & 0x80 != 0;
+        return Some(config);
+    }
     let entry = data
         .get(0x18..0x20)
         .and_then(|b| <[u8; 8]>::try_from(b).ok())
         .map(u64::from_le_bytes);
-    let mut config = memory_config(Path::new("/nonexistent/output"));
-    config.forkserver = flags & 1 != 0;
     config.heap_san = flags & 2 != 0;
     config.persistent_addr = if flags & 4 != 0 { entry } else { None };
     config.persistent_count = 1 + u32::from(flags >> 4);
@@ -369,7 +375,7 @@ fn the_inputs_that_crashed_the_fuzzer_do_not_panic_any_more() {
         };
         for entry in entries.flatten() {
             let data = std::fs::read(entry.path()).unwrap();
-            let Some(config) = fuzz_config(&data) else {
+            let Some(config) = fuzz_config(format, &data) else {
                 continue;
             };
             let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -384,10 +390,154 @@ fn the_inputs_that_crashed_the_fuzzer_do_not_panic_any_more() {
         }
     }
     assert!(
-        replayed >= 1,
-        "no regression inputs found in {}",
+        replayed >= 3,
+        "regression inputs are missing from {} (found {replayed})",
         root.display()
     );
+}
+
+/// The PE seeds of the fuzzer, damaged: the two programs that can be rewritten (MinGW,
+/// 64- and 32-bit) with and without the forkserver, and the header-only seeds.
+#[test]
+fn damaged_pe_files_give_errors_not_panics() {
+    let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/pe");
+    let config = memory_config(Path::new("/nonexistent/output"));
+    let mut forkserver_off = config.clone();
+    forkserver_off.forkserver = false;
+
+    for seed in [
+        "minimal_pe64.bin",
+        "minimal_pe32.bin",
+        "real_pe64.bin",
+        "real_pe32.bin",
+    ] {
+        let data = std::fs::read(seeds.join(seed)).unwrap();
+        survive_damage(seed, &data, iterations(600), &config);
+    }
+    for seed in ["rewritable_pe64.bin", "rewritable_pe32.bin"] {
+        let data = std::fs::read(seeds.join(seed)).unwrap();
+        for (variant, config) in [("coverage", &config), ("no-forkserver", &forkserver_off)] {
+            let label = format!("{seed}/{variant}");
+            survive_damage_of_a_working_seed(&label, &data, iterations(1500), config);
+        }
+    }
+}
+
+/// The small function the synthetic Mach-O seeds are made of: a conditional branch, so that
+/// there are blocks to instrument.
+fn macho_text(arm64: bool) -> Vec<u8> {
+    if arm64 {
+        let words: [u32; 7] = [
+            0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+            0x9100_03FD, // mov x29, sp
+            0x3400_0060, // cbz w0, .+12
+            0x5280_0020, // mov w0, #1
+            0xD503_201F, // nop
+            0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+            0xD65F_03C0, // ret
+        ];
+        let mut text: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        while text.len() < 0x40 {
+            text.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+        }
+        text
+    } else {
+        let mut text = vec![
+            0x55, // push rbp
+            0x48, 0x89, 0xE5, // mov rbp, rsp
+            0x31, 0xC0, // xor eax, eax
+            0x85, 0xFF, // test edi, edi
+            0x74, 0x05, // je +5
+            0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0x5D, // pop rbp
+            0xC3, // ret
+        ];
+        text.resize(0x40, 0x90);
+        text
+    }
+}
+
+/// Mach-O files that can be rewritten, one per shape the patcher treats differently:
+/// (name, file, address of the function in it).
+fn macho_seeds() -> Vec<(&'static str, Vec<u8>, u64)> {
+    let build = |name: &'static str, builder: MachoBuilder, arm64: bool| {
+        let builder = builder.text_bytes(&macho_text(arm64));
+        let text_va = builder.text_va();
+        (
+            name,
+            builder.symbol("_main", text_va).build().bytes,
+            text_va,
+        )
+    };
+    vec![
+        build("rewritable_x86_64", MachoBuilder::exe_x86_64(), false),
+        build("rewritable_arm64", MachoBuilder::exe_arm64(), true),
+        build(
+            "rewritable_x86_64_chained",
+            MachoBuilder::exe_x86_64().with_data().chained(),
+            false,
+        ),
+        build(
+            "rewritable_arm64_chained",
+            MachoBuilder::exe_arm64().with_data().chained(),
+            true,
+        ),
+        build(
+            "rewritable_dylib_x86_64",
+            MachoBuilder::dylib_x86_64(),
+            false,
+        ),
+        build(
+            "rewritable_dylib_arm64_chained",
+            MachoBuilder::dylib_arm64().with_data().chained(),
+            true,
+        ),
+    ]
+}
+
+/// Synthetic Mach-O files, damaged: executables and libraries for both architectures, with
+/// and without chained fixups, with the options that take different routes through the
+/// patcher.
+#[test]
+fn damaged_macho_files_give_errors_not_panics() {
+    let config = memory_config(Path::new("/nonexistent/output"));
+    let mut forkserver_off = config.clone();
+    forkserver_off.forkserver = false;
+
+    for seed in ["minimal_macho64.bin", "minimal_macho_arm64.bin"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fuzz/seeds/macho")
+            .join(seed);
+        let data = std::fs::read(&path).unwrap();
+        survive_damage(seed, &data, iterations(600), &config);
+    }
+
+    for (name, data, text_va) in macho_seeds() {
+        let mut persistent = config.clone();
+        persistent.persistent_addr = Some(text_va);
+        persistent.persistent_count = 7;
+        let mut variants = vec![("coverage", &config), ("no-forkserver", &forkserver_off)];
+        // A library has no persistent mode.
+        if !name.contains("dylib") {
+            variants.push(("persistent", &persistent));
+        }
+        for (variant, config) in variants {
+            let label = format!("{name}/{variant}");
+            survive_damage_of_a_working_seed(&label, &data, iterations(1200), config);
+        }
+    }
+}
+
+/// Writes the files of `macho_seeds` into fuzz/seeds/macho, where `fuzz_macho_patch` starts
+/// from. Run it by hand after a change to the synthetic builder:
+/// `cargo test --test rewrite_bytes_e2e write_the_macho_fuzz_seeds -- --ignored`
+#[test]
+#[ignore = "regenerates the checked-in Mach-O fuzz seeds"]
+fn write_the_macho_fuzz_seeds() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/macho");
+    for (name, data, _) in macho_seeds() {
+        std::fs::write(dir.join(format!("{name}.bin")), data).unwrap();
+    }
 }
 
 /// Set a field of the `.text` section header of an ELF64 image.

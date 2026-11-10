@@ -413,8 +413,10 @@ that is never freed; LeakSanitizer would report it when the run ends, and call i
 
 `fuzz/seeds/` is the starting corpus. An input that has crashed a target goes into
 `fuzz/regressions/<format>/`, and `cargo test --test rewrite_bytes_e2e` replays every file there.
-The same test file also damages real programs at random for a bounded time
-(`TRUANT_SMOKE_ITERATIONS=40000` makes that run much longer).
+The same test file also damages ELF, PE and Mach-O files at random for a bounded time
+(`TRUANT_SMOKE_ITERATIONS=40000` makes that run much longer). The Mach-O seeds come from the
+synthetic builder of the test suite; `cargo test --test rewrite_bytes_e2e
+write_the_macho_fuzz_seeds -- --ignored` regenerates them.
 
 ### CI matrix
 
