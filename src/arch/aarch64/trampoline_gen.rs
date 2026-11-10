@@ -3,8 +3,8 @@ use anyhow::Result;
 use crate::disasm::BasicBlock;
 use crate::traits::TrampolineGenerator;
 use crate::trampoline::{
-    InitCode, PD_CHILD_STOPPED, PD_COUNTER, PD_FIRST_PASS, PD_FS_STARTED, PREV_LOC_OFFSET,
-    PersistentWrapper, Trampoline,
+    InitCode, PD_ACTIVE, PD_CHILD_STOPPED, PD_COUNTER, PD_FIRST_PASS, PD_FS_STARTED,
+    PREV_LOC_OFFSET, PersistentWrapper, Trampoline,
 };
 
 /// AArch64 trampoline generator implementing the TrampolineGenerator trait.
@@ -722,7 +722,8 @@ fn emit_shm_init(a: &mut Asm, data_va: u64, epilogue: Label, path: Label) -> Res
 ///
 /// Protocol:
 /// 1. Write 4-byte "hello" (0x00000000) to FORKSRV_FD+1 (fd=199). If that fails nobody is
-///    listening: continue at `done` without a forkserver.
+///    listening: continue at `done` without a forkserver. [persistent] Otherwise set the
+///    `active` flag: a fuzzer drives this process and every child forked from it.
 /// 2. Loop:
 ///    a. Read 4-byte control from FORKSRV_FD (fd=198); anything but 4 bytes (the fuzzer
 ///    closed the pipe) ends the forkserver.
@@ -765,6 +766,15 @@ fn emit_forkserver(a: &mut Asm, persistent_data_va: Option<u64>, done: Label) ->
     a.emit(asm::encode_str_sp_imm(27, 0));
     write_word(a, 0);
     a.tbnz(0, 63, done);
+
+    // A fuzzer answered, so this process and every child forked from it is driven by a
+    // forkserver. Only then may the persistent wrapper stop itself between iterations: run
+    // by hand, nobody would ever resume it.
+    if let Some(pd_va) = persistent_data_va {
+        a.adr_va(9, pd_va)?;
+        a.emit(asm::encode_movz(10, 1));
+        a.emit(asm::encode_strb_imm(10, 9, PD_ACTIVE as u32));
+    }
 
     a.bind(fork_loop);
 
@@ -898,6 +908,11 @@ const _: () = assert!(PD_END as u64 <= crate::trampoline::PERSISTENT_DATA_SIZE);
 ///
 /// Every reference to the data areas is an `ADRP` + `ADD`, so the areas may be anywhere in
 /// +-4 GiB; the segment holding them can be much larger than the 1 MiB `ADR` reaches.
+///
+/// The persistent behaviour (the loop, stopping between iterations) only applies when a
+/// fuzzer drives the process: the forkserver sets the `active` flag once its hello was
+/// taken. Otherwise the wrapper runs the displaced instructions and carries on, with every
+/// register as it found it, so a binary run by hand behaves like the original.
 pub fn generate_persistent_wrapper_aarch64(
     params: &crate::trampoline::PersistentWrapperParams,
 ) -> Result<PersistentWrapper> {
@@ -921,7 +936,9 @@ pub fn generate_persistent_wrapper_aarch64(
 
     let mut a = Asm::new(wrapper_va);
     let persistent_section = a.label();
+    let driven = a.label();
     let setup_and_run = a.label();
+    let displaced = a.label();
     let iteration_boundary = a.label();
     let exit_child = a.label();
 
@@ -936,6 +953,12 @@ pub fn generate_persistent_wrapper_aarch64(
             a.emit(asm::encode_ldr_imm(reg, 9, PD_SAVE_ARGS + reg * 8));
         }
     };
+
+    // The wrapper works with x9 and x10. They are temporaries, but a caller may still keep
+    // something in them across the call (a compiler that sees the whole function knows it
+    // leaves them alone), and a program that is only being run has to find them unchanged:
+    // they wait on the stack until it is known whether a fuzzer drives the process.
+    a.emit(asm::encode_stp_push(9, 10));
 
     // === Section 0: Deferred forkserver (optional) ===
     // Runs once, the first time the wrapper is entered, in the process that every test
@@ -982,9 +1005,22 @@ pub fn generate_persistent_wrapper_aarch64(
         load_args(&mut a);
     }
 
-    // === Section A: Entry, check first_pass ===
+    // === Section A0: not driven by a fuzzer -> behave like the original function ===
+    // Run by hand, or with a bitmap but no forkserver (afl-showmap, --validate), there is
+    // nobody to resume a stopped process. Put x9 and x10 back, execute the displaced
+    // instructions and carry on: the function returns to its caller.
     a.bind(persistent_section);
     a.adr_va(9, persistent_data_va)?;
+    a.emit(asm::encode_ldrb_imm(10, 9, PD_ACTIVE as u32));
+    a.cbnz_w(10, driven);
+    a.emit(asm::encode_ldp_pop(9, 10));
+    a.b(displaced);
+
+    // === Section A: Entry, check first_pass ===
+    // From here on the function does not return to its caller, which was the only one
+    // that could have had a use for the two saved registers.
+    a.bind(driven);
+    a.emit(asm::encode_add_sp_imm(16));
     a.emit(asm::encode_ldrb_imm(10, 9, PD_FIRST_PASS as u32));
     a.cbz_w(10, setup_and_run); // not the first pass
 
@@ -1007,6 +1043,7 @@ pub fn generate_persistent_wrapper_aarch64(
 
     // The displaced instructions, relocated: a PC-relative one that cannot reach its target
     // from here would compute a different address, so that is an error.
+    a.bind(displaced);
     for i in 0..displaced_len / 4 {
         let at = i * 4;
         let raw = u32::from_le_bytes([

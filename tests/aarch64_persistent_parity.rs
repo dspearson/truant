@@ -2,7 +2,11 @@
 //!
 //! * the function gets x8, the register a caller passes the address of a large result in,
 //!   the way its caller set it, in every iteration (the x86-64 wrapper puts back every
-//!   general-purpose register).
+//!   general-purpose register);
+//! * the wrapper loops, and stops itself with SIGSTOP, only when a fuzzer answered the
+//!   forkserver hello (the `active` flag); run by hand, or with a bitmap but no forkserver,
+//!   the function runs once, with every register as its caller set it, and the program
+//!   carries on.
 //!
 //! Static-only as far as real hardware goes: the generated code runs in the AArch64
 //! interpreter of `aarch64_common::emu`, around a fake kernel that implements the system
@@ -14,7 +18,9 @@ mod aarch64_common;
 use aarch64_common::emu::*;
 use aarch64_common::target::*;
 use aarch64_common::*;
+use truant::AArch64TrampolineGenerator;
 use truant::arch::aarch64::generate_persistent_wrapper_aarch64;
+use truant::traits::TrampolineGenerator;
 use truant::trampoline::PersistentWrapperParams;
 
 /// The target with `f` wrapped for persistent mode, rewritten.
@@ -73,15 +79,46 @@ fn scribble(world: &mut World, pid: u64) {
     cpu.fpsr = 0x0800_001F; // QC and the five cumulative exception flags
 }
 
+/// The registers in which `a` and `b` differ, as `name: a / b`.
+fn differences(a: &Cpu, b: &Cpu) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut check = |name: String, a: u128, b: u128| {
+        if a != b {
+            out.push(format!("{name}: {a:#x} / {b:#x}"));
+        }
+    };
+    for n in 0..31 {
+        check(format!("x{n}"), a.x[n].into(), b.x[n].into());
+    }
+    check("sp".into(), a.sp.into(), b.sp.into());
+    check("pc".into(), a.pc.into(), b.pc.into());
+    let flags = |c: &Cpu| {
+        u128::from(c.n) << 3 | u128::from(c.z) << 2 | u128::from(c.c) << 1 | u128::from(c.v)
+    };
+    check("nzcv".into(), flags(a), flags(b));
+    for n in 0..32 {
+        check(format!("v{n}"), a.q[n], b.q[n]);
+    }
+    check("fpcr".into(), a.fpcr.into(), b.fpcr.into());
+    check("fpsr".into(), a.fpsr.into(), b.fpsr.into());
+    out
+}
+
+/// Where the tests that decode put the generated code and its data: the coverage data, the
+/// persistent data behind it, then code, as the patcher lays a segment out.
+const COVERAGE_DATA_VA: u64 = 0x62_0000;
+const PERSISTENT_DATA_VA: u64 = 0x62_0010;
+const INIT_VA: u64 = 0x62_0200;
+const WRAPPER_VA: u64 = 0x62_1000;
+
 /// The wrapper around `f` as the generator makes it, decoded: with the deferred forkserver
 /// in front of it or without.
 fn wrapper(include_forkserver: bool) -> Vec<Insn> {
-    const WRAPPER_VA: u64 = 0x62_1000;
     let displaced = 0xD2A0_0C09u32.to_le_bytes(); // mov x9, #0x600000
     let w = generate_persistent_wrapper_aarch64(&PersistentWrapperParams {
         wrapper_va: WRAPPER_VA,
-        persistent_data_va: 0x62_0010,
-        data_va: 0x62_0000,
+        persistent_data_va: PERSISTENT_DATA_VA,
+        data_va: COVERAGE_DATA_VA,
         persistent_addr: FUNC,
         displaced_bytes: &displaced,
         displaced_len: 4,
@@ -90,6 +127,32 @@ fn wrapper(include_forkserver: bool) -> Vec<Insn> {
     })
     .expect("wrapper");
     decode(&w.code, WRAPPER_VA)
+}
+
+/// The init code with its forkserver, decoded: of a persistent-mode binary or of a plain one.
+fn init_code(persistent: bool) -> Vec<Insn> {
+    let init = AArch64TrampolineGenerator::new()
+        .generate_init_code(
+            INIT_VA,
+            COVERAGE_DATA_VA,
+            START,
+            true,
+            persistent.then_some(PERSISTENT_DATA_VA),
+        )
+        .expect("init code");
+    decode(&init.code, init.va)
+}
+
+/// Where in `insns` the instructions with this text are.
+fn positions(insns: &[Insn], text: &str) -> Vec<usize> {
+    let hits = insns.iter().enumerate().filter(|(_, i)| i.text() == text);
+    hits.map(|(at, _)| at).collect()
+}
+
+/// The instruction at address `va`.
+fn insn_at(insns: &[Insn], va: u64) -> &Insn {
+    let found = insns.iter().find(|i| i.addr == va);
+    found.unwrap_or_else(|| panic!("no instruction at {va:#x}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -154,5 +217,219 @@ fn x8_has_a_slot_behind_the_argument_registers() {
                 "forkserver {include_forkserver}: loads of x{n}"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The `active` flag
+// ---------------------------------------------------------------------------
+
+/// The ways the forkserver and the persistent entry can be combined, as (forkserver,
+/// defer): a deferred forkserver, one in the init code, and none.
+const SETUPS: [(bool, bool); 3] = [(true, true), (true, false), (false, false)];
+
+/// What a finished run of the target leaves behind: x0 and x1 (the program sets them last)
+/// and the registers a callee has to preserve, the stack pointer and the log of `f`.
+#[derive(Debug, PartialEq, Eq)]
+struct End {
+    regs: Vec<u64>,
+    sp: u64,
+    log: Vec<Record>,
+}
+
+fn end_of(world: &World, pid: u64) -> End {
+    let cpu = &world.proc(pid).m.cpu;
+    let mut regs = vec![cpu.x[0], cpu.x[1]];
+    regs.extend_from_slice(&cpu.x[19..31]);
+    End {
+        regs,
+        sp: cpu.sp,
+        log: records(world, pid),
+    }
+}
+
+#[test]
+fn a_program_run_by_hand_behaves_like_the_original() {
+    let original = target_elf(0);
+    let mut reference = World::from_elf(&original);
+    assert_eq!(reference.run(), Outcome::Exited(0));
+    let expected = end_of(&reference, 100);
+    assert_eq!(expected.log.len(), 1, "the original calls f once");
+
+    for (forkserver, defer) in SETUPS {
+        let out = persistent(&original, forkserver, defer, 1000);
+        // Run by hand there is neither a bitmap nor a forkserver pipe; `afl-showmap` and
+        // `truant --validate` provide the bitmap but no pipes. Either way nobody would
+        // ever resume a process that stops itself.
+        for bitmap in [false, true] {
+            let label = format!("forkserver {forkserver}, defer {defer}, bitmap {bitmap}");
+            let mut hand = Fuzzer::by_hand(&out);
+            if !bitmap {
+                hand.world.environ = b"HOME=/root\0TERM=dumb\0".to_vec();
+            }
+            assert_eq!(
+                hand.world.run(),
+                Outcome::Exited(0),
+                "{label}: the process stopped itself"
+            );
+            assert_eq!(
+                end_of(&hand.world, 100),
+                expected,
+                "{label}: not the original's behaviour"
+            );
+            assert_eq!(hand.world.procs.len(), 1, "{label}: a process was forked");
+            // The wrapper made no system call of its own, apart from the hello of a
+            // deferred forkserver (a write that fails).
+            for (_, nr) in &hand.world.syscalls {
+                assert!(
+                    ![SYS_KILL, SYS_GETPID, SYS_CLONE, SYS_WAIT4].contains(nr),
+                    "{label}: system call {nr}"
+                );
+            }
+            assert_eq!(!hand.map_hits().is_empty(), bitmap, "{label}: coverage");
+        }
+    }
+}
+
+#[test]
+fn a_binary_without_a_forkserver_runs_once_even_under_a_fuzzer() {
+    // `--no-forkserver` with a persistent address: the fuzzer's pipes are there, but nothing
+    // in the binary talks to them, so nothing would resume a stopped process either.
+    let original = target_elf(0);
+    let mut reference = World::from_elf(&original);
+    assert_eq!(reference.run(), Outcome::Exited(0));
+
+    let out = persistent(&original, false, false, 1000);
+    let mut fz = Fuzzer::new(&out);
+    assert_eq!(fz.world.run(), Outcome::Exited(0));
+    assert_eq!(end_of(&fz.world, 100), end_of(&reference, 100));
+    assert!(fz.world.take_status_words().is_empty(), "no hello");
+}
+
+/// `_start: x8 = 0x8888; x9 = 0x9999; x10 = 0xaaaa; bl g; exit_group(0)` and `g: nop; ret`,
+/// assembled with llvm-mc. With the wrapper on `g` the displaced instruction is a NOP, so
+/// whatever differs between the call of `g` and its body is the wrapper's doing. x9 and x10
+/// are the registers the wrapper works with, and its system calls put their numbers in x8.
+fn nop_function_elf() -> (Vec<u8>, u64) {
+    let g = TEXT_VA + 28;
+    let text = words(&[
+        0xD291_1108, // _start: mov x8, #0x8888
+        0xD293_3329, //         mov x9, #0x9999
+        0xD295_554A, //         mov x10, #0xaaaa
+        0x9400_0004, //         bl g
+        0xD280_0000, //         mov x0, #0
+        0xD280_0BC8, //         mov x8, #94
+        0xD400_0001, //         svc #0
+        NOP,         // g:      nop
+        RET,         //         ret
+    ]);
+    let symbols = [Sym::func("_start", TEXT_VA, 28), Sym::func("g", g, 8)];
+    (build_elf(&text, TEXT_VA, &symbols), g)
+}
+
+#[test]
+fn run_by_hand_the_wrapper_changes_no_register() {
+    let (elf, g) = nop_function_elf();
+    for (forkserver, defer) in SETUPS {
+        let out = rewrite_bytes(&elf, |c| {
+            c.forkserver = forkserver;
+            c.persistent_addr = Some(g);
+            c.defer = defer;
+        })
+        .expect("rewrite")
+        .1;
+        for bitmap in [false, true] {
+            let label = format!("forkserver {forkserver}, defer {defer}, bitmap {bitmap}");
+            let mut hand = Fuzzer::by_hand(&out);
+            if !bitmap {
+                hand.world.environ.clear();
+            }
+            // Something to lose in the registers that are zero when a process starts.
+            let cpu = &mut hand.world.procs[0].m.cpu;
+            for (i, q) in cpu.q.iter_mut().enumerate() {
+                *q = 0x5151_0000_0000_0000_7171_0000_0000_0000 + i as u128;
+            }
+            (cpu.fpcr, cpu.fpsr) = (0x0040_0000, 0x0800_0010);
+            hand.world.procs[0].m.watch = vec![g, g + 4];
+
+            assert_eq!(hand.world.run(), Outcome::Exited(0), "{label}");
+            let seen = &hand.world.proc(100).m.seen;
+            assert_eq!(seen.len(), 2, "{label}: g is called once and runs once");
+            let (call, body) = (&seen[0], &seen[1]);
+            assert_eq!((call.pc, body.pc), (g, g + 4), "{label}");
+            assert_eq!(call.x[8..11], [0x8888, 0x9999, 0xaaaa], "{label}");
+            let mut expected = call.clone();
+            expected.pc = body.pc;
+            assert_eq!(
+                differences(body, &expected),
+                Vec::<String>::new(),
+                "{label}: the wrapper changed registers (in the body of g / at its call)"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_flag_is_set_behind_the_hello_and_tested_by_the_wrapper() {
+    // The flag is byte 3 of the persistent data.
+    const SET: &str = "strb w10, [x9, #3]";
+    const TEST: &str = "ldrb w10, [x9, #3]";
+
+    // A forkserver sets it right behind the check of its hello (the result of the write to
+    // descriptor 199), in the init code and in the deferred section of the wrapper.
+    for (what, insns) in [
+        ("init code", init_code(true)),
+        ("deferred forkserver", wrapper(true)),
+    ] {
+        let set = positions(&insns, SET);
+        assert_eq!(set.len(), 1, "{what}: the flag is set once");
+        let before: Vec<String> = insns[set[0] - 9..set[0]].iter().map(Insn::text).collect();
+        assert_eq!(
+            before[..5],
+            [
+                "mov x0, #0xc7",
+                "mov x1, sp",
+                "mov x2, #4",
+                "mov x8, #0x40",
+                "svc #0"
+            ],
+            "{what}: the hello"
+        );
+        assert!(
+            before[5].starts_with("tbnz x0, #0x3f, "),
+            "{what}: {before:?}"
+        );
+        assert_eq!(
+            before[6..],
+            ["adrp x9, #0x620000", "add x9, x9, #0x10", "mov x10, #1"],
+            "{what}"
+        );
+    }
+    // Without a wrapper there is no flag, and the wrapper itself never sets it.
+    assert!(positions(&init_code(false), SET).is_empty());
+    assert!(positions(&wrapper(false), SET).is_empty());
+
+    // The wrapper tests the flag before it does anything persistent. When it is clear, x9
+    // and x10 come back from the stack and the displaced instruction is next.
+    for include_forkserver in [false, true] {
+        let insns = wrapper(include_forkserver);
+        assert_eq!(insns[0].text(), "stp x9, x10, [sp, #-0x10]!");
+        let tests = positions(&insns, TEST);
+        assert_eq!(tests.len(), 1, "forkserver {include_forkserver}");
+        let i = tests[0];
+        assert_eq!(insns[i + 1].mnemonic, "cbnz", "{}", insns[i + 1].text());
+        assert_eq!(insns[i + 2].text(), "ldp x9, x10, [sp], #0x10");
+        assert_eq!(insns[i + 3].mnemonic, "b", "{}", insns[i + 3].text());
+        let displaced = insn_at(&insns, branch_target(&insns[i + 3]).unwrap());
+        assert_eq!(displaced.text(), "mov x9, #0x600000");
+        let back = insn_at(&insns, displaced.addr + 4);
+        assert_eq!(
+            (back.mnemonic.as_str(), branch_target(back)),
+            ("b", Some(FUNC_BODY))
+        );
+        // When it is set, the two saved registers are dropped: the function will not
+        // return to its caller.
+        let driven = insn_at(&insns, branch_target(&insns[i + 1]).unwrap());
+        assert_eq!(driven.text(), "add sp, sp, #0x10");
     }
 }
