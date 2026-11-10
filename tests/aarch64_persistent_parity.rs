@@ -10,7 +10,9 @@
 //! * `prev_loc` is reset at the start of every iteration, the first one of a process
 //!   included;
 //! * the bitmap is cleared on the first pass, as `__AFL_LOOP` does;
-//! * v0-v7, FPCR and FPSR are put back for every iteration.
+//! * v0-v7, FPCR and FPSR are put back for every iteration;
+//! * the forkserver exits when the control pipe closes and takes a child that is parked in
+//!   SIGSTOP with it.
 //!
 //! Static-only as far as real hardware goes: the generated code runs in the AArch64
 //! interpreter of `aarch64_common::emu`, around a fake kernel that implements the system
@@ -727,4 +729,153 @@ fn the_wrapper_saves_and_reloads_v0_to_v7_fpcr_and_fpsr() {
             assert!(stop < at, "{label}: a load at {at}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The fuzzer hangs up
+// ---------------------------------------------------------------------------
+
+/// The `kill` calls the forkserver process (pid 100) made.
+fn kills_by_the_forkserver(world: &World) -> usize {
+    let kill = |call: &&(u64, u64)| **call == (100, SYS_KILL);
+    world.syscalls.iter().filter(kill).count()
+}
+
+#[test]
+fn hanging_up_ends_the_forkserver_and_the_child_parked_between_iterations() {
+    for defer in DEFER {
+        let out = persistent(&target_elf(0), true, defer, 1000);
+        let mut fz = Fuzzer::new(&out);
+        fz.handshake();
+        let e = fz.exec();
+        assert_eq!((e.pid(), e.status()), (101, 0), "defer {defer}: {e:?}");
+        // After one execution the child is parked, waiting for the next one.
+        assert_eq!(fz.world.proc(101).state, STOPPED, "defer {defer}");
+        assert_eq!(kills_by_the_forkserver(&fz.world), 0, "defer {defer}");
+
+        // afl-fuzz is done: it closes the control pipe.
+        fz.world.ctrl_closed = true;
+        assert_eq!(fz.world.run(), Outcome::Exited(0), "defer {defer}");
+        // Nobody is left to resume the child, so it has to go: killed, not stopped.
+        assert_eq!(
+            fz.world.proc(101).state,
+            PState::Zombie(SIGKILL as u32),
+            "defer {defer}: the parked child"
+        );
+        assert_eq!(kills_by_the_forkserver(&fz.world), 1, "defer {defer}");
+        // And the forkserver neither reported anything more nor ran the target itself on
+        // its way out.
+        assert!(fz.world.take_status_words().is_empty(), "defer {defer}");
+        assert_eq!(fz.world.procs.len(), 2, "defer {defer}");
+        assert_eq!(records(&fz.world, 100).len(), 0, "defer {defer}");
+        assert_eq!(records(&fz.world, 101).len(), 1, "defer {defer}");
+    }
+}
+
+#[test]
+fn hanging_up_kills_nothing_when_no_child_is_parked() {
+    // The pid the forkserver remembers is zero before the first fork, and the pid of a
+    // process that is gone after a child has exited: neither may be sent a signal.
+    for defer in DEFER {
+        // Right after the handshake.
+        let out = persistent(&target_elf(0), true, defer, 1000);
+        let mut fz = Fuzzer::new(&out);
+        fz.handshake();
+        fz.world.ctrl_closed = true;
+        assert_eq!(fz.world.run(), Outcome::Exited(0), "defer {defer}");
+        assert_eq!(kills_by_the_forkserver(&fz.world), 0, "defer {defer}");
+
+        // After a child that used up its iterations: one resume (SIGCONT), no more.
+        let out = persistent(&target_elf(0), true, defer, 2);
+        let mut fz = Fuzzer::new(&out);
+        fz.handshake();
+        fz.exec();
+        assert_eq!(fz.world.proc(101).state, STOPPED, "defer {defer}");
+        let e = fz.exec();
+        assert_eq!((e.pid(), e.status()), (101, 0), "defer {defer}: {e:?}");
+        assert_eq!(fz.world.proc(101).state, PState::Reaped, "defer {defer}");
+        assert_eq!(kills_by_the_forkserver(&fz.world), 1, "defer {defer}");
+        fz.world.ctrl_closed = true;
+        assert_eq!(fz.world.run(), Outcome::Exited(0), "defer {defer}");
+        assert_eq!(kills_by_the_forkserver(&fz.world), 1, "defer {defer}");
+    }
+}
+
+#[test]
+fn a_plain_forkserver_exits_when_the_fuzzer_hangs_up() {
+    // No persistent mode: every test case is a process that runs the program to its end.
+    let out = rewrite_bytes(&target_elf(0), |c| c.forkserver = true)
+        .expect("rewrite")
+        .1;
+    let mut fz = Fuzzer::new(&out);
+    fz.handshake();
+    for pid in 101..=103 {
+        let e = fz.exec();
+        assert_eq!(e.outcome, Outcome::WantsInput, "{e:?}");
+        assert_eq!((e.pid(), e.status()), (pid, 0), "{e:?}");
+        assert_eq!(fz.world.proc(pid).state, PState::Reaped);
+        assert_eq!(records(&fz.world, pid).len(), 1);
+    }
+    fz.world.ctrl_closed = true;
+    assert_eq!(fz.world.run(), Outcome::Exited(0));
+    // Only the three children ran the program: the forkserver did not, on its way out.
+    assert_eq!(fz.world.procs.len(), 4);
+    assert_eq!(records(&fz.world, 100).len(), 0);
+    assert_eq!(kills_by_the_forkserver(&fz.world), 0);
+    assert!(fz.world.take_status_words().is_empty());
+}
+
+#[test]
+fn the_forkserver_kills_a_parked_child_before_it_exits_at_end_of_file() {
+    for (what, insns) in [
+        ("init code", init_code(true)),
+        ("deferred forkserver", wrapper(true)),
+    ] {
+        // The read from the control pipe (descriptor 198, system call 63) and the check
+        // of its result: anything but four bytes is the end.
+        let read = (0..insns.len() - 6)
+            .find(|&i| insns[i].text() == "mov x0, #0xc6" && insns[i + 3].text() == "mov x8, #0x3f")
+            .unwrap_or_else(|| panic!("{what}: no read from the control pipe"));
+        let check: Vec<String> = insns[read + 4..read + 7].iter().map(Insn::text).collect();
+        assert_eq!(check[..2], ["svc #0", "cmp x0, #4"], "{what}");
+        assert!(check[2].starts_with("b.ne "), "{what}: {}", check[2]);
+        let at_eof = branch_target(&insns[read + 6]).unwrap();
+        let start = insns.iter().position(|i| i.addr == at_eof).unwrap();
+        // child_stopped is byte 1 of the persistent data; x27 holds the child's pid.
+        let texts: Vec<String> = insns[start..start + 11].iter().map(Insn::text).collect();
+        assert_eq!(
+            texts[..3],
+            [
+                "adrp x9, #0x620000",
+                "add x9, x9, #0x10",
+                "ldrb w10, [x9, #1]"
+            ],
+            "{what}"
+        );
+        assert!(texts[3].starts_with("cbz w10, "), "{what}: {}", texts[3]);
+        assert_eq!(
+            texts[4..],
+            [
+                "mov x0, x27",
+                "mov x1, #9",
+                "mov x8, #0x81",
+                "svc #0",
+                "mov x0, #0",
+                "mov x8, #0x5e",
+                "svc #0"
+            ],
+            "{what}"
+        );
+        // Without a parked child the kill is skipped.
+        assert_eq!(
+            branch_target(&insns[start + 3]),
+            Some(insns[start + 8].addr),
+            "{what}"
+        );
+        assert_eq!(positions(&insns, "mov x1, #9").len(), 1, "{what}");
+    }
+    // A forkserver without persistent mode has no child to kill, and no kill at all.
+    let plain = init_code(false);
+    assert!(positions(&plain, "mov x1, #9").is_empty());
+    assert!(positions(&plain, "mov x8, #0x81").is_empty());
 }

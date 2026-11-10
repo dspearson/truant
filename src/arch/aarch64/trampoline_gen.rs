@@ -58,6 +58,9 @@ const COND_HI: u32 = 0x8;
 /// mask in `generate_trampoline`).
 const MAP_SIZE: u32 = 1 << 16;
 
+/// SIGKILL signal number: ends a child parked in SIGSTOP when its forkserver exits
+const SIGKILL: u32 = 9;
+
 /// SIGCHLD signal number (for clone-as-fork: clone(SIGCHLD, 0, 0, 0, 0))
 const SIGCHLD: u32 = 17;
 
@@ -732,7 +735,8 @@ fn emit_shm_init(a: &mut Asm, data_va: u64, epilogue: Label, path: Label) -> Res
 ///    `active` flag: a fuzzer drives this process and every child forked from it.
 /// 2. Loop:
 ///    a. Read 4-byte control from FORKSRV_FD (fd=198); anything but 4 bytes (the fuzzer
-///    closed the pipe) ends the forkserver.
+///    closed the pipe) ends the forkserver, [persistent] and with it a child that is
+///    parked between iterations.
 ///    b. [persistent] if the child stopped itself at the end of its iteration, resume it
 ///    with SIGCONT instead of forking
 ///    c. Fork (clone(SIGCHLD)); a failure ends the forkserver with status 1
@@ -866,6 +870,19 @@ fn emit_forkserver(a: &mut Asm, persistent_data_va: Option<u64>, done: Label) ->
     // The fuzzer closed the control pipe: this process has nothing left to do. Running the
     // target here would execute it outside the fuzzer's control.
     a.bind(exit_eof);
+    if let Some(pd_va) = persistent_data_va {
+        // A persistent child may be parked in SIGSTOP, and nobody else will ever resume or
+        // collect it: kill it (x27 still holds its pid). Only then: before the first fork
+        // x27 is zero, and after a child has exited its pid may be another process's.
+        let no_parked_child = a.label();
+        a.adr_va(9, pd_va)?;
+        a.emit(asm::encode_ldrb_imm(10, 9, PD_CHILD_STOPPED as u32));
+        a.cbz_w(10, no_parked_child);
+        a.emit(asm::encode_mov_reg(0, 27));
+        a.emit(asm::encode_movz(1, SIGKILL as u16));
+        a.syscall(SYS_KILL);
+        a.bind(no_parked_child);
+    }
     a.emit(asm::encode_movz(0, 0));
     a.syscall(SYS_EXIT_GROUP);
 
