@@ -120,7 +120,15 @@ mode = "post"
 handler = "my_post_handler"
 ```
 
-Your handler receives a pointer to the saved register context:
+For an ELF or Mach-O target truant also generates a small companion library next to the output
+(`<output>.hook_preload.so`) that connects the handlers to the hooks when the program starts, and
+prints the command line to run it with (`LD_PRELOAD=...`, `DYLD_INSERT_LIBRARIES=...` on macOS). A
+PE target loads the handler library itself. Library handlers need a dynamically linked target: on a
+static ELF use `shellcode`.
+
+Your handler receives a pointer to the saved register context (`include/truant_regctx.h` declares
+it as a struct for each architecture, with compile-time checks of the layout), and is called with
+the stack aligned as the platform's calling convention requires:
 
 ```c
 // my_hooks.c — compile with: gcc -shared -fPIC -o my_hooks.so my_hooks.c
@@ -153,7 +161,13 @@ void my_post_handler(uint64_t *regs) {
 | `pre` | Call handler before the original function. Handler receives `&RegContext`. |
 | `post` | Call handler after the displaced instructions execute. |
 | `replace` | Replace the function entirely. Handler receives `(&RegContext, original_func_ptr)`. What the handler leaves in the saved `rax` (x0 on AArch64) is the function's return value; the handler's own return value is ignored. |
-| `return` | Call handler when the function returns (intercepts RET). |
+| `return` | Call handler when the function returns (the return address is redirected at function entry). |
+
+Notes on `return` hooks: the `condition` is evaluated when the function is entered, where the
+arguments are still in their registers. Up to 32 activations of one hook can be in flight at the
+same time (recursion depth plus threads); a further activation runs without the hook. Because the
+return address on the stack is replaced while the function runs, a C++ exception or `longjmp` that
+leaves the function through a return hook cannot unwind past it.
 
 ## Hook specification format
 
@@ -174,6 +188,18 @@ shellcode = [0x90, 0xC3]       # Raw bytes (mutually exclusive with handler)
 enabled = true                 # Initial toggle state (default: true)
 condition = { register = "rdi", op = "gte", value = 65536 }
 ```
+
+The file is checked strictly: an unknown or misspelt key, a file without any `[[hook]]`, and more
+than 1024 hooks are errors. `truant <binary> --dry-run --hooks hooks.toml` checks a file and shows
+where every hook lands without writing anything.
+
+A `target` name is looked up in the binary's symbols. The name of an imported function (`malloc`
+in the first example) resolves to its PLT stub, so the hook sees the calls this binary makes
+through the PLT; a binary built with `-fno-plt` has no stub to hook. A GNU ifunc symbol is refused
+(its address is the resolver, not the function), and a name that several local functions share is
+an error that lists their addresses: give the address instead. The patch replaces the first five
+or more bytes at the target (whole instructions; one instruction on AArch64), so nothing else may
+branch into them. For x86 code truant checks this and says which address is in the way.
 
 ### Condition operators
 
@@ -200,7 +226,9 @@ mode = "pre"
 shellcode = [0xC3]   # called second
 ```
 
-Mixed pre + post chaining is supported. Replace mode is exclusive (cannot be mixed with pre/post).
+Mixed pre + post chaining is supported. Replace mode is exclusive: a target can have one `replace`
+hook and nothing else, and a `return` hook cannot share its target either. Such combinations are
+refused when the hooks are resolved.
 
 ## Coverage instrumentation
 
@@ -271,6 +299,18 @@ truant target.exe -o target_san.exe --heap-san
 # target_san.exe.heap_san.dll is generated alongside
 ```
 
+Every block gets its own mapping with an inaccessible guard page behind it; the bytes between the
+end of the block and the guard page hold a canary that is checked on `free` and `realloc`, so an
+overflow of a single byte is reported whatever the block size. Freed blocks stay inaccessible in a
+quarantine of at most 4096 blocks and 64 MiB (`TRUANT_HEAP_SAN_QUARANTINE_ENTRIES`,
+`TRUANT_HEAP_SAN_QUARANTINE_BYTES`, the latter with an optional `K`, `M` or `G`), after which the
+oldest are unmapped. Truant prints the command line to run the result with; the paths in it are
+absolute.
+
+Not supported, and refused with an explanation: `--heap-san` on a statically linked AArch64 ELF and
+on a Mach-O dynamic library (use it on the executable that loads the library), and `--sidecar-san`
+on a PE file.
+
 ## Platform support
 
 | Feature | ELF (Linux) | Mach-O (macOS) | PE64 (Windows) | PE32 (Windows) |
@@ -284,7 +324,7 @@ truant target.exe -o target_san.exe --heap-san
 | Coverage instrumentation | x | x | x | x |
 | Persistent mode | x | x | x | x |
 | Heap sanitiser | x | x | x | x |
-| Sidecar sanitiser | x | x | x | x |
+| Sidecar sanitiser | x | x | - | - |
 | Forkserver | x | x | - | - |
 | AArch64 | x | x | - | - |
 
