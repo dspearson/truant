@@ -87,3 +87,112 @@ fn heap_san_on_a_dynamic_library_is_refused() {
         assert_eq!(left.len(), 1, "{what}: files were left behind: {left:?}");
     }
 }
+
+/// Run the truant binary with `tools` in front of PATH (a stand-in `codesign` lives
+/// there), retrying while the freshly written script is still "text file busy".
+#[cfg(unix)]
+fn truant_with_tools(tools: &std::path::Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    let mut path = std::ffi::OsString::from(tools);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    for _ in 0..50 {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_truant"))
+            .args(args)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        if !String::from_utf8_lossy(&out.stderr).contains("ext file busy") {
+            return out;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("the stand-in codesign stayed busy");
+}
+
+#[cfg(unix)]
+fn write_codesign(tools: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = tools.join("codesign");
+    std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A Mach-O file that `codesign` refuses does not start on Apple Silicon. A failed
+/// signature used to be a warning: the rewrite reported success and left the unsigned file.
+/// It is an error now, nothing replaces the previous output, and a thin file and a
+/// universal one behave alike. (`codesign` is a stand-in script: there is none here.)
+#[cfg(unix)]
+#[test]
+fn a_rewrite_whose_output_cannot_be_signed_fails_and_leaves_the_old_output() {
+    use std::ffi::OsStr;
+
+    let thin = MachoBuilder::exe_arm64()
+        .text_bytes(&arm64_text())
+        .build()
+        .bytes;
+    let x86 = MachoBuilder::exe_x86_64()
+        .text_bytes(&x86_64_text())
+        .build()
+        .bytes;
+    let fat = build_fat(
+        &[
+            FatSliceSpec::new(0x0100_0007, 3, 12, x86),
+            FatSliceSpec::new(0x0100_000C, 0, 14, thin.clone()),
+        ],
+        false,
+    );
+
+    for (what, image) in [("thin", &thin), ("universal", &fat)] {
+        let dir = test_dir();
+        let tools = test_dir();
+        let (input, output) = (dir.path().join("in"), dir.path().join("out"));
+        std::fs::write(&input, image).unwrap();
+        let args: [&OsStr; 4] = [
+            input.as_os_str(),
+            OsStr::new("-o"),
+            output.as_os_str(),
+            OsStr::new("--no-forkserver"),
+        ];
+
+        // A codesign that works: the output is what codesign made of the file.
+        write_codesign(
+            tools.path(),
+            "for last; do :; done\nprintf SIGNED >> \"$last\"",
+        );
+        let out = truant_with_tools(tools.path(), &args);
+        assert!(
+            out.status.success(),
+            "{what}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let signed = std::fs::read(&output).unwrap();
+        assert!(
+            signed.ends_with(b"SIGNED"),
+            "{what}: the output is not signed"
+        );
+
+        // A codesign that fails: exit status 1, the reason, and the old output untouched.
+        write_codesign(
+            tools.path(),
+            "echo 'main executable failed strict validation' >&2\nexit 1",
+        );
+        let out = truant_with_tools(tools.path(), &args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{what}: {stderr}");
+        assert!(
+            stderr.contains("codesign") && stderr.contains("failed strict validation"),
+            "{what}: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            signed,
+            "{what}: the previous output was replaced by a file that could not be signed"
+        );
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["in", "out"], "{what}: files were left behind");
+    }
+}

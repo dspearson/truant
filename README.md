@@ -301,6 +301,7 @@ truant target.exe -o target_san.exe --heap-san
 - Automatically strips non-essential load commands (LC_UUID, LC_BUILD_VERSION, etc.) when header space is insufficient for the new segment, enabling instrumentation of tight system binaries
 - ARM64 displaced instructions are properly relocated (ADRP, ADR, LDR literal, B, BL, B.cond, CBZ/CBNZ, TBZ/TBNZ)
 - Universal (fat) binaries: each slice is instrumented independently and re-packaged
+- The output is ad-hoc signed (`codesign -f -s -`) before it is put in place when `codesign` is available; a file that cannot be signed is an error and nothing is written. When rewriting on another system, sign the output on a Mac before use: Apple Silicon does not run unsigned code
 
 ## Architecture
 

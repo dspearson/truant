@@ -961,13 +961,9 @@ fn rewrite_impl(
     };
 
     // Validate the patched image, and only then put it in place (atomically), so that a
-    // failed rewrite never leaves a corrupt file behind or destroys a previous output.
+    // failed rewrite never leaves a corrupt file behind or destroys a previous output. A
+    // Mach-O file is signed on the way (required on Apple Silicon, helpful on x86_64).
     finish_output(&config.output, binary_format, &patch_result.data)?;
-
-    // Ad-hoc codesign Mach-O binaries (required for Apple Silicon, helpful for x86_64)
-    if binary_format == BinaryFormat::MachO {
-        codesign_if_available(&config.output);
-    }
 
     tracing::info!(
         "wrote {} ({} bytes, {} blocks instrumented, {} hooks applied)",
@@ -1154,10 +1150,14 @@ fn validate_image(format: BinaryFormat, data: &[u8]) -> std::result::Result<(), 
     }
 }
 
-/// Validate `data` and, only if it is sound, store it at `path`.
+/// Validate `data` and, only if it is sound, store it at `path` (a Mach-O file signed).
 fn finish_output(path: &Path, format: BinaryFormat, data: &[u8]) -> error::Result<()> {
     validate_image(format, data).map_err(TruantError::InvalidOutput)?;
-    write_output(path, data)?;
+    if format == BinaryFormat::MachO {
+        write_signed_output(path, data)?;
+    } else {
+        write_output(path, data)?;
+    }
     Ok(())
 }
 
@@ -1165,6 +1165,31 @@ fn finish_output(path: &Path, format: BinaryFormat, data: &[u8]) -> error::Resul
 /// directory, which then replaces `path`. A previous file at `path` stays intact until the
 /// new one is complete, and an interrupted write leaves no partial output.
 pub(crate) fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_output_then(path, bytes, |_| Ok(()))
+}
+
+/// [`write_output`] for a Mach-O or universal file: the complete temporary file is ad-hoc
+/// signed before it replaces `path`. A file that `codesign` refuses therefore never appears
+/// at `path`, and a previous output stays as it was.
+pub(crate) fn write_signed_output(path: &Path, bytes: &[u8]) -> Result<()> {
+    // `codesign` names a signature after the file it signs, which here is a temporary file:
+    // give it the name the file is going to have.
+    let identifier = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("truant-output"))
+        .to_os_string();
+    write_output_then(path, bytes, |file| {
+        codesign(Path::new("codesign"), file, &identifier)
+    })
+}
+
+/// [`write_output`], with one more step: `finish` gets the complete temporary file (content
+/// and permissions in place) before it replaces `path`, and its error stops the write.
+fn write_output_then(
+    path: &Path,
+    bytes: &[u8],
+    finish: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     use std::io::Write;
 
     // Special files (/dev/null, NUL) cannot be replaced by renaming over them.
@@ -1199,36 +1224,43 @@ pub(crate) fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("failed to make {} executable", path.display()))?;
     }
 
+    finish(tmp.path())?;
+
     tmp.persist(path)
         .map_err(|e| e.error)
         .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
 }
 
-/// Ad-hoc codesign a Mach-O binary (required on Apple Silicon, helpful on x86_64).
-/// Silently skips if `codesign` is not available (e.g. cross-rewriting from Linux).
-fn codesign_if_available(path: &Path) {
-    match std::process::Command::new("codesign")
-        .args(["-f", "-s", "-"])
-        .arg(path)
-        .output()
-    {
+/// Ad-hoc sign the Mach-O file `file` with `program` (`codesign`). Apple Silicon does not run
+/// unsigned code, and a rewrite invalidates the signature the input had.
+///
+/// `identifier` is the name recorded in the signature.
+///
+/// A missing `codesign` is not an error: the file is being rewritten on another system and
+/// has to be signed on a Mac before it is used there. A `codesign` that runs and fails is
+/// one: the file would not start, and the failure usually means its structure is wrong.
+fn codesign(program: &Path, file: &Path, identifier: &std::ffi::OsStr) -> Result<()> {
+    let run = std::process::Command::new(program)
+        .args(["-f", "-s", "-", "-i"])
+        .arg(identifier)
+        .arg(file)
+        .output();
+    match run {
         Ok(output) if output.status.success() => {
-            tracing::info!("ad-hoc codesigned {}", path.display());
+            tracing::info!("ad-hoc codesigned {}", identifier.to_string_lossy());
+            Ok(())
         }
-        Ok(output) => {
-            tracing::warn!(
-                "codesign failed (exit {}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim(),
-            );
-        }
+        Ok(output) => anyhow::bail!(
+            "codesign could not sign the rewritten file ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::debug!("codesign not found — skipping (cross-platform rewrite)");
+            Ok(())
         }
-        Err(e) => {
-            tracing::warn!("codesign failed: {}", e);
-        }
+        Err(e) => Err(e).with_context(|| format!("failed to run {}", program.display())),
     }
 }
 
@@ -1278,6 +1310,114 @@ mod tests {
                 "output must be executable, mode {mode:o}"
             );
         }
+    }
+
+    /// A stand-in for `codesign`: an executable shell script in `dir`.
+    #[cfg(unix)]
+    fn fake_codesign(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("codesign");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// Run `codesign(program, ...)` as the finishing step of a write, retrying while the
+    /// freshly written script is still "text file busy" (another test thread forked while
+    /// it was open for writing).
+    #[cfg(unix)]
+    fn write_signed_with(program: &Path, out: &Path, bytes: &[u8]) -> Result<()> {
+        for _ in 0..50 {
+            let result = write_output_then(out, bytes, |file| {
+                codesign(program, file, std::ffi::OsStr::new("the-output"))
+            });
+            match &result {
+                Err(e) if format!("{e:#}").contains("ext file busy") => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => return result,
+            }
+        }
+        panic!("the fake codesign stayed busy");
+    }
+
+    /// The signature goes into the temporary file, before it replaces the output: what
+    /// arrives at the destination is the signed file.
+    #[cfg(unix)]
+    #[test]
+    fn a_mach_o_output_is_signed_before_it_is_put_in_place() {
+        let td = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let out = td.path().join("out");
+        std::fs::write(&out, b"previous").unwrap();
+        // Records its arguments and whether the destination still had its old content, then
+        // "signs" by appending to the file it was given (the last argument).
+        let log = tools.path().join("log");
+        let script = fake_codesign(
+            tools.path(),
+            &format!(
+                "echo \"$@\" > '{log}'\ncat '{out}' >> '{log}'\nfor last; do :; done\n\
+                 printf SIGNED >> \"$last\"",
+                log = log.display(),
+                out = out.display()
+            ),
+        );
+        write_signed_with(&script, &out, b"image").unwrap();
+
+        assert_eq!(std::fs::read(&out).unwrap(), b"imageSIGNED");
+        assert_eq!(dir_listing(td.path()), vec!["out".to_string()]);
+        let log = std::fs::read_to_string(&log).unwrap();
+        let (args, seen) = log.split_once('\n').unwrap();
+        assert!(args.starts_with("-f -s - -i the-output "), "{args}");
+        let signed_file = args.rsplit(' ').next().unwrap();
+        assert_ne!(Path::new(signed_file), out, "signed in place: {args}");
+        assert!(
+            Path::new(signed_file).starts_with(td.path()),
+            "the temporary file is next to the output: {args}"
+        );
+        assert_eq!(
+            seen, "previous",
+            "the old output was replaced before signing"
+        );
+    }
+
+    /// A file that cannot be signed would not start on Apple Silicon. It never reaches the
+    /// destination, the previous output stays, and the error says why. (A failed
+    /// signature used to be a warning, with the unsigned file left in place.)
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_signed_is_an_error_and_never_replaces_the_output() {
+        let td = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let out = td.path().join("out");
+        std::fs::write(&out, b"previous").unwrap();
+        let script = fake_codesign(
+            tools.path(),
+            "echo 'main executable failed strict validation' >&2\nexit 1",
+        );
+        let err = write_signed_with(&script, &out, b"image").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("codesign") && message.contains("failed strict validation"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous");
+        assert_eq!(dir_listing(td.path()), vec!["out".to_string()]);
+    }
+
+    /// No `codesign` at all (a rewrite on another system) is not an error: the file is
+    /// written, unsigned.
+    #[test]
+    fn a_missing_codesign_leaves_the_file_unsigned() {
+        let td = tempfile::tempdir().unwrap();
+        let out = td.path().join("out");
+        let nowhere = td.path().join("no-such-dir").join("codesign");
+        write_output_then(&out, b"image", |file| {
+            codesign(&nowhere, file, std::ffi::OsStr::new("the-output"))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"image");
+        assert_eq!(dir_listing(td.path()), vec!["out".to_string()]);
     }
 
     #[cfg(unix)]

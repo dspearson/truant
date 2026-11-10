@@ -365,11 +365,9 @@ pub fn rewrite_fat(config: &RewriteConfig) -> Result<RewriteResult> {
 
     // Re-package as fat binary
     let fat_data = build_fat_binary(&instrumented)?;
-    crate::write_output(&config.output, &fat_data)?;
+    // Signed before it is put in place (fat binaries contain Mach-O slices).
+    crate::write_signed_output(&config.output, &fat_data)?;
     companions.install()?;
-
-    // Ad-hoc codesign (fat binaries contain Mach-O slices)
-    crate::codesign_if_available(&config.output);
 
     tracing::info!(
         "wrote fat binary {} ({} bytes, {} slices, {} total blocks)",
