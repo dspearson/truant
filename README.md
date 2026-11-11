@@ -360,10 +360,12 @@ What is known not to work, or has not been run where it would have to run:
 - **Vector state around handler calls.** On x86-64 the handler call saves and restores the vector
   registers with `xsave` (SSE, AVX and AVX-512 state, sized from CPUID). The AVX-512 part and the
   fallback for processors without `xsave` have not been run on such a processor.
-- **32-bit PE files lose ASLR.** The code added to a 32-bit image contains absolute addresses, so
-  the rewritten image has its relocations removed and is loaded at its preferred base only. A
-  rewritten 32-bit DLL whose preferred base is taken cannot be loaded. 64-bit images keep their
-  relocations and stay relocatable.
+- **A rewritten PE file can lose ASLR.** A 32-bit image always does: the code added to it
+  contains absolute addresses, so its relocations are removed and it is loaded at its preferred
+  base only. A 64-bit image keeps its relocations when only coverage is added; with hooks or
+  `--heap-san`, or when an instruction that the rewrite moves carries a base relocation, it is
+  fixed to its preferred base too. An executable does not mind. A DLL that is fixed to an address
+  which is already taken in the process cannot be loaded.
 - **Windows unwind information.** The added section has no unwind information (`.pdata`), so a
   Windows x64 exception that is raised while a handler or a displaced call runs cannot be unwound
   through the added code.
