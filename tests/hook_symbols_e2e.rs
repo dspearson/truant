@@ -74,7 +74,7 @@ fn gcc(dir: &Path, name: &str, sources: &[(&str, &str)], flags: &[&str]) -> Path
 }
 
 fn output_of(binary: &Path) -> String {
-    let out = Command::new(binary).output().expect("run");
+    let out = output_retrying(&mut Command::new(binary));
     assert!(out.status.success(), "{binary:?} exited {:?}", out.status);
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
@@ -401,6 +401,6 @@ fn a_library_handler_on_a_static_executable_is_refused_up_front() {
         ),
     );
     try_rewrite(&input, &output, &hooks, true).expect("shellcode on a static ELF");
-    let status = Command::new(&output).status().expect("run");
+    let status = output_retrying(&mut Command::new(&output)).status;
     assert_eq!(status.code(), Some(7));
 }

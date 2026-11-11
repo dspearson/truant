@@ -217,10 +217,7 @@ fn library_handler_in_post_mode_sees_an_aligned_frame() {
     let preload = result
         .hook_preload_lib_path
         .expect("a library handler needs the companion library");
-    let out = std::process::Command::new(&output)
-        .env("LD_PRELOAD", &preload)
-        .output()
-        .expect("run hooked program");
+    let out = output_retrying(std::process::Command::new(&output).env("LD_PRELOAD", &preload));
     assert_eq!(out.status.code(), Some(0), "program must still exit 0");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(

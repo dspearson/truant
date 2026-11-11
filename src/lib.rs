@@ -1314,6 +1314,23 @@ fn codesign(program: &Path, file: &Path, identifier: &std::ffi::OsStr) -> Result
 mod tests {
     use super::*;
 
+    /// `cmd.status()` for a program that was only just written. While another test thread
+    /// is between `fork` and `exec` it holds a copy of the descriptor the program was written
+    /// through, and starting the program in that instant fails with ETXTBSY.
+    fn status_retrying(cmd: &mut std::process::Command) -> std::process::ExitStatus {
+        for _ in 0..200 {
+            match cmd.status() {
+                // ETXTBSY = 26 on Linux
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("failed to run {:?}: {e}", cmd.get_program()),
+                Ok(status) => return status,
+            }
+        }
+        panic!("{:?} stayed busy", cmd.get_program());
+    }
+
     /// Mark a file executable (the rewrite does this itself for the output it writes).
     #[cfg(unix)]
     fn set_executable(path: &Path) -> Result<()> {
@@ -1586,9 +1603,7 @@ mod tests {
         std::fs::write(&output, &out_data).expect("failed to write output binary");
         set_executable(&output).expect("failed to set executable permission");
 
-        let status = std::process::Command::new(&output)
-            .status()
-            .expect("failed to run entry-only binary");
+        let status = status_retrying(&mut std::process::Command::new(&output));
         assert!(
             status.success(),
             "entry-only rewrite should exit 0, got {:?}",
@@ -1709,9 +1724,7 @@ mod tests {
         }
 
         // Test with the real generate_init_code (open/read/close/scan environ)
-        let status = std::process::Command::new(&output)
-            .status()
-            .expect("failed to run init-only binary");
+        let status = status_retrying(&mut std::process::Command::new(&output));
         assert!(
             status.success(),
             "init-only rewrite should exit 0, got {:?}",
@@ -1759,9 +1772,7 @@ mod tests {
             );
         }
 
-        let status = std::process::Command::new(&output)
-            .status()
-            .expect("failed to execute rewritten binary");
+        let status = status_retrying(&mut std::process::Command::new(&output));
         assert!(
             status.success(),
             "rewritten binary should exit 0, got {:?}",
@@ -2021,7 +2032,7 @@ int main(int argc, char **argv) {
         if let Some(ref so_path) = result.preload_lib_path {
             cmd.env("LD_PRELOAD", so_path);
         }
-        cmd.status().expect("failed to run heap san binary")
+        status_retrying(&mut cmd)
     }
 
     // --- Static binary tests: inline GOT/function-entry patching ---

@@ -967,10 +967,7 @@ fn a_library_handler_that_uses_avx_keeps_m256_arguments_and_results() {
         let preload = result
             .hook_preload_lib_path
             .expect("a library handler needs the companion library");
-        let out = Command::new(&output)
-            .env("LD_PRELOAD", &preload)
-            .output()
-            .expect("run the hooked program");
+        let out = output_retrying(Command::new(&output).env("LD_PRELOAD", &preload));
         assert!(out.status.success(), "{mode}: {:?}", out.status);
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),

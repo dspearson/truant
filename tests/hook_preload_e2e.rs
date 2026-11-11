@@ -79,7 +79,7 @@ fn run_preloaded(binary: &Path, preload: &Path, args: &[&str], envs: &[(&str, &P
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let out = cmd.output().expect("run");
+    let out = output_retrying(&mut cmd);
     Run {
         code: out.status.code(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),

@@ -246,6 +246,27 @@ pub fn run(binary: &Path) -> i32 {
     unreachable!()
 }
 
+/// `cmd.output()` for a program that was only just written.
+///
+/// While another test thread is between `fork` and `exec` it holds a copy of every open
+/// descriptor, the one the program was written through included, and starting the program
+/// in that instant fails with ETXTBSY ("Text file busy"). Tests in one binary run in
+/// parallel unless told otherwise, so every test that runs what it has just rewritten has
+/// to allow for it.
+pub fn output_retrying(cmd: &mut Command) -> std::process::Output {
+    for _ in 0..200 {
+        match cmd.output() {
+            // ETXTBSY = 26 on Linux
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("failed to run {:?}: {e}", cmd.get_program()),
+            Ok(out) => return out,
+        }
+    }
+    panic!("{:?} stayed busy", cmd.get_program());
+}
+
 /// Run binary and capture stdout.
 pub fn run_stdout(binary: &Path) -> String {
     for attempt in 0..5 {

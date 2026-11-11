@@ -159,10 +159,9 @@ fn fired_with(
     let hooks = write_hooks(td, "cond", &toml);
     let output = bin_path(td, "cond_out");
     rewrite_no_cov(input, &output, &hooks);
-    let out = std::process::Command::new(&output)
-        .args(args.iter().map(|a| format!("{a:x}")))
-        .output()
-        .expect("run hooked program");
+    let out = output_retrying(
+        std::process::Command::new(&output).args(args.iter().map(|a| format!("{a:x}"))),
+    );
     assert_eq!(out.status.code(), Some(0), "hooked program failed");
     fired_set(&String::from_utf8_lossy(&out.stdout))
 }
