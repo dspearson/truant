@@ -9,19 +9,9 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use common::*;
-use truant::{RewriteConfig, RewriteResult, rewrite};
-
-/// Tests that look at the system temporary directory must not overlap with a rewrite that is
-/// running in another test thread.
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn rewrite_locked(config: &RewriteConfig) -> truant::error::Result<RewriteResult> {
-    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    rewrite(config)
-}
+use truant::{RewriteConfig, rewrite};
 
 /// An x86-64 and an arm64 executable whose `__text` starts at the same address, each with
 /// `_main` at its start and `_helper` 0x40 bytes in, and the fat file holding both.
@@ -76,14 +66,6 @@ fn names_in(dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// Entries of the system temporary directory that look like this crate's fat work files.
-fn fat_work_files() -> BTreeSet<String> {
-    names_in(&std::env::temp_dir())
-        .into_iter()
-        .filter(|n| n.starts_with("truant_fat_slice_") || n.starts_with("truant-fat-"))
-        .collect()
-}
-
 fn slice_bytes<'a>(file: &'a [u8], e: &FatEntry) -> &'a [u8] {
     &file[e.offset..e.offset + e.size]
 }
@@ -94,7 +76,7 @@ fn dry_run_analyses_every_slice_and_writes_nothing() {
     let f = fixture(&fat);
     let mut cfg = config(&f);
     cfg.dry_run = true;
-    let result = rewrite_locked(&cfg).expect("dry run of a fat binary");
+    let result = rewrite(&cfg).expect("dry run of a fat binary");
 
     assert!(result.output_path.is_none(), "a dry run has no output path");
     assert!(!f.output.exists(), "a dry run must not write the output");
@@ -123,7 +105,7 @@ fn dry_run_analyses_every_slice_and_writes_nothing() {
 fn rewrite_keeps_the_container_layout_and_every_slice_valid() {
     let (fat, _) = universal();
     let f = fixture(&fat);
-    let result = rewrite_locked(&config(&f)).expect("fat rewrite");
+    let result = rewrite(&config(&f)).expect("fat rewrite");
     assert_eq!(result.output_path.as_deref(), Some(f.output.as_path()));
 
     let out = std::fs::read(&f.output).unwrap();
@@ -173,28 +155,46 @@ fn a_failing_slice_leaves_no_work_files_and_no_output() {
     );
     let f = fixture(&fat);
 
-    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let before = fat_work_files();
-    let err = rewrite(&config(&f)).expect_err("an archive slice cannot be instrumented");
-    let after = fat_work_files();
-    drop(_guard);
-
+    // The slices go through files in the temporary directory. The rewrite runs as a process
+    // of its own with a temporary directory of its own, so what is left there is its doing:
+    // the system's directory is shared with everything else that runs on the machine (a
+    // second test run, for one, whose work files this test used to take for leaked ones).
+    let run = |tmp: &Path| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_truant"))
+            .arg(&f.input)
+            .arg("-o")
+            .arg(&f.output)
+            .env("TMPDIR", tmp)
+            .env("TMP", tmp)
+            .env("TEMP", tmp)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let tmp = test_dir();
+    let (code, stderr) = run(tmp.path());
+    assert_eq!(code, Some(1), "{stderr}");
     assert!(
-        format!("{err:#}").contains("slice 1"),
-        "the error names the slice: {err:#}"
+        stderr.contains("slice 1"),
+        "the error names the slice: {stderr}"
     );
     assert!(!f.output.exists());
     assert_eq!(names_in(f.dir.path()).len(), 1, "only the input remains");
-    let leaked: Vec<_> = after.difference(&before).collect();
-    assert!(
-        leaked.is_empty(),
-        "work files left in {}: {leaked:?}",
-        std::env::temp_dir().display()
+    assert_eq!(
+        names_in(tmp.path()),
+        BTreeSet::new(),
+        "work files were left in the temporary directory"
     );
-    // Clean up after an implementation that does leak, so the repro does not litter.
-    for name in leaked {
-        let _ = std::fs::remove_file(std::env::temp_dir().join(name));
-    }
+
+    // The check above means something only if that directory is where the work files go:
+    // without it the rewrite cannot even start.
+    let (code, stderr) = run(&tmp.path().join("missing"));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("temporary directory"), "{stderr}");
+    assert!(!f.output.exists());
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn sanitiser_flags_reach_every_slice() {
     let mut cfg = config(&f);
     cfg.heap_san = true;
     cfg.sidecar_san = true;
-    let err = rewrite_locked(&cfg).expect_err("conflicting sanitiser flags");
+    let err = rewrite(&cfg).expect_err("conflicting sanitiser flags");
     assert!(
         format!("{err:#}").contains("mutually exclusive"),
         "unexpected error: {err:#}"
@@ -222,7 +222,7 @@ fn persistent_mode_and_defer_reach_every_slice() {
     cfg.forkserver = true;
     cfg.persistent_addr = Some(va + 0x20);
     cfg.defer = true;
-    let result = rewrite_locked(&cfg).expect("persistent fat rewrite");
+    let result = rewrite(&cfg).expect("persistent fat rewrite");
     assert!(result.persistent_mode);
 
     let out = std::fs::read(&f.output).unwrap();
@@ -254,7 +254,7 @@ fn defer_without_a_persistent_address_is_still_refused() {
     let mut cfg = config(&f);
     cfg.forkserver = true;
     cfg.defer = true;
-    assert!(rewrite_locked(&cfg).is_err());
+    assert!(rewrite(&cfg).is_err());
     assert!(!f.output.exists());
 }
 
@@ -269,7 +269,7 @@ fn hooks_applied_are_counted_for_every_slice() {
     );
     let mut cfg = config(&f);
     cfg.hooks = Some(hooks);
-    let result = rewrite_locked(&cfg).expect("fat rewrite with a hook");
+    let result = rewrite(&cfg).expect("fat rewrite with a hook");
     assert_eq!(
         result.hooks_applied, 2,
         "one hook in each of the two slices"
@@ -289,7 +289,7 @@ fn a_slice_that_is_the_container_itself_is_refused() {
     b[20..24].copy_from_slice(&64u32.to_be_bytes()); // size
     b[24..28].copy_from_slice(&12u32.to_be_bytes());
     let f = fixture(&b);
-    let err = rewrite_locked(&config(&f)).expect_err("self-referential fat file");
+    let err = rewrite(&config(&f)).expect_err("self-referential fat file");
     assert!(format!("{err:#}").contains("slice 0"), "{err:#}");
     assert!(!f.output.exists());
 }
@@ -303,7 +303,7 @@ fn a_slice_that_is_a_fat_container_is_refused() {
     );
     let outer = build_fat(&[FatSliceSpec::new(CPU_X86_64, 3, 12, inner)], false);
     let f = fixture(&outer);
-    let err = rewrite_locked(&config(&f)).expect_err("nested fat file");
+    let err = rewrite(&config(&f)).expect_err("nested fat file");
     assert!(
         format!("{err:#}").contains("fat"),
         "the error says what is wrong: {err:#}"
@@ -331,8 +331,7 @@ fn fat64_offset_plus_size_overflow_is_an_error_not_a_panic() {
         (0x7FFF_FFFF_FFFF_FFFF, 1),
     ] {
         let f = fixture(&fat64_with(offset, size));
-        let err =
-            rewrite_locked(&config(&f)).expect_err(&format!("offset 0x{offset:x} size 0x{size:x}"));
+        let err = rewrite(&config(&f)).expect_err(&format!("offset 0x{offset:x} size 0x{size:x}"));
         assert!(format!("{err:#}").contains("slice 0"), "{err:#}");
         assert!(!f.output.exists());
     }
@@ -346,7 +345,7 @@ fn a_slice_inside_the_fat_header_is_refused() {
     // 8 + 20 = 28: cputype, cpusubtype, then the offset.
     bad[36..40].copy_from_slice(&8u32.to_be_bytes());
     let f = fixture(&bad);
-    let err = rewrite_locked(&config(&f)).expect_err("slice overlapping the header");
+    let err = rewrite(&config(&f)).expect_err("slice overlapping the header");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("slice 1") && msg.contains("inside the fat header"),
@@ -359,6 +358,6 @@ fn a_slice_beyond_the_end_of_the_file_is_refused() {
     let (fat, _) = universal();
     let truncated = &fat[..fat.len() - 100];
     let f = fixture(truncated);
-    let err = rewrite_locked(&config(&f)).expect_err("slice beyond the end of the file");
+    let err = rewrite(&config(&f)).expect_err("slice beyond the end of the file");
     assert!(format!("{err:#}").contains("slice"), "{err:#}");
 }
