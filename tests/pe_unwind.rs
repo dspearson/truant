@@ -1235,8 +1235,8 @@ fn coverage(original: &Pe, rewritten: &Pe, tramps: &[Tramp]) -> Coverage {
 /// `src/pe_impl/unwind.rs` lists as not described.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Gap {
-    /// The trampoline's own code between its first instruction and the displaced ones.
-    OwnCode,
+    /// The three instructions that give the trampoline's stack back.
+    RestoreCode,
     /// The instruction that corrects the return address a relocated call pushed.
     CallFixup,
     /// An instruction of an epilogue that the window cuts in two, or the jump back into
@@ -1263,7 +1263,7 @@ fn documented_gap(original: &Pe, rewritten: &Pe, tramp: &Tramp, offset: u32) -> 
     };
     let back_to = tramp.site + tramp.window;
     let gap = match tramp.spot(offset)? {
-        Spot::Save | Spot::Restore => Some(Gap::OwnCode),
+        Spot::Restore => Some(Gap::RestoreCode),
         Spot::CallFixup => Some(Gap::CallFixup),
         Spot::Displaced(i) => {
             let pc = tramp.site + tramp.originals[i];
@@ -1282,7 +1282,7 @@ fn documented_gap(original: &Pe, rewritten: &Pe, tramp: &Tramp, offset: u32) -> 
             .and_then(|f| Some(back_to - f.begin < u32::from(original.info(f.unwind).ok()?.prolog)))
             .unwrap_or(false)
             .then_some(Gap::BackIntoPrologue),
-        Spot::First | Spot::CallJump => None,
+        Spot::First | Spot::Save | Spot::CallJump => None,
     };
     gap.or_else(|| {
         // A block that may be left without any entry, and was.
@@ -1864,7 +1864,7 @@ fn single_stepping_finds_the_unwinder_wrong_only_in_the_documented_gaps() {
         }
     }
     eprintln!("instructions stepped through at which the unwinder is wrong: {gaps:?}");
-    assert!(gaps[&Gap::OwnCode] >= 3 * rewritten.details.len());
+    assert!(gaps[&Gap::RestoreCode] >= 3 * rewritten.details.len());
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2387,5 +2387,165 @@ fn the_first_block_of_a_function_has_the_unwind_codes_of_its_prologue() {
     assert!(
         all > 100 && with_entry * 100 >= all * 95,
         "{with_entry} of {all} displaced instructions of first blocks have an entry"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// The trampoline's own code
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn the_save_code_of_a_trampoline_is_described() {
+    let Some(probe) = probe() else {
+        return;
+    };
+    if !common::require_tools(&["x86_64-w64-mingw32-nm"]) {
+        return;
+    }
+    let probed = Probed::load(probe);
+    const RBX: u8 = 3;
+    const RSI: u8 = 6;
+    // What the trampoline takes off the stack pointer itself: 128 bytes, then three pushes.
+    // Each instruction counts from the one that ends at the offset.
+    let own = |from: u8| {
+        vec![
+            (11 - from, Code::Alloc(8)),
+            (10 - from, Code::Alloc(8)),
+            (9 - from, Code::Alloc(8)),
+            (8 - from, Code::Alloc(128)),
+        ]
+    };
+    // The block of `symbol` behind its prologue that the probe jumps to.
+    let body_block = |symbol: &str| {
+        let (function, _) = probed.first_block(&probe.original, symbol);
+        let mut blocks = probed.tramps.iter().filter(|t| {
+            t.site > function.begin
+                && t.site < function.end
+                && block_start(&probed.original, t) == Start::Body
+        });
+        let block = blocks
+            .next()
+            .unwrap_or_else(|| panic!("{symbol} has no second block"));
+        (function, block)
+    };
+
+    // f_body: push rbx | push rsi | sub rsp, 0x28. In a block behind the prologue the save
+    // code runs on top of all of that: the function's unwind codes, all of them in force,
+    // behind the trampoline's own. The instruction in front of the save code runs with the
+    // function's frame as it is, and has the function's entry.
+    let (function, tramp) = body_block("f_body");
+    let (range, info) = probed.entry_at(tramp, 0).unwrap();
+    assert_eq!(range, (0, SAVE_CODE.0));
+    assert_eq!(info.chained, Some(function));
+    let (range, info) = probed
+        .entry_at(tramp, SAVE_CODE.0)
+        .expect("the save code has no entry");
+    assert_eq!(range, SAVE_CODE);
+    let mut codes = own(SAVE_CODE.0 as u8);
+    codes.extend([
+        (0, Code::Alloc(0x28)),
+        (0, Code::Push(RSI)),
+        (0, Code::Push(RBX)),
+    ]);
+    let expected = Info {
+        flags: 0,
+        prolog: 3,
+        frame_register: 0,
+        frame_offset: 0,
+        codes,
+        chained: None,
+        handler: None,
+    };
+    assert_eq!(info, expected);
+
+    // f_fp: the same with a frame register, which the description names too: the saved
+    // registers and the frame are found from it, wherever the stack pointer is.
+    let (function, tramp) = body_block("f_fp");
+    let (range, info) = probed.entry_at(tramp, SAVE_CODE.0).unwrap();
+    assert_eq!(range, SAVE_CODE);
+    let of_function = probed.original.info(function.unwind).unwrap();
+    assert_eq!(
+        (info.frame_register, info.frame_offset),
+        (of_function.frame_register, of_function.frame_offset)
+    );
+    assert_eq!(info.codes.len(), 4 + of_function.codes.len());
+    assert!(info.codes[4..].iter().all(|c| c.0 == 0) && info.chained.is_none());
+
+    // The first block of a function, and leaf code: nothing is on the stack but the return
+    // address, and the description starts with the trampoline.
+    let (_, tramp) = probed.first_block(&probe.original, "f_first");
+    let leaf = symbol_rva(&probe.original, "f_leaf");
+    assert!(
+        probed.original.lookup(leaf).is_none(),
+        "f_leaf has no entry"
+    );
+    let of_leaf = probed.tramps.iter().find(|t| t.site == leaf).unwrap();
+    for tramp in [tramp, of_leaf] {
+        let (range, info) = probed.entry_at(tramp, 0).unwrap();
+        assert_eq!(range, (0, SAVE_CODE.1));
+        let expected = Info {
+            flags: 0,
+            prolog: 11,
+            frame_register: 0,
+            frame_offset: 0,
+            codes: own(0),
+            chained: None,
+            handler: None,
+        };
+        assert_eq!(info, expected);
+    }
+    // The displaced instructions of leaf code have no entry, as in the original.
+    assert!(probed.entry_at(of_leaf, DISPLACED_AT).is_none());
+
+    // f_save: sub rsp, 0x48 | mov [rsp+0x20], rbx | movaps [rsp+0x30], xmm6, and no frame
+    // register. The unwinder looks for the two saved registers at their offsets from the
+    // stack pointer it starts with, which the save code has moved: each depth the save
+    // code runs at has a description of its own, with the offsets that much larger.
+    let (_, tramp) = body_block("f_save");
+    const XMM6: u8 = 6;
+    let pieces = [
+        (8, 9, 128),
+        (9, 10, 136),
+        (10, 11, 144),
+        (11, SAVE_CODE.1, 152),
+    ];
+    for (from, to, depth) in pieces {
+        let (range, info) = probed
+            .entry_at(tramp, from)
+            .expect("the save code has no entry");
+        assert_eq!(range, (from, to));
+        let expected = Info {
+            flags: 0,
+            prolog: 0,
+            frame_register: 0,
+            frame_offset: 0,
+            codes: vec![
+                (0, Code::Alloc(depth)),
+                (0, Code::SaveXmm(XMM6, 0x30 + depth)),
+                (0, Code::SaveInt(RBX, 0x20 + depth)),
+                (0, Code::Alloc(0x48)),
+            ],
+            chained: None,
+            handler: None,
+        };
+        assert_eq!(info, expected, "the save code at a depth of {depth}");
+    }
+
+    // In the program as a whole: the save code of nearly every trampoline is described,
+    // and every instruction at which the unwinder is still wrong is a documented gap.
+    let coverage = coverage(&probed.original, &probed.rewritten, &probed.tramps);
+    print_coverage("probe", &coverage);
+    for start in [Start::Body, Start::Function, Start::Leaf] {
+        let (all, with_entry) = coverage.described(start, "save code");
+        assert!(
+            all > 100 && with_entry * 100 >= all * 98,
+            "{with_entry} of {all} save instructions have an entry in blocks that start \
+             {start:?}"
+        );
+    }
+    assert!(
+        coverage.undocumented.is_empty(),
+        "the unwinder is wrong where no documented gap is: {:#?}",
+        coverage.undocumented
     );
 }

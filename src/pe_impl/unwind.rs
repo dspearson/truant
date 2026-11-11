@@ -49,6 +49,20 @@
 //!   unwind codes for those instructions, at the function's offsets: the function's unwind
 //!   information cut off where the window ends, without its handler. What the window holds
 //!   behind the prologue is chained like any other displaced instruction.
+//! * **The trampoline's own save code**, from behind the instruction that lowers the stack
+//!   pointer up to and including the first one that gives some of it back, runs with the
+//!   function's frame plus what the trampoline pushed. Its entry lists the trampoline's
+//!   allocations followed by a copy of the function's unwind codes, all of them in force
+//!   (in leaf code and in front of a prologue: the allocations alone, from the first byte
+//!   of the trampoline). It is a copy and not a chained record because a chained record
+//!   takes the establisher frame from the lowered stack pointer, and would hand that to the
+//!   function's language handler. The copy has no handler: an exception raised in the save
+//!   code itself (a stack overflow; no instruction of the program runs there) is not
+//!   offered to the handler of the function the block is in, only to those of its callers.
+//!   In a function that saved registers with `mov` and has no frame register the unwinder
+//!   looks for them relative to the stack pointer it starts with, so there every depth of
+//!   the save code gets unwind information of its own, with the save offsets that much
+//!   larger.
 //!
 //! # How "exact" is decided
 //!
@@ -75,8 +89,9 @@
 //! before, and is wrong unless nothing but a return address is on the stack:
 //!
 //! * Hook trampolines and the persistent-mode wrapper: they call out with a realigned stack.
-//! * The trampoline's own code between its first instruction and the displaced ones: it
-//!   lowers the stack pointer, saves three registers, counts, and puts everything back.
+//! * The restore code, the three instructions that give the trampoline's stack back (`pop
+//!   rax; popfq; lea rsp, [rsp + 128]`). Each runs at a depth of its own and would need a
+//!   function table entry of its own, which would double the table; none of them can fault.
 //! * The instruction that follows the push of a relocated `call` (`add [rsp], delta`, which
 //!   turns the pushed address into the return address). The jump to the callee behind it
 //!   needs no entry: the return address is at `[rsp]`, which is exactly what "no entry"
@@ -93,6 +108,8 @@
 //!   executed epilogue (a jump to a separately described cold part of the same function is
 //!   one for it, in the original too), and blocks in functions whose unwind data cannot be
 //!   read or is not version 1. They get no entry at all.
+//! * The save code in a function whose own unwind information is chained or describes an
+//!   interrupt frame.
 //!
 //! And one thing is described but cannot be right:
 //!
@@ -973,16 +990,12 @@ fn pair_displaced(block: &BasicBlock, tramp: &Trampoline, displaced_at: u32) -> 
 // Writing unwind information
 // ---------------------------------------------------------------------------------------
 
-// Unwind codes are put together by the tests only: a chained record has none, and a
-// displaced prologue gets the function's own, as they are.
-#[cfg(test)]
 fn unwind_slot(offset: u8, operation: u8, info: u8) -> u16 {
     u16::from(offset) | u16::from(operation | info << 4) << 8
 }
 
 /// The unwind code for "`size` bytes were taken off the stack pointer by the instruction
 /// that ends at `offset`".
-#[cfg(test)]
 fn alloc_slots(offset: u8, size: u32) -> Vec<u16> {
     debug_assert!(size >= 8 && size.is_multiple_of(8));
     if size <= 128 {
@@ -1037,6 +1050,115 @@ fn chained_info(function: &Function) -> Option<Vec<u8>> {
     )
 }
 
+/// A save code of a function (`UWOP_SAVE_NONVOL`, `UWOP_SAVE_XMM128` and their far forms)
+/// for code that runs `depth` bytes further down the stack and to all of which it applies:
+/// the save slot is that much further from the stack pointer. `None` for any other code.
+fn deeper_save(code: &UnwindCode, depth: u32) -> Option<Vec<u16>> {
+    let head = *code.slots.first()?;
+    let operation = (head >> 8) as u8 & 0xF;
+    let register = (head >> 12) as u8;
+    let slot = |i: usize| code.slots.get(i).copied().map(u32::from);
+    // The near forms hold the offset divided by the size of what is saved, the far forms
+    // hold it as it is, in two slots.
+    let (scale, near, far) = match operation {
+        UWOP_SAVE_NONVOL | UWOP_SAVE_NONVOL_FAR => (8, UWOP_SAVE_NONVOL, UWOP_SAVE_NONVOL_FAR),
+        UWOP_SAVE_XMM128 | UWOP_SAVE_XMM128_FAR => (16, UWOP_SAVE_XMM128, UWOP_SAVE_XMM128_FAR),
+        _ => return None,
+    };
+    let offset = if operation == near {
+        slot(1)?.checked_mul(scale)?
+    } else {
+        slot(1)? | slot(2)? << 16
+    };
+    let offset = offset.checked_add(depth)?;
+    Some(if offset % scale == 0 && offset / scale <= 0xFFFF {
+        vec![unwind_slot(0, near, register), (offset / scale) as u16]
+    } else {
+        vec![
+            unwind_slot(0, far, register),
+            offset as u16,
+            (offset >> 16) as u16,
+        ]
+    })
+}
+
+/// Unwind information for the trampoline's save code: the steps its own instructions take
+/// the stack pointer down, then, for a block inside a function, everything that function
+/// has on the stack. The result is the pieces of the trampoline it describes, `(start,
+/// end, unwind information)`.
+///
+/// With `frame`, the pieces begin at the first instruction that runs with a lowered stack
+/// pointer (the instruction in front of it gets a chained entry). The function's unwind
+/// codes are repeated rather than chained to: a chained record takes its establisher frame
+/// from the stack pointer, which is not the function's here, and hands it to the function's
+/// language handler. A copy has no handler: the function's is not called for an exception
+/// raised by one of these instructions, none of which is the program's.
+///
+/// A function that saved registers with `mov` and has no frame register finds them again
+/// relative to the stack pointer the unwinder starts with, not relative to the one its
+/// codes arrive at. There every depth the save code runs at needs unwind information of
+/// its own, in which the save slots are that much further away: one piece per instruction
+/// that lowers the stack pointer.
+///
+/// Without `frame` (leaf code, or the first instruction of a function) nothing but the
+/// return address is on the stack, and the result describes the code from its first byte.
+fn save_code_pieces(own: &OwnCode, frame: Option<&Function>) -> Option<Vec<(u32, u32, Vec<u8>)>> {
+    let start = if frame.is_some() { own.lowered_at() } else { 0 };
+    let mut register = (0, 0);
+    let mut of_function: &[UnwindCode] = &[];
+    if let Some(function) = frame {
+        let info = &function.info;
+        let has = |op: Op| info.codes.iter().any(|c| c.op == op);
+        if info.chained.is_some()
+            || has(Op::MachFrame)
+            || (info.frame_register != 0) != has(Op::SetFp)
+        {
+            return None;
+        }
+        register = (info.frame_register, info.frame_offset);
+        of_function = &info.codes;
+        if has(Op::Save) && info.frame_register == 0 {
+            let mut pieces = Vec::with_capacity(own.steps.len());
+            let mut depth = 0u32;
+            for (i, &(from, size)) in own.steps.iter().enumerate() {
+                depth = depth.checked_add(size)?;
+                let to = own.steps.get(i + 1).map_or(own.raised_at, |next| next.0);
+                let mut slots = alloc_slots(0, depth);
+                for code in of_function {
+                    match code.op {
+                        Op::Save => slots.extend(deeper_save(code, depth)?),
+                        _ => slots.extend(from_the_first_byte(code)?),
+                    }
+                }
+                pieces.push((from, to, unwind_info_bytes(0, 0, (0, 0), &slots, None)?));
+            }
+            return Some(pieces);
+        }
+    }
+    // Unwind codes are listed from the last prologue instruction to the first.
+    let mut slots = Vec::new();
+    for &(end, size) in own.steps.iter().rev() {
+        let offset = u8::try_from(end.checked_sub(start)?).ok()?;
+        slots.extend(alloc_slots(offset, size));
+    }
+    let prolog = u8::try_from(own.steps.last()?.0.checked_sub(start)?).ok()?;
+    // All of the function's codes apply to every instruction here.
+    for code in of_function {
+        slots.extend(from_the_first_byte(code)?);
+    }
+    let info = unwind_info_bytes(0, prolog, register, &slots, None)?;
+    Some(vec![(start, own.raised_at, info)])
+}
+
+/// The slots of `code` with its offset in the prologue set to 0: in force from the first
+/// byte of an entry.
+fn from_the_first_byte(code: &UnwindCode) -> Option<Vec<u16>> {
+    let (head, rest) = code.slots.split_first()?;
+    let mut slots = vec![head & 0xFF00];
+    slots.extend_from_slice(rest);
+    Some(slots)
+}
+
 // ---------------------------------------------------------------------------------------
 // Describing the trampolines
 // ---------------------------------------------------------------------------------------
@@ -1068,6 +1190,8 @@ pub struct UnwindStats {
     pub incomplete: usize,
     /// Blocks that end in a relocated call (its two fix-up instructions have no entry).
     pub call_tails: usize,
+    /// Trampolines whose own save code is described.
+    pub save_code: usize,
 }
 
 /// Why a block got no entry.
@@ -1280,6 +1404,31 @@ impl Builder<'_> {
         })
     }
 
+    /// Describe the trampoline's save code, with the frame of `frame` under it (or with
+    /// nothing but a return address), if that can be done exactly: at every one of its
+    /// instructions the unwinder has to use the unwind codes.
+    fn save_code(
+        &self,
+        site: &Site<'_>,
+        frame: Option<&Function>,
+        pieces: &mut Pieces,
+        stats: &mut UnwindStats,
+    ) {
+        let Some(list) = save_code_pieces(&site.own, frame) else {
+            return;
+        };
+        let register = frame.map_or(0, |function| function.info.frame_register);
+        let exact = list
+            .iter()
+            .all(|(start, end, _)| self.own_code_uses_codes(site, (*start, *end), None, register));
+        if exact {
+            for (start, end, info) in &list {
+                pieces.add(*start, *end, info);
+            }
+            stats.save_code += 1;
+        }
+    }
+
     /// Give a chained entry to every displaced instruction from `from` on (an index into
     /// the pairs), and to the jump back, where that is exact. Returns false if an
     /// instruction that can run was left out.
@@ -1337,6 +1486,7 @@ impl Builder<'_> {
         block: &BasicBlock,
         function: &Function,
         pieces: &mut Pieces,
+        stats: &mut UnwindStats,
     ) -> Result<bool, Skip> {
         let info = &function.info;
         // A code at offset 0 would already apply at the first instruction.
@@ -1357,6 +1507,10 @@ impl Builder<'_> {
         {
             return Err(Skip::InEpilogue);
         }
+
+        // The save code runs before any of the prologue: with nothing on the stack but the
+        // return address, like leaf code.
+        self.save_code(site, None, pieces, stats);
 
         let prolog = u32::from(info.prolog);
         let displaced = &site.displaced;
@@ -1450,10 +1604,12 @@ impl Builder<'_> {
 
         let Some(index) = self.table.index_of(site.block_rva) else {
             // Leaf code: no entry in the original, and the displaced instructions need
-            // none either, as long as the whole window is leaf code.
+            // none either, as long as the whole window is leaf code. The save code does:
+            // it moves the stack pointer.
             if self.table.covers_any(site.block_rva, window_end) {
                 return Err(Skip::Straddles);
             }
+            self.save_code(&site, None, &mut pieces, stats);
             return Ok((pieces, Described::Leaf));
         };
         let function = self.table.functions[index]
@@ -1471,7 +1627,7 @@ impl Builder<'_> {
             if offset != 0 {
                 return Err(Skip::InPrologue);
             }
-            if !self.first_block(&site, block, function, &mut pieces)? {
+            if !self.first_block(&site, block, function, &mut pieces, stats)? {
                 stats.incomplete += 1;
                 tracing::debug!("first block at 0x{:x}: partly described", block.va);
             }
@@ -1498,6 +1654,7 @@ impl Builder<'_> {
             return Err(Skip::Shape);
         }
         pieces.add(0, lowered_at, &chained);
+        self.save_code(&site, Some(function), &mut pieces, stats);
         if !self.chained_pieces(&site, function, 0, &chained, &mut pieces) {
             stats.incomplete += 1;
             tracing::debug!("block at 0x{:x}: partly described", block.va);
@@ -1685,7 +1842,7 @@ pub fn build(
     tracing::info!(
         "unwind information: {} function table entries kept, {} added for {} blocks \
          ({} behind a prologue, {} first blocks, {} in leaf code, {} without an exact \
-         description; {} with an instruction left out)",
+         description; {} with an instruction left out, {} save sequences described)",
         stats.original_entries,
         stats.added_entries,
         stats.blocks,
@@ -1694,6 +1851,7 @@ pub fn build(
         stats.leaf,
         stats.undescribed,
         stats.incomplete,
+        stats.save_code,
     );
     let mut skipped: Vec<(&str, usize)> = skipped.iter().map(|(s, n)| (s.reason(), *n)).collect();
     skipped.sort_unstable();
@@ -3277,6 +3435,231 @@ mod tests {
             (stats.prologue, stats.chained, stats.undescribed),
             (0, 1, 1)
         );
+    }
+
+    // -- The trampoline's own code ---------------------------------------------------------
+
+    /// The pieces of trampoline `tramp` in front of the displaced instructions that have
+    /// unwind information of their own: the save code.
+    fn save_pieces(built: &Built, tramp: usize) -> Vec<(u32, u32, Vec<u8>)> {
+        let mut pieces = own_pieces(built, tramp);
+        pieces.retain(|p| p.0 < 65);
+        pieces
+    }
+
+    /// The unwind codes of the trampoline's own four steps down the stack, for a
+    /// description that starts at offset `from` of the trampoline.
+    fn own_slots(from: u8) -> Vec<u16> {
+        [(11, 8), (10, 8), (9, 8), (8, 128)]
+            .into_iter()
+            .flat_map(|(end, size)| alloc_slots(end - from, size))
+            .collect()
+    }
+
+    /// The unwind code `slots` (the first of them at prologue offset `offset`) as read.
+    fn save_code_of(offset: u8, slots: &[u16]) -> UnwindCode {
+        UnwindCode {
+            offset,
+            op: Op::Save,
+            slots: slots.to_vec(),
+        }
+    }
+
+    #[test]
+    fn the_save_code_is_described_with_the_frame_of_the_function_under_it() {
+        let mut image = Synthetic::new();
+        let f = image.function(PLAIN, &plain_info());
+        let built = Built::new(&image, &[(f + 9, 7)]);
+        // The trampoline's own steps, counted from the first instruction that runs with a
+        // lowered stack pointer, then everything the function has on the stack, all of it
+        // in force from the first byte. No handler and no chain.
+        let mut slots = own_slots(8);
+        slots.extend(alloc_slots(0, 0x20));
+        slots.push(push(0, RBX));
+        assert_eq!(save_pieces(&built, 0), [(8, 55, info(3, (0, 0), &slots))]);
+        // Around it: the first instruction and the displaced code, like the function.
+        assert_eq!(built.chained(0), [(0, 8), (65, 77)]);
+        assert_eq!(built.stats().save_code, 1);
+    }
+
+    #[test]
+    fn the_save_code_of_a_function_with_a_frame_register_names_it() {
+        let (code, of_function) = with_frame_register();
+        let mut image = Synthetic::new();
+        let f = image.function(&code, &info(11, (RBP, 2), &of_function));
+        let built = Built::new(&image, &[(f + 15, 7)]);
+        // The frame and the saved registers are found from the frame register, wherever
+        // the stack pointer is.
+        let mut slots = own_slots(8);
+        slots.push(unwind_slot(0, UWOP_SET_FPREG, 0));
+        slots.extend(alloc_slots(0, 0x28));
+        slots.extend([push(0, RBX), push(0, RBP)]);
+        assert_eq!(save_pieces(&built, 0), [(8, 55, info(3, (RBP, 2), &slots))]);
+    }
+
+    #[test]
+    fn the_save_code_in_front_of_a_prologue_and_in_leaf_code_has_only_its_own_codes() {
+        let mut image = Synthetic::new();
+        // mov eax, [rcx]; add eax, [rcx + 4]; ret
+        let leaf = image.leaf(&[0x8B, 0x01, 0x03, 0x41, 0x04, 0xC3]);
+        let f = image.function(PLAIN, &plain_info());
+        let built = Built::new(&image, &[(leaf, 5), (f, 5)]);
+        // Nothing but the return address is on the stack when either trampoline starts:
+        // the description begins with the trampoline.
+        let own = info(11, (0, 0), &own_slots(0));
+        assert_eq!(save_pieces(&built, 0), [(0, 55, own.clone())]);
+        assert_eq!(save_pieces(&built, 1), [(0, 55, own)]);
+        // Leaf code gets nothing else: its displaced instructions need no entry.
+        assert_eq!(built.added().iter().filter(|a| a.tramp == 0).count(), 1);
+        let stats = built.stats();
+        assert_eq!((stats.leaf, stats.prologue, stats.save_code), (1, 1, 2));
+    }
+
+    #[test]
+    fn registers_saved_with_moves_are_found_from_every_depth_of_the_save_code() {
+        // sub rsp, 0x48; mov [rsp + 0x20], rbx; movaps [rsp + 0x30], xmm6; xor ebx, ebx;
+        // jmp; a block at +18; movaps xmm6, [rsp + 0x30]; mov rbx, [rsp + 0x20];
+        // add rsp, 0x48; ret. No frame register.
+        let code = [
+            0x48, 0x83, 0xEC, 0x48, 0x48, 0x89, 0x5C, 0x24, 0x20, 0x0F, 0x29, 0x74, 0x24, 0x30,
+            0x31, 0xDB, 0xEB, 0x00, 0x48, 0x8B, 0x01, 0x48, 0x83, 0xC0, 0x01, 0x0F, 0x28, 0x74,
+            0x24, 0x30, 0x48, 0x8B, 0x5C, 0x24, 0x20, 0x48, 0x83, 0xC4, 0x48, 0xC3,
+        ];
+        const XMM6: u8 = 6;
+        let mut of_function = vec![
+            unwind_slot(14, UWOP_SAVE_XMM128, XMM6),
+            0x30 / 16,
+            unwind_slot(9, UWOP_SAVE_NONVOL, RBX),
+            0x20 / 8,
+        ];
+        of_function.extend(alloc_slots(4, 0x48));
+        let mut image = Synthetic::new();
+        let f = image.function(&code, &info(14, (0, 0), &of_function));
+        let built = Built::new(&image, &[(f + 18, 7)]);
+
+        // The unwinder looks for the saved registers at their offsets from the stack
+        // pointer it starts with. One description per depth, the offsets that much larger;
+        // an XMM slot that is no longer at a multiple of 16 takes the far form.
+        let at_depth = |depth: u16, xmm: &[u16]| {
+            let mut slots = alloc_slots(0, u32::from(depth));
+            slots.extend_from_slice(xmm);
+            slots.extend([unwind_slot(0, UWOP_SAVE_NONVOL, RBX), (0x20 + depth) / 8]);
+            slots.extend(alloc_slots(0, 0x48));
+            info(0, (0, 0), &slots)
+        };
+        let near = unwind_slot(0, UWOP_SAVE_XMM128, XMM6);
+        let far = unwind_slot(0, UWOP_SAVE_XMM128_FAR, XMM6);
+        assert_eq!(
+            save_pieces(&built, 0),
+            [
+                (8, 9, at_depth(128, &[near, (0x30 + 128) / 16])),
+                (9, 10, at_depth(136, &[far, 0x30 + 136, 0])),
+                (10, 11, at_depth(144, &[near, (0x30 + 144) / 16])),
+                (11, 55, at_depth(152, &[far, 0x30 + 152, 0])),
+            ]
+        );
+        assert_eq!(built.chained(0), [(0, 8), (65, 77)]);
+        assert_eq!(built.stats().save_code, 1);
+    }
+
+    #[test]
+    fn a_save_code_is_moved_down_the_stack_in_the_form_that_holds_its_offset() {
+        let near =
+            |operation: u8, scaled: u16| save_code_of(9, &[unwind_slot(9, operation, RBX), scaled]);
+        let far = |operation: u8, offset: u32| {
+            let slots = [
+                unwind_slot(9, operation, RBX),
+                offset as u16,
+                (offset >> 16) as u16,
+            ];
+            save_code_of(9, &slots)
+        };
+        let int = unwind_slot(0, UWOP_SAVE_NONVOL, RBX);
+        let int_far = unwind_slot(0, UWOP_SAVE_NONVOL_FAR, RBX);
+        let xmm = unwind_slot(0, UWOP_SAVE_XMM128, RBX);
+        let xmm_far = unwind_slot(0, UWOP_SAVE_XMM128_FAR, RBX);
+
+        // Applied from the first byte (offset 0), the slot further away by the depth.
+        assert_eq!(
+            deeper_save(&near(UWOP_SAVE_NONVOL, 4), 152),
+            Some(vec![int, (0x20 + 152) / 8])
+        );
+        assert_eq!(
+            deeper_save(&near(UWOP_SAVE_XMM128, 3), 144),
+            Some(vec![xmm, (0x30 + 144) / 16])
+        );
+        // The near forms hold the offset divided by 8 or 16 in one slot. What does not
+        // divide, or does not fit, takes the far form; what fits again comes back.
+        assert_eq!(
+            deeper_save(&near(UWOP_SAVE_XMM128, 3), 152),
+            Some(vec![xmm_far, 0x30 + 152, 0])
+        );
+        assert_eq!(
+            deeper_save(&near(UWOP_SAVE_NONVOL, 0xFFFF), 8),
+            Some(vec![int_far, 0, 8])
+        );
+        assert_eq!(
+            deeper_save(&far(UWOP_SAVE_NONVOL_FAR, 0x9_0000), 8),
+            Some(vec![int_far, 8, 9])
+        );
+        assert_eq!(
+            deeper_save(&far(UWOP_SAVE_NONVOL_FAR, 0x1238), 8),
+            Some(vec![int, 0x1240 / 8])
+        );
+        assert_eq!(
+            deeper_save(&far(UWOP_SAVE_XMM128_FAR, 0x1_2358), 8),
+            Some(vec![xmm, 0x1236])
+        );
+        // An offset that leaves the address space, a code cut short, another kind of code.
+        assert_eq!(
+            deeper_save(&far(UWOP_SAVE_NONVOL_FAR, 0xFFFF_FFF8), 8),
+            None
+        );
+        let cut = save_code_of(9, &[unwind_slot(9, UWOP_SAVE_NONVOL_FAR, RBX), 8]);
+        assert_eq!(deeper_save(&cut, 8), None);
+        assert_eq!(deeper_save(&save_code_of(1, &[push(1, RBX)]), 8), None);
+        assert_eq!(deeper_save(&save_code_of(1, &[]), 8), None);
+    }
+
+    #[test]
+    fn the_save_code_is_not_described_over_a_frame_this_module_cannot_copy() {
+        let mut image = Synthetic::new();
+        let f = image.function(PLAIN, &plain_info());
+        let (_, data) = image.finish();
+        let (tramps, _) = trampolines(&[block(&data, f + 9, 7)]);
+        let own = analyse_own_code(&tramps[0].code).unwrap();
+
+        let plain = function_with(&[], (0, 0));
+        assert!(save_code_pieces(&own, Some(&plain)).is_some());
+        assert!(save_code_pieces(&own, None).is_some());
+        // Unwind information that is itself chained: its codes are only part of the frame.
+        let mut chained = plain.clone();
+        chained.info.chained = Some(chained.entry);
+        assert!(save_code_pieces(&own, Some(&chained)).is_none());
+        // An interrupt frame.
+        let mut interrupt = plain.clone();
+        interrupt.info.codes = vec![UnwindCode {
+            offset: 0,
+            op: Op::MachFrame,
+            slots: vec![unwind_slot(0, UWOP_PUSH_MACHFRAME, 0)],
+        }];
+        assert!(save_code_pieces(&own, Some(&interrupt)).is_none());
+        // A frame register that no code sets, and a code that sets one the header lacks.
+        assert!(save_code_pieces(&own, Some(&function_with(&[], (RBP, 0)))).is_none());
+        let mut unnamed = plain.clone();
+        unnamed.info.codes = vec![UnwindCode {
+            offset: 4,
+            op: Op::SetFp,
+            slots: vec![unwind_slot(4, UWOP_SET_FPREG, 0)],
+        }];
+        assert!(save_code_pieces(&own, Some(&unnamed)).is_none());
+        // A saved register whose offset cannot be moved.
+        let mut unreachable = plain;
+        unreachable.info.codes = vec![save_code_of(
+            4,
+            &[unwind_slot(4, UWOP_SAVE_NONVOL_FAR, RBX), 0xFFF8, 0xFFFF],
+        )];
+        assert!(save_code_pieces(&own, Some(&unreachable)).is_none());
     }
 
     // -- No table, or one that cannot be used ----------------------------------------------
