@@ -5,9 +5,10 @@
 //! coverage trampolines) is hand-assembled machine code with loops, syscalls and several
 //! processes. Looking at a disassembly is not enough to trust it, so the tests run it.
 //!
-//! The interpreter knows exactly the instruction forms truant emits (and panics with the
-//! word and its address on anything else, so a new instruction in a generator is noticed
-//! rather than silently skipped). [`World`] supplies the system calls the generated code
+//! The interpreter knows the instruction forms truant emits and the integer forms a C
+//! compiler uses for the freestanding programs in `tests/fixtures/aarch64` (no floating
+//! point, no vector code). Anything else is a fault that names the word and its address, so
+//! an instruction it does not know is noticed rather than silently skipped. [`World`] supplies the system calls the generated code
 //! makes: `openat`/`read`/`close` of `/proc/self/environ`, `shmat`, `clone` (as fork),
 //! `wait4`, `kill`, `getpid`, `exit`/`exit_group`, and the two forkserver pipes (file
 //! descriptors 198 and 199), driven by the test as if it were afl-fuzz.
@@ -222,6 +223,21 @@ fn mask(sf: bool) -> u64 {
     if sf { u64::MAX } else { 0xFFFF_FFFF }
 }
 
+/// The low `n` bits set (`n` up to 64).
+fn ones_below(n: u32) -> u64 {
+    if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+}
+
+/// What a load does with the bits above the value it read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extend {
+    Zero,
+    /// Sign-extend into a W register (the upper half of the X register is cleared).
+    Sign32,
+    /// Sign-extend into an X register.
+    Sign64,
+}
+
 fn add_with_carry(a: u64, b: u64, carry: bool, sf: bool) -> (u64, bool, bool, bool, bool) {
     let m = mask(sf);
     let (a, b) = (a & m, b & m);
@@ -397,9 +413,10 @@ impl Machine {
                 _ => return Err("unallocated move wide".into()),
             }
         }
-        // ---- Bitfield move: UBFM / SBFM (LSL, LSR, ASR, UBFX, SXTW, UXTB, ...)
-        else if w & 0x1F80_0000 == 0x1300_0000 && (w >> 29 & 3) != 1 {
+        // ---- Bitfield move: SBFM / BFM / UBFM (LSL, LSR, ASR, UBFX, SXTW, UXTB, BFI, ...)
+        else if w & 0x1F80_0000 == 0x1300_0000 && (w >> 29 & 3) != 3 {
             let signed = w >> 29 & 3 == 0;
+            let insert = w >> 29 & 3 == 1;
             let bits = if sf { 64 } else { 32 };
             let immr = w >> 16 & 0x3F;
             let imms = w >> 10 & 0x3F;
@@ -416,7 +433,10 @@ impl Machine {
                 (src & ones(imms + 1), imms + 1, bits - immr)
             };
             let mut r = field << shift;
-            if signed && (field >> (width - 1)) & 1 == 1 {
+            if insert {
+                // BFM: the destination keeps every bit outside the field.
+                r |= self.reg(rd, sf) & !(ones(width) << shift);
+            } else if signed && (field >> (width - 1)) & 1 == 1 {
                 // The bits above the field are copies of its sign bit; the bits below
                 // `shift` stay zero.
                 r |= !ones(width + shift);
@@ -593,6 +613,164 @@ impl Machine {
             };
             self.set_reg(rd, r, sf);
         }
+        // ---- Widening multiplies: SMADDL / SMSUBL / UMADDL / UMSUBL, SMULH / UMULH
+        else if w & 0xFF00_0000 == 0x9B00_0000 {
+            let op31 = w >> 21 & 7;
+            let sub = w >> 15 & 1 == 1;
+            let ra = w >> 10 & 31;
+            let (n, m) = (self.reg(rn, true), self.reg(rm, true));
+            let r = match (op31, sub) {
+                (1 | 5, _) => {
+                    let (a, b) = if op31 == 1 {
+                        (sign_extend(n, 32) as u64, sign_extend(m, 32) as u64)
+                    } else {
+                        (n & 0xFFFF_FFFF, m & 0xFFFF_FFFF)
+                    };
+                    let prod = a.wrapping_mul(b);
+                    let acc = self.reg(ra, true);
+                    if sub {
+                        acc.wrapping_sub(prod)
+                    } else {
+                        acc.wrapping_add(prod)
+                    }
+                }
+                (2, false) => ((i128::from(n as i64) * i128::from(m as i64)) >> 64) as u64,
+                (6, false) => ((u128::from(n) * u128::from(m)) >> 64) as u64,
+                _ => return Err("unallocated multiply".into()),
+            };
+            self.set_reg(rd, r, true);
+        }
+        // ---- Add/subtract with carry: ADC / ADCS / SBC / SBCS
+        else if w & 0x1FE0_FC00 == 0x1A00_0000 {
+            let sub = w >> 30 & 1 == 1;
+            let setf = w >> 29 & 1 == 1;
+            let m = self.reg(rm, sf);
+            let b = if sub { !m & mask(sf) } else { m };
+            let (r, n, z, c, v) = add_with_carry(self.reg(rn, sf), b, self.cpu.c, sf);
+            if setf {
+                self.cpu.n = n;
+                self.cpu.z = z;
+                self.cpu.c = c;
+                self.cpu.v = v;
+            }
+            self.set_reg(rd, r, sf);
+        }
+        // ---- Conditional compare: CCMN / CCMP, with a register or a 5-bit immediate
+        else if w & 0x3FE0_0410 == 0x3A40_0000 {
+            let is_cmp = w >> 30 & 1 == 1;
+            let operand = if w >> 11 & 1 == 1 {
+                u64::from(rm)
+            } else {
+                self.reg(rm, sf)
+            };
+            if self.cpu.cond_holds(w >> 12 & 0xF) {
+                let (b, cin) = if is_cmp {
+                    (!operand & mask(sf), true)
+                } else {
+                    (operand, false)
+                };
+                let (_, n, z, c, v) = add_with_carry(self.reg(rn, sf), b, cin, sf);
+                self.cpu.n = n;
+                self.cpu.z = z;
+                self.cpu.c = c;
+                self.cpu.v = v;
+            } else {
+                self.cpu.n = w >> 3 & 1 == 1;
+                self.cpu.z = w >> 2 & 1 == 1;
+                self.cpu.c = w >> 1 & 1 == 1;
+                self.cpu.v = w & 1 == 1;
+            }
+        }
+        // ---- Conditional select: CSEL / CSINC / CSINV / CSNEG (CSET, CINC, CNEG, ...)
+        else if w & 0x3FE0_0800 == 0x1A80_0000 {
+            let invert = w >> 30 & 1 == 1;
+            let increment = w >> 10 & 1 == 1;
+            let r = if self.cpu.cond_holds(w >> 12 & 0xF) {
+                self.reg(rn, sf)
+            } else {
+                let m = self.reg(rm, sf);
+                match (invert, increment) {
+                    (false, false) => m,
+                    (false, true) => m.wrapping_add(1),
+                    (true, false) => !m,
+                    (true, true) => m.wrapping_neg(),
+                }
+            };
+            self.set_reg(rd, r, sf);
+        }
+        // ---- Data processing (2 source): UDIV / SDIV, LSLV / LSRV / ASRV / RORV
+        else if w & 0x7FE0_0000 == 0x1AC0_0000 {
+            let bits: u32 = if sf { 64 } else { 32 };
+            let (n, m) = (self.reg(rn, sf), self.reg(rm, sf));
+            let amount = (m % u64::from(bits)) as u32;
+            let r = match w >> 10 & 0x3F {
+                // Division by zero gives zero, and the most negative number divided by -1
+                // gives itself: neither traps.
+                2 => n.checked_div(m).unwrap_or(0),
+                3 => {
+                    let (a, b) = (sign_extend(n, bits), sign_extend(m, bits));
+                    if b == 0 { 0 } else { a.wrapping_div(b) as u64 }
+                }
+                8 => n << amount,
+                9 => n >> amount,
+                10 => (sign_extend(n, bits) >> amount) as u64,
+                11 => {
+                    if sf {
+                        n.rotate_right(amount)
+                    } else {
+                        u64::from((n as u32).rotate_right(amount))
+                    }
+                }
+                _ => return Err("unsupported two-source operation".into()),
+            };
+            self.set_reg(rd, r, sf);
+        }
+        // ---- Data processing (1 source): RBIT / REV16 / REV32 / REV, CLZ / CLS
+        else if w & 0x7FFF_0000 == 0x5AC0_0000 {
+            let n = self.reg(rn, sf);
+            let bits: u32 = if sf { 64 } else { 32 };
+            let swap_in = |v: u64, unit: u32| {
+                // Reverse the bytes inside every `unit`-bit piece of the value.
+                let mut out = 0u64;
+                let mut at = 0;
+                while at < bits {
+                    let piece = (v >> at) & ones_below(unit);
+                    let swapped = piece.swap_bytes() >> (64 - unit);
+                    out |= swapped << at;
+                    at += unit;
+                }
+                out
+            };
+            let r = match (w >> 10 & 0x3F, sf) {
+                (0, _) => n.reverse_bits() >> (64 - bits),
+                (1, _) => swap_in(n, 16),
+                (2, _) => swap_in(n, 32),
+                (3, true) => swap_in(n, 64),
+                (4, _) => u64::from((n << (64 - bits)).leading_zeros().min(bits)),
+                (5, _) => {
+                    // Count the bits below the sign bit that equal it.
+                    let s = sign_extend(n, bits);
+                    u64::from((s ^ (s >> 1)).leading_zeros() - (64 - bits) - 1)
+                }
+                _ => return Err("unsupported one-source operation".into()),
+            };
+            self.set_reg(rd, r, sf);
+        }
+        // ---- EXTR (and ROR by an immediate)
+        else if w & 0x7FA0_0000 == 0x1380_0000 {
+            let lsb = w >> 10 & 0x3F;
+            let bits: u32 = if sf { 64 } else { 32 };
+            if (w >> 22 & 1 == 1) != sf || lsb >= bits {
+                return Err("reserved EXTR encoding".into());
+            }
+            let (hi, lo) = (self.reg(rn, sf), self.reg(rm, sf));
+            let r = if lsb == 0 {
+                lo
+            } else {
+                (lo >> lsb) | (hi << (bits - lsb))
+            };
+            self.set_reg(rd, r, sf);
+        }
         // ---- B / BL
         else if w & 0x7C00_0000 == 0x1400_0000 {
             let off = sign_extend(u64::from(w & 0x03FF_FFFF), 26) * 4;
@@ -721,14 +899,16 @@ impl Machine {
             let load = w >> 22 & 1 == 1;
             let imm7 = sign_extend(u64::from(w >> 15 & 0x7F), 7);
             let rt2 = w >> 10 & 31;
+            // LDPSW reads two words and sign-extends each.
+            let signed_words = !simd && opc == 1 && load;
             let size: u64 = if simd {
                 4u64 << opc
             } else if opc == 2 {
                 8
-            } else if opc == 0 {
+            } else if opc == 0 || signed_words {
                 4
             } else {
-                return Err("LDPSW is not supported".into());
+                return Err("unallocated load/store pair".into());
             };
             let offset = imm7 * size as i64;
             let base = self.reg_sp(rn, true);
@@ -754,7 +934,10 @@ impl Machine {
                         self.mem.write(a, &bytes[..size as usize])?;
                     }
                 } else if load {
-                    let v = self.load(a, size as usize)?;
+                    let mut v = self.load(a, size as usize)?;
+                    if signed_words {
+                        v = sign_extend(v, 32) as u64;
+                    }
                     self.set_reg(rt, v, true);
                 } else {
                     let v = self.reg(rt, true);
@@ -771,10 +954,10 @@ impl Machine {
             let simd = w >> 26 & 1 == 1;
             let opc = w >> 22 & 3;
             let imm = u64::from(w >> 10 & 0xFFF);
-            let (bytes, load) = self.ldst_kind(size, simd, opc)?;
+            let (bytes, load, extend) = self.ldst_kind(size, simd, opc)?;
             let addr = self.reg_sp(rn, true).wrapping_add(imm * bytes as u64);
             self.check_sp_alignment(rn)?;
-            self.ldst_one(rd, addr, bytes, load, simd)?;
+            self.ldst_one(rd, addr, bytes, load, simd, extend)?;
         }
         // ---- Load/store register (immediate, pre/post-indexed or unscaled)
         else if w & 0x3B20_0000 == 0x3800_0000 {
@@ -783,7 +966,7 @@ impl Machine {
             let opc = w >> 22 & 3;
             let imm9 = sign_extend(u64::from(w >> 12 & 0x1FF), 9);
             let idx = w >> 10 & 3;
-            let (bytes, load) = self.ldst_kind(size, simd, opc)?;
+            let (bytes, load, extend) = self.ldst_kind(size, simd, opc)?;
             let base = self.reg_sp(rn, true);
             let (addr, wb) = match idx {
                 1 => (base, Some(base.wrapping_add(imm9 as u64))),
@@ -794,10 +977,33 @@ impl Machine {
                 _ => (base.wrapping_add(imm9 as u64), None),
             };
             self.check_sp_alignment(rn)?;
-            self.ldst_one(rd, addr, bytes, load, simd)?;
+            self.ldst_one(rd, addr, bytes, load, simd, extend)?;
             if let Some(b) = wb {
                 self.set_reg_sp(rn, b, true);
             }
+        }
+        // ---- Load/store register (register offset)
+        else if w & 0x3B20_0C00 == 0x3820_0800 {
+            let size = w >> 30 & 3;
+            let simd = w >> 26 & 1 == 1;
+            let opc = w >> 22 & 3;
+            let option = w >> 13 & 7;
+            let (bytes, load, extend) = self.ldst_kind(size, simd, opc)?;
+            // The index is scaled by the access size when S is set.
+            let shift = if w >> 12 & 1 == 1 {
+                bytes.trailing_zeros()
+            } else {
+                0
+            };
+            let index = match option {
+                2 => self.reg(rm, false),
+                3 | 7 => self.reg(rm, true),
+                6 => sign_extend(self.reg(rm, false), 32) as u64,
+                _ => return Err("reserved extend in a register-offset load/store".into()),
+            };
+            let addr = self.reg_sp(rn, true).wrapping_add(index << shift);
+            self.check_sp_alignment(rn)?;
+            self.ldst_one(rd, addr, bytes, load, simd, extend)?;
         } else {
             return Err("instruction not supported by the interpreter".into());
         }
@@ -806,21 +1012,26 @@ impl Machine {
         Ok(None)
     }
 
-    /// (access size in bytes, is a load) for a load/store register form.
-    fn ldst_kind(&self, size: u32, simd: bool, opc: u32) -> Result<(usize, bool), String> {
+    /// (access size in bytes, is a load, what a load does with the upper bits) for a
+    /// load/store register form.
+    fn ldst_kind(&self, size: u32, simd: bool, opc: u32) -> Result<(usize, bool, Extend), String> {
         if simd {
             match (size, opc) {
-                (0, 2) => Ok((16, false)),
-                (0, 3) => Ok((16, true)),
-                (s, 0) => Ok((1 << s, false)),
-                (s, 1) => Ok((1 << s, true)),
+                (0, 2) => Ok((16, false, Extend::Zero)),
+                (0, 3) => Ok((16, true, Extend::Zero)),
+                (s, 0) => Ok((1 << s, false, Extend::Zero)),
+                (s, 1) => Ok((1 << s, true, Extend::Zero)),
                 _ => Err("unsupported SIMD load/store".into()),
             }
         } else {
-            match opc {
-                0 => Ok((1 << size, false)),
-                1 => Ok((1 << size, true)),
-                _ => Err("sign-extending loads are not supported".into()),
+            match (opc, size) {
+                (0, _) => Ok((1 << size, false, Extend::Zero)),
+                (1, _) => Ok((1 << size, true, Extend::Zero)),
+                // LDRSB, LDRSH and LDRSW into an X register.
+                (2, 0..=2) => Ok((1 << size, true, Extend::Sign64)),
+                // LDRSB and LDRSH into a W register.
+                (3, 0 | 1) => Ok((1 << size, true, Extend::Sign32)),
+                _ => Err("a prefetch, or an unallocated load/store".into()),
             }
         }
     }
@@ -832,6 +1043,7 @@ impl Machine {
         bytes: usize,
         load: bool,
         simd: bool,
+        extend: Extend,
     ) -> Result<(), String> {
         if simd {
             if load {
@@ -845,6 +1057,12 @@ impl Machine {
             }
         } else if load {
             let v = self.load(addr, bytes)?;
+            let width = bytes as u32 * 8;
+            let v = match extend {
+                Extend::Zero => v,
+                Extend::Sign64 => sign_extend(v, width) as u64,
+                Extend::Sign32 => sign_extend(v, width) as u64 & 0xFFFF_FFFF,
+            };
             self.set_reg(rt, v, true);
         } else {
             let v = self.reg(rt, true);
