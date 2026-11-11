@@ -94,3 +94,120 @@ fn persistent_mode_is_still_generated_for_a_64_bit_pe_file() {
     assert!(result.persistent_mode);
     assert!(output.exists());
 }
+
+/// Two exported functions, so that hooks can name them.
+const TWO_FUNCTIONS: &str = r#"
+#include <stdio.h>
+__declspec(dllexport) int first(int n) {
+    int total = 0;
+    for (int i = 0; i < n; i++) total += i ^ 5;
+    return total;
+}
+__declspec(dllexport) int second(int n) {
+    int total = 1;
+    for (int i = 0; i < n; i++) total += i * 7;
+    return total;
+}
+int main(int argc, char **argv) {
+    (void)argv;
+    printf("%d\n", first(argc + 20) + second(argc));
+    return 0;
+}
+"#;
+
+fn build_two_functions(dir: &Path, bits: u32) -> Option<PathBuf> {
+    let have = if bits == 32 {
+        common::mingw32_available()
+    } else {
+        common::mingw_available()
+    };
+    if !have {
+        eprintln!("SKIP: no MinGW compiler for {bits}-bit Windows");
+        return None;
+    }
+    Some(
+        common::compile_pe_with(dir, &format!("two{bits}"), TWO_FUNCTIONS, bits, &["-O0"])
+            .expect("MinGW compile failed"),
+    )
+}
+
+const TWO_HANDLERS: &str = r#"
+[hooks]
+library = "handlers.dll"
+
+[[hook]]
+target = "first"
+mode = "pre"
+handler = "on_first"
+
+[[hook]]
+target = "second"
+mode = "pre"
+handler = "on_second"
+"#;
+
+const ONE_HANDLER: &str = r#"
+[hooks]
+library = "handlers.dll"
+
+[[hook]]
+target = "first"
+mode = "pre"
+handler = "on_first"
+
+[[hook]]
+target = "second"
+mode = "pre"
+shellcode = [0xC3]
+"#;
+
+/// The handler addresses of a 32-bit image are 4 bytes apart for the hook trampolines and
+/// 8 bytes apart for the start-up code that fills them in, so only the first handler is
+/// called through the slot that holds its address. That is not repaired; a second library
+/// handler is refused instead of written into a program that calls a wrong address. One
+/// library handler next to shellcode handlers is fine, and so are two in a 64-bit image.
+#[test]
+fn a_32_bit_pe_file_takes_one_library_handler() {
+    let td = common::test_dir();
+    let Some(exe) = build_two_functions(td.path(), 32) else {
+        return;
+    };
+    let output = td.path().join("out32.exe");
+    let two = common::write_hooks(td.path(), "two", TWO_HANDLERS);
+    let one = common::write_hooks(td.path(), "one", ONE_HANDLER);
+
+    for dry_run in [false, true] {
+        let config = RewriteConfig {
+            hooks: Some(two.clone()),
+            dry_run,
+            ..common::coverage_config(&exe, &output)
+        };
+        let err = format!(
+            "{:#}",
+            rewrite(&config).expect_err("two library handlers in a 32-bit image")
+        );
+        assert!(
+            err.contains("32-bit PE") && err.contains("library handler"),
+            "dry run {dry_run}: {err}"
+        );
+        assert!(!output.exists(), "a refused rewrite left an output");
+    }
+
+    let config = RewriteConfig {
+        hooks: Some(one),
+        ..common::coverage_config(&exe, &output)
+    };
+    let result = rewrite(&config).expect("one library handler and one shellcode handler");
+    assert_eq!(result.hooks_applied, 2);
+
+    let Some(exe64) = build_two_functions(td.path(), 64) else {
+        return;
+    };
+    let output64 = td.path().join("out64.exe");
+    let config = RewriteConfig {
+        hooks: Some(two),
+        ..common::coverage_config(&exe64, &output64)
+    };
+    let result = rewrite(&config).expect("two library handlers in a 64-bit image");
+    assert_eq!(result.hooks_applied, 2);
+}

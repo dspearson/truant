@@ -825,6 +825,18 @@ fn rewrite_impl(
                     .ok_or_else(|| anyhow::anyhow!("hook resolution requires PeBinaryContext"))?;
                 let rh = hooks::resolve_hooks_pe(&hook_config, &data, pe_ctx.inner())
                     .context("failed to resolve hooks")?;
+                // The handler addresses of a 32-bit image are kept 4 bytes apart, but the
+                // code that fills them in at start-up is told they are 8 apart. Only the
+                // first one is where both expect it: a second handler would be called
+                // through a slot that holds something else. Refused until that is repaired.
+                if !pe_ctx.inner().is_64bit && hooks::count_library_hooks(&rh) > 1 {
+                    return Err(TruantError::InvalidConfig(
+                        "a 32-bit PE file can have one hook with a library handler only: with \
+                         more, every handler but the first would be called through a wrong \
+                         address. Use a single library handler, or `shellcode` handlers"
+                            .into(),
+                    ));
+                }
                 tracing::info!("resolved {} hooks from {}", rh.len(), hooks_path.display());
                 rh
             }

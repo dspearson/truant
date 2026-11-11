@@ -206,6 +206,15 @@ an error that lists their addresses: give the address instead. The patch replace
 or more bytes at the target (whole instructions; one instruction on AArch64), so nothing else may
 branch into them. For x86 code truant checks this and says which address is in the way.
 
+In a PE file the name of an imported function resolves to the import thunk in the program's own
+code, the counterpart of the PLT stub. Calls that go straight through the import address table
+never pass a thunk, and the Windows headers declare every API function that way
+(`__declspec(dllimport)`): a 32-bit MinGW program then has no thunk at all and the hook is refused
+with an explanation, a 64-bit one has a thunk that such calls do not use, so the hook never fires.
+Hook the function that makes the call instead. A `replace` hook in a 32-bit image returns the way
+the replaced function does (`ret N` for a stdcall function); truant reads that from the function's
+code or its symbol name and refuses the hook when neither tells.
+
 ### Condition operators
 
 | Operator | Description |
@@ -357,6 +366,9 @@ What is known not to work, or has not been run where it would have to run:
   was written: the CI jobs on `macos-latest` and `ubuntu-24.04-arm` are the first real runs.
 - **Return hooks on AArch64 support one activation at a time**, and no return hook can be unwound
   through (see [Hook modes](#hook-modes)).
+- **One library handler per 32-bit PE file.** In a 32-bit image only the first handler that lives
+  in a hook library would be called through the right address, so a second one is refused.
+  `shellcode` handlers are not limited, and neither are 64-bit images.
 - **Vector state around handler calls.** On x86-64 the handler call saves and restores the vector
   registers with `xsave` (SSE, AVX and AVX-512 state, sized from CPUID). The AVX-512 part and the
   fallback for processors without `xsave` have not been run on such a processor.
