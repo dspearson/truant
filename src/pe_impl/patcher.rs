@@ -1041,6 +1041,14 @@ fn patch_pe(
         }
     }
 
+    // Function table entries and unwind information for the coverage trampolines, behind
+    // everything else in the section. `data` is still the unpatched image here, which is
+    // what the trampolines are compared with.
+    let unwind = super::unwind::build(ctx, &data, &trampolines, new_section_va, current_va);
+    if let Some(unwind) = &unwind {
+        current_va = unwind.end_va();
+    }
+
     // Compute total section size.
     let section_virtual_size = current_va - new_section_va;
     let section_raw_size = align_up(section_virtual_size, file_alignment);
@@ -1196,6 +1204,11 @@ fn patch_pe(
         current_section_count,
         keep_relocations,
     )?;
+
+    // Put the new function table in place and point the exception directory at it.
+    if let Some(unwind) = &unwind {
+        unwind.install(&mut data, ctx, new_section_va, new_section_raw_offset)?;
+    }
 
     let segment_size = section_raw_size;
 

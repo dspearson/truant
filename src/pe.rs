@@ -981,7 +981,11 @@ const IMPORT_DIRECTORY_INDEX: usize = 1;
 const IDATA2_CHARACTERISTICS: u32 = 0xC000_0040;
 
 /// File offset of data directory `index` (an RVA and a size, 8 bytes), if the headers have it.
-fn data_directory_offset(data: &[u8], ctx: &PeContext, index: usize) -> anyhow::Result<usize> {
+pub(crate) fn data_directory_offset(
+    data: &[u8],
+    ctx: &PeContext,
+    index: usize,
+) -> anyhow::Result<usize> {
     // (NumberOfRvaAndSizes, first directory entry), relative to the optional header.
     let (count_field, table) = if ctx.is_64bit { (108, 112) } else { (92, 96) };
     let optional_header = ctx.optional_header_offset as usize;
