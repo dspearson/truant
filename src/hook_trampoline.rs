@@ -2347,7 +2347,7 @@ fn relocate_instructions_pe32_then_continue(
 /// Map an x86 (32-bit) register name to its byte offset in the PE32 RegContext struct.
 ///
 /// PE32 RegContext layout (40 bytes):
-///   edi=+0, esi=+4, ebp=+8, esp_saved=+12, ebx=+16,
+///   edi=+0, esi=+4, ebp=+8, esp=+12 (the hooked code's), ebx=+16,
 ///   edx=+20, ecx=+24, eax=+28, eip=+32, eflags=+36
 ///
 /// This mirrors the pushad order (eax first pushed = highest offset).
@@ -2356,7 +2356,7 @@ pub fn reg_context_offset_pe32(reg: &str) -> Result<i32> {
         "edi" => Ok(0),
         "esi" => Ok(4),
         "ebp" => Ok(8),
-        "esp" => Ok(12),
+        "esp" => Ok(i32::from(REG_CONTEXT_ESP_PE32)),
         "ebx" => Ok(16),
         "edx" => Ok(20),
         "ecx" => Ok(24),
@@ -2367,15 +2367,35 @@ pub fn reg_context_offset_pe32(reg: &str) -> Result<i32> {
     }
 }
 
+/// Byte offset of the `esp` field of the PE32 RegContext.
+const REG_CONTEXT_ESP_PE32: u8 = 12;
+
+/// The bytes a PE32 trampoline pushes above the `pushad` frame: eflags and the eip field.
+const PE32_CONTEXT_HEAD: u8 = 8;
+
 /// Emit PE32 save-all-registers: pushfd + pushad + store EIP field.
 ///
 /// After this sequence, ESP points to a 40-byte RegContext with the layout:
-///   [esp+0]=edi, [esp+4]=esi, [esp+8]=ebp, [esp+12]=esp_saved,
+///   [esp+0]=edi, [esp+4]=esi, [esp+8]=ebp, [esp+12]=esp of the hooked code,
 ///   [esp+16]=ebx, [esp+20]=edx, [esp+24]=ecx, [esp+28]=eax,
 ///   [esp+32]=eip_field, [esp+36]=eflags
 ///
 /// We push eflags and eip first (at highest addresses), then pushad fills the rest.
 fn emit_save_regs_pe32(code: &mut Vec<u8>, target_va: u64) {
+    emit_save_regs_pe32_biased(code, target_va, 0);
+}
+
+/// As [`emit_save_regs_pe32`], for a trampoline that pushed `esp_bias` bytes of its own
+/// before the context: the saved `esp` is what the hooked code had, so the bias is added
+/// back.
+///
+/// `pushad` stores `esp` as it is when the instruction starts, and by then the trampoline
+/// has pushed eflags and the eip field. The context used to keep that value, 8 below the
+/// hooked code's `esp`, although a handler is promised "the value the hooked code had at
+/// the hook site" (`include/truant_regctx.h`): one that read a stack argument or the
+/// return address through it was two words off. The 64-bit contexts have always held the
+/// hooked code's own `rsp`.
+fn emit_save_regs_pe32_biased(code: &mut Vec<u8>, target_va: u64, esp_bias: u8) {
     // pushfd — push EFLAGS (4 bytes on stack)
     code.push(0x9C);
 
@@ -2383,9 +2403,19 @@ fn emit_save_regs_pe32(code: &mut Vec<u8>, target_va: u64) {
     code.push(0x68);
     code.extend_from_slice(&(target_va as u32).to_le_bytes());
 
-    // pushad — pushes eax, ecx, edx, ebx, esp_original, ebp, esi, edi (32 bytes)
+    // pushad — pushes eax, ecx, edx, ebx, esp, ebp, esi, edi (32 bytes)
     // This gives us the correct layout: edi at lowest address.
     code.push(0x60);
+
+    // add dword [esp+12], 8 + bias — make the saved esp the hooked code's. (The flags are
+    // already saved, so the `add` may change them.)
+    code.extend_from_slice(&[
+        0x83,
+        0x44,
+        0x24,
+        REG_CONTEXT_ESP_PE32,
+        PE32_CONTEXT_HEAD + esp_bias,
+    ]);
 }
 
 /// Emit PE32 restore-all-registers: popad + skip EIP + popfd.
@@ -3248,9 +3278,8 @@ fn build_return_common_pe32(
     code.extend_from_slice(&[0x89, 0x4C, 0x24, 0x04]); // mov [esp+4], ecx
     code.push(0x59); // pop ecx
 
-    emit_save_regs_pe32(&mut code, hook.target_va);
     // The slot address on the stack is 4 bytes the hooked code did not have there.
-    code.extend_from_slice(&[0x83, 0x44, 0x24, 0x0C, 0x04]); // add dword [esp+12], 4
+    emit_save_regs_pe32_biased(&mut code, hook.target_va, 4);
 
     // The hook may have been switched off since the function was entered.
     let toggle_fixup = rctx
@@ -5533,6 +5562,75 @@ mod tests {
         );
     }
 
+    /// `pushad` stores esp as it is when the instruction starts: below the hooked code's by
+    /// the eflags and eip words that the trampoline has pushed (and, in the return code, by
+    /// the slot address). Every 32-bit trampoline adds those bytes back right behind the
+    /// `pushad`, so that the context holds the hooked code's own esp.
+    #[test]
+    fn test_pe32_context_holds_the_esp_of_the_hooked_code() {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic, Register};
+        // What was generated, where it is placed, and how many bytes the trampoline has on
+        // the stack above the `pushad` frame.
+        let mut cases: Vec<(String, Vec<u8>, u64, u32)> = Vec::new();
+        for mode in [HookMode::Pre, HookMode::Post, HookMode::Replace] {
+            let hook = make_test_hook_pe32(mode);
+            let tramp = generate_hook_trampoline(
+                0x600000,
+                &hook,
+                0x500000,
+                Some(0x500000),
+                TargetAbi::Win32,
+                None,
+            )
+            .expect("PE32 trampoline");
+            cases.push((format!("{mode:?}"), tramp.code, tramp.va, 8));
+        }
+        let hook = make_test_hook_pe32(HookMode::Pre);
+        let chain = generate_chained_hook_trampoline(
+            0x600000,
+            &[&hook, &hook],
+            0x500000,
+            &[Some(0x500000), Some(0x500000)],
+            TargetAbi::Win32,
+            &[None, None],
+        )
+        .expect("PE32 chain");
+        cases.push(("chain".to_string(), chain.code, chain.va, 8));
+        let hook = make_test_hook_pe32(HookMode::Return);
+        let (_, blob) =
+            generate_return_hook_trampolines(&return_ctx(None), &hook, TargetAbi::Win32)
+                .expect("PE32 return hook");
+        cases.push((
+            "return".to_string(),
+            common_code(&blob).to_vec(),
+            RET_BLOB_VA + RETURN_STUB_TABLE,
+            12,
+        ));
+
+        for (name, code, va, above) in cases {
+            // The save comes before any data embedded in the trampoline, so decoding from
+            // the start reaches it.
+            let mut decoder = Decoder::with_ip(32, &code, va, DecoderOptions::NONE);
+            let mut pushad_seen = false;
+            let fix = loop {
+                assert!(decoder.can_decode(), "{name}: no pushad");
+                let insn = decoder.decode();
+                if pushad_seen {
+                    break insn;
+                }
+                pushad_seen = insn.mnemonic() == Mnemonic::Pushad;
+            };
+            assert_eq!(fix.mnemonic(), Mnemonic::Add, "{name}");
+            assert_eq!(fix.memory_base(), Register::ESP, "{name}");
+            assert_eq!(
+                fix.memory_displacement64(),
+                reg_context_offset_pe32("esp").unwrap() as u64,
+                "{name}: the esp field"
+            );
+            assert_eq!(fix.immediate8to32() as u32, above, "{name}");
+        }
+    }
+
     #[test]
     fn test_pe32_hook_uses_absolute_address() {
         let hook = ResolvedHook {
@@ -5755,11 +5853,12 @@ mod tests {
         assert_eq!(lea.memory_index(), Register::ECX);
         assert_eq!(lea.memory_index_scale(), 8);
         assert_eq!(lea.memory_displacement64(), pool_va);
-        // add dword [esp+12], 4: the slot address on the stack is not the hooked code's
+        // add dword [esp+12], 12: neither the slot address on the stack nor the eflags and
+        // eip words of the context are the hooked code's
         assert!(common.iter().any(|i| i.mnemonic() == Mnemonic::Add
             && i.memory_base() == Register::ESP
             && i.memory_displacement64() == 12
-            && i.immediate8to32() == 4));
+            && i.immediate8to32() == 12));
         let n = common.len();
         assert_eq!(common[n - 4].mnemonic(), Mnemonic::Pop);
         assert_eq!(common[n - 4].op0_register(), Register::ECX);
