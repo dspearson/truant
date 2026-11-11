@@ -1594,6 +1594,14 @@ fn generate_pe_init_code_impl(
         );
     }
 
+    // The set-up is complete: leave. (This jump was missing. The code ran on into the loop
+    // below, which went on looking for the variable from wherever the set-up had left its
+    // pointer: that register is reused to read the exports of kernel32, so it was no longer
+    // in the environment. When the scan met an empty string it took the path for a process
+    // without shared memory, which loaded the hook library and looked every handler up a
+    // second time.)
+    cb.jmp_near(real_epilogue);
+
     // ================================================================
     // next_env_var: skip current env var, loop back to env_scan_loop
     // ================================================================
@@ -4654,6 +4662,214 @@ mod tests {
         ctx.is_dll = false;
         let err = PeEntry::of(&ctx).unwrap_err();
         assert!(format!("{err:#}").contains("no entry point"), "{err:#}");
+    }
+
+    // ================================================================
+    // After the set-up: straight to the hand-over, every look-up done once
+    // ================================================================
+
+    /// The init code of a program for `arch` whose hook library has `handlers` handlers
+    /// (none: no hook library), with the address it is placed at and the address of the
+    /// original entry point.
+    fn set_up_test_code(arch: PeArch, handlers: usize) -> (Vec<u8>, u64, u64) {
+        let (init_va, entry_va) = entry_test_addresses(arch);
+        let library = (handlers > 0).then(|| PeHookLibraryInfo {
+            library_path: "handlers.dll".to_string(),
+            handlers: (0..handlers)
+                .map(|i| (format!("handler_{i}"), init_va + 0x8000 + i as u64 * 8))
+                .collect(),
+        });
+        let entry = PeEntry::Exe { original: entry_va };
+        let init =
+            generate_pe_init_code_impl(init_va, init_va - 16, entry, library.as_ref(), None, arch)
+                .expect("init code");
+        (init.code, init_va, entry_va)
+    }
+
+    /// Every instruction of the init code that can run once control is at `start`: both
+    /// sides of a conditional jump, the target of a direct jump, and what follows a call.
+    /// A path ends where it leaves the code. (The strings that are embedded in the code are
+    /// never decoded, because nothing jumps into them.)
+    fn runs_from(
+        code: &[u8],
+        init_va: u64,
+        start: u64,
+        arch: PeArch,
+    ) -> std::collections::BTreeMap<u64, iced_x86::Instruction> {
+        use iced_x86::{Decoder, DecoderOptions, FlowControl};
+        let bitness = if arch.is_64bit() { 64 } else { 32 };
+        let end = init_va + code.len() as u64;
+        let mut seen = std::collections::BTreeMap::new();
+        let mut work = vec![start];
+        while let Some(va) = work.pop() {
+            if va < init_va || va >= end || seen.contains_key(&va) {
+                continue;
+            }
+            let rest = &code[(va - init_va) as usize..];
+            let i = Decoder::with_ip(bitness, rest, va, DecoderOptions::NONE).decode();
+            assert!(!i.is_invalid(), "undecodable instruction at 0x{va:x}");
+            match i.flow_control() {
+                FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {
+                    work.push(i.next_ip());
+                }
+                FlowControl::ConditionalBranch => {
+                    work.push(i.next_ip());
+                    work.push(i.near_branch_target());
+                }
+                FlowControl::UnconditionalBranch => work.push(i.near_branch_target()),
+                _ => {}
+            }
+            seen.insert(va, i);
+        }
+        seen
+    }
+
+    /// The last step of the set-up: the instruction that stores the address of the mapped
+    /// shared memory in the data area (`mov [r12], rax`, or `mov [esi], eax` in 32-bit
+    /// code). Everything in front of it is code, so it is found by decoding from the start.
+    fn shm_pointer_store(code: &[u8], init_va: u64, arch: PeArch) -> iced_x86::Instruction {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+        let (bitness, base, value) = if arch.is_64bit() {
+            (64, Register::R12, Register::RAX)
+        } else {
+            (32, Register::ESI, Register::EAX)
+        };
+        let mut decoder = Decoder::with_ip(bitness, code, init_va, DecoderOptions::NONE);
+        while decoder.can_decode() {
+            let i = decoder.decode();
+            if i.mnemonic() == Mnemonic::Mov
+                && i.op0_kind() == OpKind::Memory
+                && i.memory_base() == base
+                && i.memory_index() == Register::None
+                && i.memory_displacement32() == 0
+                && i.op1_register() == value
+            {
+                return i;
+            }
+        }
+        panic!("the init code never stores the shared-memory pointer");
+    }
+
+    /// How many of `instructions` call through the frame slot `[rbp + slot]` / `[ebp + slot]`.
+    /// The init code keeps the kernel32 functions it has found in such slots.
+    fn calls_through_frame_slot(
+        instructions: &std::collections::BTreeMap<u64, iced_x86::Instruction>,
+        arch: PeArch,
+        slot: i32,
+    ) -> usize {
+        use iced_x86::{Mnemonic, OpKind, Register};
+        let frame = if arch.is_64bit() {
+            Register::RBP
+        } else {
+            Register::EBP
+        };
+        instructions
+            .values()
+            .filter(|i| {
+                i.mnemonic() == Mnemonic::Call
+                    && i.op0_kind() == OpKind::Memory
+                    && i.memory_base() == frame
+                    && i.memory_displacement32() as i32 == slot
+            })
+            .count()
+    }
+
+    /// The frame slots of LoadLibraryA and GetProcAddress.
+    fn hook_function_slots(arch: PeArch) -> (i32, i32) {
+        if arch.is_64bit() {
+            (-0x58, -0x60)
+        } else {
+            (-0x1C, -0x20)
+        }
+    }
+
+    /// Is the jump to the original entry point among `instructions`?
+    fn hands_over(
+        instructions: &std::collections::BTreeMap<u64, iced_x86::Instruction>,
+        entry_va: u64,
+    ) -> bool {
+        instructions
+            .values()
+            .any(|i| i.mnemonic() == iced_x86::Mnemonic::Jmp && i.near_branch_target() == entry_va)
+    }
+
+    /// Once the shared memory is mapped (and the handlers of a hook library are looked up)
+    /// the init code is done. It used to run on into the loop that steps to the next
+    /// environment variable, with a pointer the set-up had long since reused, and from the
+    /// end of that scan into the code for a process without shared memory, which loaded the
+    /// hook library and looked every handler up a second time.
+    #[test]
+    fn test_after_the_set_up_the_init_code_goes_straight_to_the_hand_over() {
+        for arch in [PeArch::X64, PeArch::X86] {
+            for handlers in [0usize, 2] {
+                let what = format!("{arch:?}, {handlers} handlers");
+                let (code, init_va, entry_va) = set_up_test_code(arch, handlers);
+                let store = shm_pointer_store(&code, init_va, arch);
+                let rest = runs_from(&code, init_va, store.next_ip(), arch);
+
+                // Nothing that runs after the set-up lies in front of it: the scan of the
+                // environment is not entered again.
+                let first = *rest.keys().next().expect("code follows the set-up");
+                assert!(
+                    first > store.ip(),
+                    "{what}: after the set-up at 0x{:x} control goes back to 0x{first:x}",
+                    store.ip()
+                );
+                assert!(
+                    hands_over(&rest, entry_va),
+                    "{what}: no hand-over after the set-up"
+                );
+
+                // The library is loaded once, and each handler is looked up once.
+                let (load_library, get_proc_address) = hook_function_slots(arch);
+                assert_eq!(
+                    calls_through_frame_slot(&rest, arch, load_library),
+                    usize::from(handlers > 0),
+                    "{what}: calls of LoadLibraryA after the set-up"
+                );
+                assert_eq!(
+                    calls_through_frame_slot(&rest, arch, get_proc_address),
+                    handlers,
+                    "{what}: calls of GetProcAddress after the set-up"
+                );
+            }
+        }
+    }
+
+    /// The other way out of the set-up: there is no shared memory (the variable is not in
+    /// the environment, say). The first conditional jump of the code takes that path. The
+    /// handlers of a hook library still have to be looked up there, once.
+    #[test]
+    fn test_without_shared_memory_the_handlers_are_still_looked_up_once() {
+        use iced_x86::{Decoder, DecoderOptions, FlowControl};
+        for arch in [PeArch::X64, PeArch::X86] {
+            for handlers in [0usize, 2] {
+                let what = format!("{arch:?}, {handlers} handlers");
+                let (code, init_va, entry_va) = set_up_test_code(arch, handlers);
+                let bitness = if arch.is_64bit() { 64 } else { 32 };
+                let mut decoder = Decoder::with_ip(bitness, &code, init_va, DecoderOptions::NONE);
+                let no_shared_memory = loop {
+                    let i = decoder.decode();
+                    assert!(!i.is_invalid());
+                    if i.flow_control() == FlowControl::ConditionalBranch {
+                        break i.near_branch_target();
+                    }
+                };
+                let rest = runs_from(&code, init_va, no_shared_memory, arch);
+                assert!(hands_over(&rest, entry_va), "{what}: no hand-over");
+                let (load_library, get_proc_address) = hook_function_slots(arch);
+                assert_eq!(
+                    calls_through_frame_slot(&rest, arch, load_library),
+                    usize::from(handlers > 0),
+                    "{what}: calls of LoadLibraryA without shared memory"
+                );
+                assert_eq!(
+                    calls_through_frame_slot(&rest, arch, get_proc_address),
+                    handlers,
+                    "{what}: calls of GetProcAddress without shared memory"
+                );
+            }
+        }
     }
 
     #[test]
