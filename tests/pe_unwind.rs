@@ -1243,9 +1243,13 @@ enum Gap {
     /// an epilogue: described only where the instruction itself shows the unwinder that
     /// the frame is still whole.
     CutEpilogue,
-    /// Anything in a block that has no entry at all: one that starts inside a prologue (as
-    /// the first block of a function does) or inside an epilogue, or in a function whose
-    /// unwind information cannot be used.
+    /// The jump back into a prologue.
+    BackIntoPrologue,
+    /// A prologue that allocates with `add rsp, -n`: with the jump back behind it, the
+    /// unwinder takes the copy of that instruction for the start of an epilogue.
+    AllocationReadAsEpilogue,
+    /// Anything in a block that has no entry at all: one that starts inside a prologue or
+    /// inside an epilogue, or in a function whose unwind information cannot be used.
     BlockWithoutDescription,
 }
 
@@ -1257,18 +1261,33 @@ fn documented_gap(original: &Pe, rewritten: &Pe, tramp: &Tramp, offset: u32) -> 
         let cpu = state(original, pc, 0, true);
         model::unwind(original, pc, &cpu, false).is_ok_and(|u| u.way == Way::Epilogue)
     };
+    let back_to = tramp.site + tramp.window;
     let gap = match tramp.spot(offset)? {
         Spot::Save | Spot::Restore => Some(Gap::OwnCode),
         Spot::CallFixup => Some(Gap::CallFixup),
-        Spot::Displaced(i) => (tramp.falls_through && in_epilogue(tramp.site + tramp.originals[i]))
-            .then_some(Gap::CutEpilogue),
-        Spot::JumpBack => in_epilogue(tramp.site + tramp.window).then_some(Gap::CutEpilogue),
+        Spot::Displaced(i) => {
+            let pc = tramp.site + tramp.originals[i];
+            let add_rsp = original
+                .read(pc, 3)
+                .is_some_and(|b| b[0] == 0x48 && (b[1] == 0x83 || b[1] == 0x81) && b[2] == 0xC4);
+            if tramp.falls_through && in_epilogue(pc) {
+                Some(Gap::CutEpilogue)
+            } else {
+                (add_rsp && block_start(original, tramp) == Start::Function)
+                    .then_some(Gap::AllocationReadAsEpilogue)
+            }
+        }
+        Spot::JumpBack if in_epilogue(back_to) => Some(Gap::CutEpilogue),
+        Spot::JumpBack => function
+            .and_then(|f| Some(back_to - f.begin < u32::from(original.info(f.unwind).ok()?.prolog)))
+            .unwrap_or(false)
+            .then_some(Gap::BackIntoPrologue),
         Spot::First | Spot::CallJump => None,
     };
     gap.or_else(|| {
         // A block that may be left without any entry, and was.
         let function = function?;
-        let may_be = block_start(original, tramp) != Start::Body
+        let may_be = block_start(original, tramp) == Start::InPrologue
             || in_epilogue(tramp.site)
             || original.info(function.unwind).is_err();
         let described = tramp
@@ -2195,4 +2214,178 @@ fn a_damaged_function_table_is_ignored_or_refused_never_a_panic() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// The first block of a function
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_fault_in_the_first_block_of_a_function_unwinds_to_the_caller() {
+    let Some((run, added)) = faults_unwind_to_the_caller("first") else {
+        return;
+    };
+    // The load faults with the prologue half done, not begun, and complete: each time in
+    // the trampoline of the function's first block, which now has an entry.
+    for name in ["first", "first0", "firstb"] {
+        let what = format!("fault {name}");
+        assert!(
+            run.rva(&what, "fault_rva") >= u64::from(added),
+            "{what} was not moved"
+        );
+        assert_eq!(run.detail(&what, "entry"), "1", "{what}");
+        assert_eq!(run.detail(&what, "frames"), "1", "{what}");
+    }
+}
+
+/// The address of `symbol` in a MinGW program, as an RVA, from its symbol table.
+fn symbol_rva(exe: &Path, symbol: &str) -> u32 {
+    let out = Command::new("x86_64-w64-mingw32-nm")
+        .arg(exe)
+        .output()
+        .expect("x86_64-w64-mingw32-nm");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let va = text
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (address, _, name) = (parts.next()?, parts.next()?, parts.next()?);
+            (name == symbol).then(|| u64::from_str_radix(address, 16).ok())?
+        })
+        .unwrap_or_else(|| panic!("no symbol {symbol}"));
+    let data = std::fs::read(exe).unwrap();
+    let layout = common::pe_layout(&data);
+    let image_base = u64::from_le_bytes(data[layout.opt + 24..layout.opt + 32].try_into().unwrap());
+    (va - image_base) as u32
+}
+
+/// The probe, its trampolines, and the function table entry and the trampolines of one of
+/// its functions.
+struct Probed {
+    original: Pe,
+    rewritten: Pe,
+    tramps: Vec<Tramp>,
+}
+
+impl Probed {
+    fn load(probe: &Rewritten) -> Probed {
+        let original = Pe::load(&probe.original);
+        let rewritten = Pe::load(&probe.rewritten);
+        let tramps = find_trampolines(&original, &rewritten);
+        Probed {
+            original,
+            rewritten,
+            tramps,
+        }
+    }
+
+    /// The entry of the function `symbol`, and the trampoline of its first block.
+    fn first_block(&self, exe: &Path, symbol: &str) -> (Entry, &Tramp) {
+        let begin = symbol_rva(exe, symbol);
+        let function = self.original.lookup(begin).unwrap();
+        assert_eq!(function.begin, begin, "{symbol} has an entry of its own");
+        let tramp = self.tramps.iter().find(|t| t.site == begin);
+        (
+            function,
+            tramp.unwrap_or_else(|| panic!("the first block of {symbol} was not moved")),
+        )
+    }
+
+    /// The entry that covers offset `at` of `tramp`, relative to the trampoline, with its
+    /// unwind information.
+    fn entry_at(&self, tramp: &Tramp, at: u32) -> Option<((u32, u32), Info)> {
+        let entry = self.rewritten.lookup(tramp.start + at)?;
+        let info = Info::clone(&self.rewritten.info(entry.unwind).unwrap());
+        Some(((entry.begin - tramp.start, entry.end - tramp.start), info))
+    }
+}
+
+#[test]
+fn the_first_block_of_a_function_has_the_unwind_codes_of_its_prologue() {
+    let Some(probe) = probe() else {
+        return;
+    };
+    if !common::require_tools(&["x86_64-w64-mingw32-nm"]) {
+        return;
+    }
+    let probed = Probed::load(probe);
+    const RBX: u8 = 3;
+    const RBP: u8 = 5;
+    // What the displaced part of the prologue is described with: the bytes it takes in the
+    // window, and the unwind codes of the function that lie in them (the last one first,
+    // as the function lists them). Then: whether the jump back has an entry.
+    //
+    // f_first:  push rbx | xor ebx, ebx | mov rax, [rcx] || sub rsp, 0x20
+    // f_first0: mov rax, [rcx] | push rbx | sub rsp, 0x20 ||
+    // f_fp:     push rbp | push rbx | sub rsp, 0x28 || lea rbp, [rsp+0x20]
+    let cases = [
+        ("f_first", 6u32, vec![(1u8, Code::Push(RBX))], false),
+        (
+            "f_first0",
+            8,
+            vec![(8, Code::Alloc(0x20)), (4, Code::Push(RBX))],
+            true,
+        ),
+        (
+            "f_fp",
+            6,
+            vec![
+                (6, Code::Alloc(0x28)),
+                (2, Code::Push(RBX)),
+                (1, Code::Push(RBP)),
+            ],
+            false,
+        ),
+    ];
+    for (symbol, window, codes, back) in cases {
+        let (function, tramp) = probed.first_block(&probe.original, symbol);
+        assert_eq!(tramp.window, window, "{symbol}");
+        let (range, info) = probed
+            .entry_at(tramp, DISPLACED_AT)
+            .unwrap_or_else(|| panic!("{symbol}: the displaced prologue has no entry"));
+        assert_eq!(range, (DISPLACED_AT, DISPLACED_AT + window), "{symbol}");
+        // A description of its own, not a reference to the function's: that one says what
+        // the whole prologue does. No frame register: none of these windows sets it.
+        let expected = Info {
+            flags: 0,
+            prolog: window as u8,
+            frame_register: 0,
+            frame_offset: 0,
+            codes,
+            chained: None,
+            handler: None,
+        };
+        assert_eq!(info, expected, "{symbol}");
+        // The jump back has an entry where it runs with the whole frame, and that entry
+        // is the function's. Into the rest of a prologue it has none.
+        let jump_back = probed.entry_at(tramp, tramp.jump_back_at);
+        assert_eq!(jump_back.is_some(), back, "{symbol}: the jump back");
+        if let Some((_, info)) = jump_back {
+            assert_eq!(info.chained, Some(function), "{symbol}");
+        }
+    }
+
+    // f_firstb: sub rsp, 0x28 || mov rax, [rcx]. The window holds the whole prologue and
+    // an instruction of the body, which is unwound like the body: by the function's entry.
+    let (function, tramp) = probed.first_block(&probe.original, "f_firstb");
+    assert_eq!(tramp.copies, [DISPLACED_AT, DISPLACED_AT + 4]);
+    let (range, info) = probed.entry_at(tramp, DISPLACED_AT).unwrap();
+    assert_eq!(range, (DISPLACED_AT, DISPLACED_AT + 4));
+    assert_eq!(
+        (info.prolog, &info.codes[..]),
+        (4, &[(4, Code::Alloc(0x28))][..])
+    );
+    assert_eq!(info.chained, None);
+    let (range, info) = probed.entry_at(tramp, DISPLACED_AT + 4).unwrap();
+    assert_eq!(range, (DISPLACED_AT + 4, tramp.jump_back_at + 5));
+    assert_eq!(info.chained, Some(function));
+
+    // And in the program as a whole: the displaced instructions of nearly every first
+    // block have an entry (which the model of the unwinder holds to be right).
+    let coverage = coverage(&probed.original, &probed.rewritten, &probed.tramps);
+    let (all, with_entry) = coverage.described(Start::Function, "displaced instruction");
+    assert!(
+        all > 100 && with_entry * 100 >= all * 95,
+        "{with_entry} of {all} displaced instructions of first blocks have an entry"
+    );
 }

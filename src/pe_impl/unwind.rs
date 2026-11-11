@@ -43,6 +43,12 @@
 //!   its own: "unwind this like the original function". The first instruction of the
 //!   trampoline (which runs before anything is pushed) gets the same entry, which is what
 //!   makes the jump at the patched block start a jump within the function.
+//! * **The first block of a function** runs the start of its prologue in the trampoline.
+//!   The copies are byte for byte the originals and as far from the start of their entry as
+//!   the originals are from the start of the function, so the entry gets the function's own
+//!   unwind codes for those instructions, at the function's offsets: the function's unwind
+//!   information cut off where the window ends, without its handler. What the window holds
+//!   behind the prologue is chained like any other displaced instruction.
 //!
 //! # How "exact" is decided
 //!
@@ -71,8 +77,6 @@
 //! * Hook trampolines and the persistent-mode wrapper: they call out with a realigned stack.
 //! * The trampoline's own code between its first instruction and the displaced ones: it
 //!   lowers the stack pointer, saves three registers, counts, and puts everything back.
-//! * The first block of a function, whose displaced instructions are the start of the
-//!   prologue: only some of the function's unwind codes are in force there.
 //! * The instruction that follows the push of a relocated `call` (`add [rsp], delta`, which
 //!   turns the pushed address into the return address). The jump to the callee behind it
 //!   needs no entry: the return address is at `[rsp]`, which is exactly what "no entry"
@@ -82,10 +86,13 @@
 //!   or `lea rsp, [frame + n]` that undoes what the unwind codes say was allocated); what
 //!   follows it in the window is not, and neither is a jump back into the rest of an
 //!   epilogue.
-//! * Blocks that start where the unwinder sees a partly executed epilogue (a jump to a
-//!   separately described cold part of the same function is one for it, in the original
-//!   too), and blocks in functions whose unwind data cannot be read or is not version 1.
-//!   They get no entry at all.
+//! * The jump back from a window that ends inside a prologue, and a prologue instruction
+//!   that the unwinder takes for the start of an epilogue once the jump back follows it:
+//!   `add rsp, -128`, which is how GCC allocates 128 bytes.
+//! * Blocks that start in the middle of a prologue or where the unwinder sees a partly
+//!   executed epilogue (a jump to a separately described cold part of the same function is
+//!   one for it, in the original too), and blocks in functions whose unwind data cannot be
+//!   read or is not version 1. They get no entry at all.
 //!
 //! And one thing is described but cannot be right:
 //!
@@ -966,7 +973,8 @@ fn pair_displaced(block: &BasicBlock, tramp: &Trampoline, displaced_at: u32) -> 
 // Writing unwind information
 // ---------------------------------------------------------------------------------------
 
-// Unwind codes of their own are written by the tests only: a chained record has none.
+// Unwind codes are put together by the tests only: a chained record has none, and a
+// displaced prologue gets the function's own, as they are.
 #[cfg(test)]
 fn unwind_slot(offset: u8, operation: u8, info: u8) -> u16 {
     u16::from(offset) | u16::from(operation | info << 4) << 8
@@ -1047,13 +1055,16 @@ pub struct UnwindStats {
     /// Blocks behind the prologue of their function: displaced instructions with a chained
     /// entry.
     pub chained: usize,
+    /// First blocks of a function: displaced prologue instructions with unwind codes of
+    /// their own.
+    pub prologue: usize,
     /// Blocks outside every function table entry: leaf code, whose displaced instructions
     /// need no entry.
     pub leaf: usize,
     /// Blocks without an exact description: no entry at all.
     pub undescribed: usize,
-    /// Of the chained blocks: those where a displaced instruction that can run, or the
-    /// jump back, was left without an entry.
+    /// Of the chained and prologue blocks: those where a displaced instruction that can
+    /// run, or the jump back, was left without an entry.
     pub incomplete: usize,
     /// Blocks that end in a relocated call (its two fix-up instructions have no entry).
     pub call_tails: usize,
@@ -1068,7 +1079,7 @@ enum Skip {
     Unreadable,
     /// The window does not lie inside one function table entry.
     Straddles,
-    /// The block starts inside a prologue, as the first block of a function does.
+    /// The block starts inside a prologue (and is not the first block).
     InPrologue,
     /// The block starts where the unwinder sees a partly executed epilogue.
     InEpilogue,
@@ -1093,6 +1104,7 @@ impl Skip {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Described {
     Chained,
+    Prologue,
     Leaf,
 }
 
@@ -1268,19 +1280,22 @@ impl Builder<'_> {
         })
     }
 
-    /// Give a chained entry to every displaced instruction and to the jump back, where
-    /// that is exact. Returns false if an instruction that can run was left out.
+    /// Give a chained entry to every displaced instruction from `from` on (an index into
+    /// the pairs), and to the jump back, where that is exact. Returns false if an
+    /// instruction that can run was left out.
     fn chained_pieces(
         &self,
         site: &Site<'_>,
         function: &Function,
+        from: usize,
         info: &[u8],
         pieces: &mut Pieces,
     ) -> bool {
         let displaced = &site.displaced;
         let count = displaced.pairs.len();
         let mut complete = true;
-        for (i, &(in_window, in_tramp)) in displaced.pairs.iter().enumerate() {
+        for i in from..count {
+            let (in_window, in_tramp) = displaced.pairs[i];
             let end = if displaced.trailing_call && i + 1 == count {
                 // The copy of a call starts with `call .L`: five bytes that still run
                 // with the frame. What follows them is not described.
@@ -1305,6 +1320,121 @@ impl Builder<'_> {
             }
         }
         complete
+    }
+
+    /// The first block of `function`: its displaced instructions are the start of the
+    /// prologue. They get the function's unwind codes for those instructions, at the
+    /// offsets the function has them (the copies are byte for byte the originals, at the
+    /// same distances from the start of the entry). Whatever follows the prologue in the
+    /// window runs with the complete frame and gets a chained entry.
+    ///
+    /// The jump back from a window that ends inside the prologue stays without an entry: an
+    /// entry of its own makes it a jump out of a function, which the unwinder takes for the
+    /// end of an epilogue.
+    fn first_block(
+        &self,
+        site: &Site<'_>,
+        block: &BasicBlock,
+        function: &Function,
+        pieces: &mut Pieces,
+    ) -> Result<bool, Skip> {
+        let info = &function.info;
+        // A code at offset 0 would already apply at the first instruction.
+        if info.chained.is_some() || info.codes.iter().any(|c| c.offset == 0) {
+            return Err(Skip::InPrologue);
+        }
+        // At the first instruction the unwinder must find nothing but the return address.
+        let empty = Decision::Epilogue {
+            adjust: None,
+            pops: Vec::new(),
+        };
+        let at_entry = self
+            .decide_original(site.block_rva, function)
+            .ok_or(Skip::Unreadable)?;
+        if !at_entry
+            .iter()
+            .all(|d| *d == Decision::Codes || *d == empty)
+        {
+            return Err(Skip::InEpilogue);
+        }
+
+        let prolog = u32::from(info.prolog);
+        let displaced = &site.displaced;
+        let base = site.own.displaced_at;
+        // How much of the prologue the window holds, and how much of it is copied
+        // unchanged (a call is rewritten, and so is anything that addresses memory
+        // relative to its own position).
+        let held = prolog.min(site.window);
+        let call_at = displaced
+            .trailing_call
+            .then(|| displaced.pairs.last().map(|p| p.0))
+            .flatten();
+        let unchanged = call_at.map_or(held, |at| at.min(held)) as usize;
+        let copy = site.tramp.code.get(base as usize..);
+        let same_bytes = copy
+            .is_some_and(|copy| copy.get(..unchanged) == block.displaced_bytes.get(..unchanged));
+        // The prologue has to end between two instructions of the window (or behind it).
+        let ends_on_boundary =
+            prolog >= site.window || displaced.pairs.iter().any(|p| p.0 == prolog);
+        let included: Vec<&UnwindCode> = info
+            .codes
+            .iter()
+            .filter(|c| u32::from(c.offset) <= held)
+            .collect();
+        let sets_frame = included.iter().any(|c| c.op == Op::SetFp);
+        let register = if sets_frame {
+            (info.frame_register, info.frame_offset)
+        } else {
+            (0, 0)
+        };
+        let slots: Vec<u16> = included.iter().flat_map(|c| c.slots.clone()).collect();
+        let synthesised = (same_bytes && ends_on_boundary && (!sets_frame || register.0 != 0))
+            .then(|| unwind_info_bytes(0, held as u8, register, &slots, None))
+            .flatten();
+
+        let mut complete = true;
+        // The codes count from the start of the entry, which has to be the copy of the
+        // function's first instruction: nothing behind an instruction that is left out
+        // can use them.
+        let mut from_the_start = true;
+        let mut body_from = displaced.pairs.len();
+        for (i, &(in_window, in_tramp)) in displaced.pairs.iter().enumerate() {
+            if in_window >= prolog {
+                body_from = i;
+                break;
+            }
+            let is_call = call_at == Some(in_window);
+            let end = if is_call {
+                in_tramp + 5
+            } else {
+                displaced
+                    .pairs
+                    .get(i + 1)
+                    .map_or(displaced.jump_back_at, |p| p.1)
+            };
+            // The instruction is where it was, relative to the start of the entry, and
+            // the unwinder reads unwind codes there, in the original and in the copy.
+            let exact = from_the_start
+                && in_window as usize <= unchanged
+                && in_tramp == base + in_window
+                && self
+                    .decide_original(site.block_rva + in_window, function)
+                    .is_some_and(|d| d.iter().all(|d| *d == Decision::Codes))
+                && self
+                    .decide_in_trampoline(site, in_tramp, None, register.0)
+                    .is_some_and(|d| d.iter().all(|d| *d == Decision::Codes));
+            match (&synthesised, exact) {
+                (Some(info), true) => pieces.add(in_tramp, end, info),
+                _ => {
+                    from_the_start = false;
+                    complete = false;
+                }
+            }
+        }
+
+        let chained = chained_info(function).ok_or(Skip::Unreadable)?;
+        complete &= self.chained_pieces(site, function, body_from, &chained, pieces);
+        Ok(complete)
     }
 
     /// Describe one trampoline: the pieces that get an entry, or why there are none.
@@ -1336,8 +1466,16 @@ impl Builder<'_> {
             stats.call_tails += 1;
         }
 
-        if site.block_rva - function.entry.begin < u32::from(function.info.prolog) {
-            return Err(Skip::InPrologue);
+        let offset = site.block_rva - function.entry.begin;
+        if offset < u32::from(function.info.prolog) {
+            if offset != 0 {
+                return Err(Skip::InPrologue);
+            }
+            if !self.first_block(&site, block, function, &mut pieces)? {
+                stats.incomplete += 1;
+                tracing::debug!("first block at 0x{:x}: partly described", block.va);
+            }
+            return Ok((pieces, Described::Prologue));
         }
 
         if !self.starts_with_complete_frame(site.block_rva, function) {
@@ -1360,7 +1498,7 @@ impl Builder<'_> {
             return Err(Skip::Shape);
         }
         pieces.add(0, lowered_at, &chained);
-        if !self.chained_pieces(&site, function, &chained, &mut pieces) {
+        if !self.chained_pieces(&site, function, 0, &chained, &mut pieces) {
             stats.incomplete += 1;
             tracing::debug!("block at 0x{:x}: partly described", block.va);
         }
@@ -1482,6 +1620,7 @@ pub fn build(
             Ok((pieces, how)) => {
                 match how {
                     Described::Chained => stats.chained += 1,
+                    Described::Prologue => stats.prologue += 1,
                     Described::Leaf => stats.leaf += 1,
                 }
                 let tramp_rva = builder.rva(tramp.va)?;
@@ -1545,12 +1684,13 @@ pub fn build(
     stats.unwind_infos = info_at.len();
     tracing::info!(
         "unwind information: {} function table entries kept, {} added for {} blocks \
-         ({} behind a prologue, {} in leaf code, {} without an exact description; {} with \
-         an instruction left out)",
+         ({} behind a prologue, {} first blocks, {} in leaf code, {} without an exact \
+         description; {} with an instruction left out)",
         stats.original_entries,
         stats.added_entries,
         stats.blocks,
         stats.chained,
+        stats.prologue,
         stats.leaf,
         stats.undescribed,
         stats.incomplete,
@@ -2977,6 +3117,166 @@ mod tests {
         assert_eq!((stats.chained, stats.undescribed), (1, 1));
         // The entry itself is kept, as it was.
         assert_eq!(&built.table()[..2], &image.table[..]);
+    }
+
+    // -- The first block of a function -----------------------------------------------------
+
+    /// The pieces of trampoline `tramp` with unwind information of their own (not chained):
+    /// `(start, end, unwind information)`.
+    fn own_pieces(built: &Built, tramp: usize) -> Vec<(u32, u32, Vec<u8>)> {
+        built
+            .added()
+            .into_iter()
+            .filter(|a| a.tramp == tramp && a.info[0] >> 3 & UNW_FLAG_CHAININFO == 0)
+            .map(|a| (a.start, a.end, a.info))
+            .collect()
+    }
+
+    /// Those among the displaced instructions: a displaced prologue.
+    fn prologue_pieces(built: &Built, tramp: usize) -> Vec<(u32, u32, Vec<u8>)> {
+        let mut pieces = own_pieces(built, tramp);
+        pieces.retain(|p| p.0 >= 65);
+        pieces
+    }
+
+    /// `push rbp; push rbx; sub rsp, 0x28; lea rbp, [rsp + 0x20]`, a body with a block at
+    /// +15, and `lea rsp, [rbp + 8]; pop rbx; pop rbp; ret` at +22. Returns the code and the
+    /// unwind codes.
+    fn with_frame_register() -> (Vec<u8>, Vec<u16>) {
+        let code = vec![
+            0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x6C, 0x24, 0x20, // prologue: 11
+            0x31, 0xDB, 0xEB, 0x00, // xor ebx, ebx; jmp
+            0x48, 0x8B, 0x01, 0x48, 0x83, 0xC0, 0x01, // +15: mov rax, [rcx]; add rax, 1
+            0x48, 0x8D, 0x65, 0x08, 0x5B, 0x5D, 0xC3, // +22: the epilogue
+        ];
+        let mut slots = vec![unwind_slot(11, UWOP_SET_FPREG, 0)];
+        slots.extend(alloc_slots(6, 0x28));
+        slots.extend([push(2, RBX), push(1, RBP)]);
+        (code, slots)
+    }
+
+    #[test]
+    fn the_first_block_is_described_with_the_unwind_codes_of_its_prologue() {
+        let mut image = Synthetic::new();
+        let f = image.function(PLAIN, &plain_info());
+        // The window is the whole prologue: push rbx; sub rsp, 0x20.
+        let built = Built::new(&image, &[(f, 5)]);
+        // The copies are as far from the start of their entry as the originals are from the
+        // start of the function: the function's codes, at the function's offsets.
+        assert_eq!(prologue_pieces(&built, 0), [(65, 70, plain_info())]);
+        // The jump back runs with the complete frame: like the function.
+        assert_eq!(built.chained(0), [(70, 75)]);
+        let stats = built.stats();
+        assert_eq!((stats.prologue, stats.chained), (1, 0));
+        assert_eq!((stats.incomplete, stats.undescribed), (0, 0));
+    }
+
+    #[test]
+    fn a_window_that_ends_inside_the_prologue_gets_the_codes_up_to_there() {
+        let (code, slots) = with_frame_register();
+        let mut image = Synthetic::new();
+        let f = image.function(&code, &info(11, (RBP, 2), &slots));
+        // The two pushes and the allocation. The frame register is set behind the window:
+        // the description must not name it, or the unwinder would use it.
+        let built = Built::new(&image, &[(f, 6)]);
+        assert_eq!(
+            prologue_pieces(&built, 0),
+            [(65, 71, info(6, (0, 0), &slots[1..]))]
+        );
+        // The jump back leads into the rest of the prologue. An entry of its own would
+        // make it a jump out of a function, the end of an epilogue for the unwinder; the
+        // function's entry would say the frame is complete. It has none.
+        assert_eq!(built.chained(0), []);
+        assert_eq!((built.stats().prologue, built.stats().incomplete), (1, 1));
+
+        // The whole prologue in the window: every code, the frame register with them, and
+        // the jump back like the function.
+        let built = Built::new(&image, &[(f, 11)]);
+        assert_eq!(
+            prologue_pieces(&built, 0),
+            [(65, 76, info(11, (RBP, 2), &slots))]
+        );
+        assert_eq!(built.chained(0), [(76, 81)]);
+        assert_eq!(built.stats().incomplete, 0);
+    }
+
+    #[test]
+    fn what_follows_the_prologue_in_the_first_window_is_chained() {
+        // sub rsp, 0x28; mov rax, [rcx]; add rax, 1; add rsp, 0x28; ret
+        let code = [
+            0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x01, 0x48, 0x83, 0xC0, 0x01, 0x48, 0x83, 0xC4,
+            0x28, 0xC3,
+        ];
+        let mut image = Synthetic::new();
+        let unwind = info(4, (0, 0), &alloc_slots(4, 0x28));
+        let f = image.function(&code, &unwind);
+        let built = Built::new(&image, &[(f, 7)]);
+        // The allocation with the code that describes it; the load and the jump back with
+        // the function's entry.
+        assert_eq!(prologue_pieces(&built, 0), [(65, 69, unwind)]);
+        assert_eq!(built.chained(0), [(69, 77)]);
+        assert_eq!(built.stats().incomplete, 0);
+    }
+
+    #[test]
+    fn a_prologue_that_is_not_copied_byte_for_byte_is_not_described() {
+        // push rbx; mov rax, [rip + 0x10]; sub rsp, 0x20; ...: the load is encoded anew in
+        // the trampoline, because it addresses memory relative to its own position.
+        let code = [
+            &[0x53, 0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00][..],
+            &PLAIN[1..],
+        ]
+        .concat();
+        let mut slots = alloc_slots(12, 0x20);
+        slots.push(push(1, RBX));
+        let mut image = Synthetic::new();
+        let f = image.function(&code, &info(12, (0, 0), &slots));
+        let plain = image.function(PLAIN, &plain_info());
+        let built = Built::new(&image, &[(f, 8), (plain + 9, 7)]);
+        assert_eq!(prologue_pieces(&built, 0), []);
+        assert_eq!(built.chained(0), []);
+        let stats = built.stats();
+        assert_eq!((stats.prologue, stats.incomplete), (1, 1));
+        // The other block is not affected.
+        assert_eq!(built.chained(1), [(0, 8), (65, 77)]);
+    }
+
+    #[test]
+    fn an_allocation_the_unwinder_takes_for_an_epilogue_is_not_described() {
+        // push rbx; add rsp, -128; mov rax, [rcx]; sub rsp, -128; pop rbx; ret. That is how
+        // GCC takes 128 bytes: -128 fits in a byte. The unwinder knows `add rsp, n` as the
+        // first instruction of an epilogue. In the function the load follows it, so it is
+        // none; in the trampoline the jump back follows it, which for an entry of its own
+        // is a jump out of the function: the end of an epilogue.
+        let code = [
+            0x53, 0x48, 0x83, 0xC4, 0x80, 0x48, 0x8B, 0x01, 0x48, 0x83, 0xEC, 0x80, 0x5B, 0xC3,
+        ];
+        let mut slots = alloc_slots(5, 128);
+        slots.push(push(1, RBX));
+        let unwind = info(5, (0, 0), &slots);
+        let mut image = Synthetic::new();
+        let f = image.function(&code, &unwind);
+        let built = Built::new(&image, &[(f, 5)]);
+        // The push is described, the allocation is not, and the jump back, behind the
+        // whole prologue, is unwound like the function.
+        assert_eq!(prologue_pieces(&built, 0), [(65, 66, unwind)]);
+        assert_eq!(built.chained(0), [(70, 75)]);
+        assert_eq!((built.stats().prologue, built.stats().incomplete), (1, 1));
+    }
+
+    #[test]
+    fn a_block_that_starts_inside_a_prologue_gets_no_entry() {
+        let mut image = Synthetic::new();
+        let f = image.function(PLAIN, &plain_info());
+        let g = image.function(PLAIN, &plain_info());
+        // In `f`: sub rsp, 0x20; xor ebx, ebx, behind the push.
+        let built = Built::new(&image, &[(f + 1, 6), (g + 9, 7)]);
+        assert!(built.added().iter().all(|a| a.tramp == 1));
+        let stats = built.stats();
+        assert_eq!(
+            (stats.prologue, stats.chained, stats.undescribed),
+            (0, 1, 1)
+        );
     }
 
     // -- No table, or one that cannot be used ----------------------------------------------
