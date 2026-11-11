@@ -29,6 +29,10 @@
 //! code report the absolute words they write (a trampoline in its [`TrampolineNotes`]), for
 //! each of them to get an entry of its own.
 //!
+//! The entries of the rewritten image then go into a new table ([`RelocTable`], written by
+//! [`encode_table`]) in the section the rewrite adds, and the data directory is pointed at
+//! it. The table of the image cannot grow where it is; it stays in its section, unused.
+//!
 //! # How "exact" is decided
 //!
 //! The copy is not the original bytes: the displaced instructions are decoded and encoded
@@ -91,6 +95,14 @@ impl FixupKind {
         match self {
             FixupKind::HighLow => 4,
             FixupKind::Dir64 => 8,
+        }
+    }
+
+    /// The `IMAGE_REL_BASED_*` number of the kind.
+    fn type_code(self) -> u16 {
+        match self {
+            FixupKind::HighLow => REL_BASED_HIGHLOW,
+            FixupKind::Dir64 => REL_BASED_DIR64,
         }
     }
 }
@@ -470,6 +482,97 @@ pub fn moved_fixups(
         });
     }
     Ok(moved)
+}
+
+/// Encode base relocations the way the loader reads them: one block per 4 KiB page that
+/// has entries, pages in ascending order, the entries of a page in ascending order, and
+/// every block padded with an `IMAGE_REL_BASED_ABSOLUTE` entry to a multiple of four bytes.
+/// The order of `fixups` does not matter.
+pub fn encode_table(fixups: &[Fixup]) -> Vec<u8> {
+    const PAGE_MASK: u32 = 0x0FFF;
+    let mut sorted = fixups.to_vec();
+    sorted.sort_unstable();
+
+    let mut table = Vec::with_capacity(sorted.len() * 2 + 64);
+    let mut rest = &sorted[..];
+    while let Some(first) = rest.first() {
+        let page = first.rva & !PAGE_MASK;
+        let count = rest
+            .iter()
+            .take_while(|fixup| fixup.rva & !PAGE_MASK == page)
+            .count();
+        let (in_page, behind) = rest.split_at(count);
+        let slots = count + count % 2;
+        table.extend_from_slice(&page.to_le_bytes());
+        table.extend_from_slice(&((BLOCK_HEADER + slots * 2) as u32).to_le_bytes());
+        for fixup in in_page {
+            let slot = (fixup.kind.type_code() << 12) | (fixup.rva & PAGE_MASK) as u16;
+            table.extend_from_slice(&slot.to_le_bytes());
+        }
+        if slots != count {
+            table.extend_from_slice(&(REL_BASED_ABSOLUTE << 12).to_le_bytes());
+        }
+        rest = behind;
+    }
+    table
+}
+
+/// A new base relocation table, ready to be put into the added section. The table of the
+/// image stays where it is, unused: it cannot grow in its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelocTable {
+    va: u64,
+    bytes: Vec<u8>,
+}
+
+impl RelocTable {
+    /// The table for `fixups`, placed at the first address at or behind `at_va` that is a
+    /// multiple of four.
+    pub fn new(fixups: &[Fixup], at_va: u64) -> Self {
+        RelocTable {
+            va: crate::pe::align_up(at_va, 4),
+            bytes: encode_table(fixups),
+        }
+    }
+
+    /// First address behind the table.
+    pub fn end_va(&self) -> u64 {
+        self.va + self.bytes.len() as u64
+    }
+
+    /// Copy the table into the added section, which starts at `section_va` and is stored
+    /// at `section_offset` in `data`, and point the base relocation directory at it.
+    pub fn install(
+        &self,
+        data: &mut [u8],
+        ctx: &PeContext,
+        section_va: u64,
+        section_offset: u64,
+    ) -> anyhow::Result<()> {
+        let outside = || anyhow::anyhow!("the base relocation table does not fit in the section");
+        let start = self
+            .va
+            .checked_sub(section_va)
+            .and_then(|delta| section_offset.checked_add(delta))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(outside)?;
+        let end = start.checked_add(self.bytes.len()).ok_or_else(outside)?;
+        let rva = self
+            .va
+            .checked_sub(ctx.image_base)
+            .and_then(|rva| u32::try_from(rva).ok())
+            .ok_or_else(outside)?;
+        let size = u32::try_from(self.bytes.len()).map_err(|_| outside())?;
+        let entry = directory_entry(data, ctx).ok_or_else(|| {
+            anyhow::anyhow!("the image has no base relocation directory to point at the table")
+        })?;
+        data.get_mut(start..end)
+            .ok_or_else(outside)?
+            .copy_from_slice(&self.bytes);
+        data[entry..entry + 4].copy_from_slice(&rva.to_le_bytes());
+        data[entry + 4..entry + 8].copy_from_slice(&size.to_le_bytes());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1001,5 +1104,164 @@ mod tests {
             moved_fixups(&block, &tramp, None, &[], BASE32, 32),
             Ok(Vec::new())
         );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Writing a table
+    // -----------------------------------------------------------------------------------
+
+    /// The blocks of a table as `(page RVA, slots)`. Panics if the table is not made of
+    /// whole blocks.
+    fn blocks_of(table: &[u8]) -> Vec<(u32, Vec<u16>)> {
+        let mut blocks = Vec::new();
+        let mut rest = table;
+        while !rest.is_empty() {
+            let size = le_u32(&rest[4..]) as usize;
+            assert!(
+                size >= BLOCK_HEADER && size <= rest.len(),
+                "block size {size}"
+            );
+            let slots = rest[BLOCK_HEADER..size]
+                .chunks_exact(2)
+                .map(|slot| u16::from_le_bytes([slot[0], slot[1]]))
+                .collect();
+            blocks.push((le_u32(rest), slots));
+            rest = &rest[size..];
+        }
+        blocks
+    }
+
+    #[test]
+    fn a_table_has_one_sorted_padded_block_for_each_page() {
+        let fixups = [
+            dir64(0x5008),
+            high_low(0x2000),
+            high_low(0x1FFC),
+            high_low(0x1000),
+            high_low(0x1004),
+        ];
+        let table = encode_table(&fixups);
+        assert_eq!(
+            blocks_of(&table),
+            [
+                // Three entries and a padding entry, so that the block is 16 bytes long.
+                (0x1000, vec![0x3000, 0x3004, 0x3FFC, 0x0000]),
+                (0x2000, vec![0x3000, 0x0000]),
+                (0x5000, vec![0xA008, 0x0000]),
+            ]
+        );
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&reloc_block(0x1000, &[(3, 0), (3, 4), (3, 0xFFC), (0, 0)]));
+        expected.extend_from_slice(&reloc_block(0x2000, &[(3, 0), (0, 0)]));
+        expected.extend_from_slice(&reloc_block(0x5000, &[(10, 8), (0, 0)]));
+        assert_eq!(table, expected);
+
+        // An even number of entries needs no padding; no entries, no table.
+        assert_eq!(
+            blocks_of(&encode_table(&[high_low(0x1010), high_low(0x1020)])),
+            [(0x1000, vec![0x3010, 0x3020])]
+        );
+        assert!(encode_table(&[]).is_empty());
+    }
+
+    /// Entries spread over a few pages in a fixed, irregular pattern: `count` of them, from
+    /// `start` on, 4 to 67 bytes apart.
+    fn scattered(start: u32, count: usize, kind: FixupKind) -> Vec<Fixup> {
+        let mut state = 0x2545_F491u32;
+        let mut rva = start;
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let fixup = Fixup { rva, kind };
+                rva += kind.size() + (state >> 26);
+                fixup
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_written_table_is_read_back_as_the_same_entries() {
+        for is_64bit in [false, true] {
+            let kind = if is_64bit {
+                FixupKind::Dir64
+            } else {
+                FixupKind::HighLow
+            };
+            let mut fixups = scattered(0x1000, 300, kind);
+            // A word that starts in the last bytes of one page and ends in the next.
+            fixups.retain(|fixup| fixup.end() <= 0x2FF0);
+            fixups.push(high_low(0x2FFC));
+            assert!(fixups.len() > 100, "{} entries", fixups.len());
+            let mut shuffled = fixups.clone();
+            shuffled.reverse();
+            shuffled.swap(3, 40);
+            let table = encode_table(&shuffled);
+            assert_eq!(
+                table,
+                encode_table(&fixups),
+                "the input order does not matter"
+            );
+
+            for (page, slots) in blocks_of(&table) {
+                assert_eq!(page % 0x1000, 0);
+                assert_eq!(
+                    slots.len() % 2,
+                    0,
+                    "a block is a multiple of four bytes long"
+                );
+                let real: Vec<u16> = slots
+                    .iter()
+                    .copied()
+                    .filter(|slot| slot >> 12 != 0)
+                    .collect();
+                assert!(
+                    real.windows(2)
+                        .all(|pair| pair[0] & 0xFFF < pair[1] & 0xFFF)
+                );
+                assert!(real.len() + 1 >= slots.len(), "at most one padding entry");
+            }
+            assert_eq!(read(is_64bit, &table), Ok(fixups));
+        }
+    }
+
+    #[test]
+    fn the_table_is_put_into_the_section_and_the_directory_points_at_it() {
+        let fixups = scattered(0x1000, 40, FixupKind::HighLow);
+        let mut data = image(false, &[0; 0x100]);
+        let ctx = PeContext::parse(&data).unwrap();
+        let section_va = BASE32 + u64::from(RELOC_RVA);
+
+        // Asked for at an odd address, the table starts at the next multiple of four.
+        let table = RelocTable::new(&fixups, section_va + 0x21);
+        assert_eq!(
+            table.end_va(),
+            section_va + 0x24 + encode_table(&fixups).len() as u64
+        );
+        table.install(&mut data, &ctx, section_va, 0x400).unwrap();
+        let dir = directory_offset(false);
+        assert_eq!(le_u32(&data[dir..]), RELOC_RVA + 0x24);
+        assert_eq!(
+            le_u32(&data[dir + 4..]) as usize,
+            encode_table(&fixups).len()
+        );
+        assert_eq!(
+            data[0x424..0x424 + encode_table(&fixups).len()],
+            encode_table(&fixups)[..]
+        );
+        assert_eq!(read_table(&data, &ctx, RELOC_RVA), Ok(fixups.clone()));
+
+        // A table that does not fit where it is asked for changes nothing.
+        let before = data.clone();
+        let behind = RelocTable::new(&fixups, section_va + 0x1F0);
+        assert!(behind.install(&mut data, &ctx, section_va, 0x400).is_err());
+        let below = RelocTable::new(&fixups, section_va - 0x10);
+        assert!(below.install(&mut data, &ctx, section_va, 0x400).is_err());
+        // An image that declares fewer than six data directories has nowhere to point from.
+        put_u32(&mut data, dir - 5 * 8 - 4, 5);
+        let before_without = data.clone();
+        assert!(table.install(&mut data, &ctx, section_va, 0x400).is_err());
+        assert_eq!(data, before_without);
+        put_u32(&mut data, dir - 5 * 8 - 4, 16);
+        assert_eq!(data, before);
     }
 }
