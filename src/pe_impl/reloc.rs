@@ -16,11 +16,18 @@
 //! 32-bit code it is nearly every block: `mov eax, [global]`, `push offset string`,
 //! `call [import]`.
 //!
+//! The code the rewrite adds to a 32-bit image has absolute addresses of its own, which no
+//! entry of the table knows: each trampoline loads the coverage map pointer and the
+//! previous-location word from fixed addresses, and the init code takes the address of the
+//! data area and of a string. (64-bit code reaches all of that RIP-relative.)
+//!
 //! # What this module does about it
 //!
 //! [`read_table`] reads the table exactly or not at all. [`moved_fixups`] takes the
 //! entries of one window and says where each of them has to be in the trampoline, for the
-//! copy of the instruction to be relocated as the original was.
+//! copy of the instruction to be relocated as the original was. The generators of the added
+//! code report the absolute words they write (a trampoline in its [`TrampolineNotes`]), for
+//! each of them to get an entry of its own.
 //!
 //! # How "exact" is decided
 //!
@@ -101,6 +108,20 @@ impl Fixup {
     pub fn end(self) -> u64 {
         u64::from(self.rva) + u64::from(self.kind.size())
     }
+}
+
+/// What the generator of a coverage trampoline knows about it beyond its bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrampolineNotes {
+    /// Offsets into the trampoline of the 32-bit words of its own code that hold an absolute
+    /// address of the image (where the coverage data is). The copy of the displaced
+    /// instructions is not covered: what is an address in there is known from the base
+    /// relocation table of the image alone.
+    pub absolute_words: Vec<usize>,
+    /// Where the copy of the displaced instructions is, as `(offset, length)`. `None` if the
+    /// generator does not say (the 64-bit one, which the PE patcher shares with the other
+    /// formats): [`moved_fixups`] then looks for the copy.
+    pub displaced: Option<(usize, usize)>,
 }
 
 /// Why the base relocations of an image cannot be carried over to its rewritten form.

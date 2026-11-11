@@ -9,6 +9,7 @@ use crate::traits::{BinaryContext, Patcher, TrampolineGenerator};
 use crate::trampoline::{DATA_SIZE, PREV_LOC_OFFSET};
 
 use super::code_builder::{CodeBuilder, Label, PeArch};
+use super::reloc::TrampolineNotes;
 
 /// Information about a hook library to resolve directly in PE init code.
 ///
@@ -694,6 +695,8 @@ fn patch_pe(
     // Generate init code (PE-specific: GetEnvironmentVariableA + OpenFileMappingA + MapViewOfFile).
     let init_code;
     let mut trampolines: Vec<(&BasicBlock, crate::trampoline::Trampoline)> = Vec::new();
+    // What the generator said about each trampoline, in the same order.
+    let mut trampoline_notes: Vec<TrampolineNotes> = Vec::new();
     let mut blocks_skipped = 0;
     let mut current_va;
 
@@ -708,10 +711,13 @@ fn patch_pe(
     let mut init_hook_data_va: Option<u64> = None;
 
     if !need_init_code {
-        init_code = crate::trampoline::InitCode {
-            va: init_va,
-            code: Vec::new(),
-            entry_va: init_va,
+        init_code = PeInitCode {
+            init: crate::trampoline::InitCode {
+                va: init_va,
+                code: Vec::new(),
+                entry_va: init_va,
+            },
+            absolute_words: Vec::new(),
         };
         current_va = init_va;
     } else {
@@ -755,13 +761,17 @@ fn patch_pe(
         let mut trampolines_start_va = init_va + init_pass1.code.len() as u64;
         trampolines_start_va = align_up(trampolines_start_va, 16);
 
-        // Helper: generate a trampoline, dispatching 32-bit vs 64-bit.
+        // Helper: generate a trampoline, dispatching 32-bit vs 64-bit. The 64-bit generator
+        // is shared with the other formats and has nothing to say about its code: it holds
+        // no absolute address, and where it put the displaced instructions is found by
+        // looking for them.
         let gen_tramp = |va: u64,
                          dv: u64,
                          block: &crate::disasm::BasicBlock|
-         -> Result<crate::trampoline::Trampoline> {
+         -> Result<(crate::trampoline::Trampoline, TrampolineNotes)> {
             if ctx.is_64bit {
-                tramp_gen.generate_trampoline(va, dv, block)
+                let tramp = tramp_gen.generate_trampoline(va, dv, block)?;
+                Ok((tramp, TrampolineNotes::default()))
             } else {
                 generate_trampoline_pe32(va, dv, block)
             }
@@ -772,10 +782,11 @@ fn patch_pe(
 
         for &block in &blocks {
             match gen_tramp(current_va, data_va, block) {
-                Ok(tramp) => {
+                Ok((tramp, notes)) => {
                     current_va += tramp.code.len() as u64;
                     current_va = align_up(current_va, 8);
                     trampolines.push((block, tramp));
+                    trampoline_notes.push(notes);
                 }
                 Err(e) => {
                     tracing::warn!("skipping block at 0x{:x}: {}", block.va, e);
@@ -809,6 +820,7 @@ fn patch_pe(
             // If pass-2 init code is a different size, we need to re-layout trampolines.
             if init_pass2.code.len() != init_pass1.code.len() {
                 trampolines.clear();
+                trampoline_notes.clear();
                 blocks_skipped = 0;
                 let mut tramp_start = init_va + init_pass2.code.len() as u64;
                 tramp_start = align_up(tramp_start, 16);
@@ -816,10 +828,11 @@ fn patch_pe(
 
                 for &block in &blocks {
                     match gen_tramp(current_va, data_va, block) {
-                        Ok(tramp) => {
+                        Ok((tramp, notes)) => {
                             current_va += tramp.code.len() as u64;
                             current_va = align_up(current_va, 8);
                             trampolines.push((block, tramp));
+                            trampoline_notes.push(notes);
                         }
                         Err(e) => {
                             tracing::warn!("skipping block at 0x{:x}: {}", block.va, e);
@@ -1356,6 +1369,28 @@ const DLL_PROCESS_ATTACH: u8 = 1;
 /// the prologue has run.
 const X64_HOME_SPACE_RBP: u8 = 16;
 
+/// The init code of a PE image, and what its generator knows about it beyond the bytes.
+/// Used like the [`crate::trampoline::InitCode`] it wraps.
+#[derive(Debug)]
+pub struct PeInitCode {
+    pub init: crate::trampoline::InitCode,
+    /// Offsets into the code, in ascending order, of the 32-bit words that hold an absolute
+    /// address of the image: the loader has to change them when the image is not loaded at
+    /// its preferred base, so each needs a base relocation. 64-bit code has none (it reaches
+    /// everything RIP-relative). The list covers the code that sets coverage up; what is
+    /// added to it for a hook library or for persistent mode holds further addresses that
+    /// are not listed.
+    pub absolute_words: Vec<usize>,
+}
+
+impl std::ops::Deref for PeInitCode {
+    type Target = crate::trampoline::InitCode;
+
+    fn deref(&self) -> &Self::Target {
+        &self.init
+    }
+}
+
 /// Unified PE init code generator for both x86 and x64 architectures.
 ///
 /// On Windows, there is no shmat(). Instead we:
@@ -1373,7 +1408,9 @@ const X64_HOME_SPACE_RBP: u8 = 16;
 /// home space and loaded again; the stack arguments of a 32-bit entry point are not touched.
 /// For a DLL everything is skipped unless the reason is `DLL_PROCESS_ATTACH`.
 ///
-/// Uses `CodeBuilder` for all jump/branch operations — no manual fixups.
+/// Uses `CodeBuilder` for all jump/branch operations — no manual fixups. The 32-bit code
+/// takes two absolute addresses (the data area and the name it scans the environment for);
+/// both are written through the builder's `abs32` helpers and reported with the code.
 fn generate_pe_init_code_impl(
     init_va: u64,
     data_va: u64,
@@ -1381,7 +1418,7 @@ fn generate_pe_init_code_impl(
     hook_library: Option<&PeHookLibraryInfo>,
     persistent_data_va: Option<u64>,
     arch: PeArch,
-) -> Result<crate::trampoline::InitCode> {
+) -> Result<PeInitCode> {
     let is64 = arch.is_64bit();
     let mut cb = CodeBuilder::new(init_va);
     let entry_va = init_va;
@@ -1471,7 +1508,7 @@ fn generate_pe_init_code_impl(
     } else {
         // mov esi, imm32 (data_va)
         cb.byte(0xBE);
-        cb.dword(data_va as u32);
+        cb.abs32(data_va as u32);
 
         // ================================================================
         // Step 1: PEB -> ProcessParameters -> Environment (x86)
@@ -1844,7 +1881,7 @@ fn generate_pe_init_code_impl(
     if is64 {
         cb.patch_rip_rel(needle_fixup, needle_va);
     } else {
-        cb.patch_imm32(needle_fixup, needle_va as u32);
+        cb.patch_abs32(needle_fixup, needle_va as u32);
     }
     for ch in b"__AFL_SHM_ID=" {
         cb.byte(*ch);
@@ -1881,11 +1918,15 @@ fn generate_pe_init_code_impl(
 
     cb.align_to(8);
 
+    let absolute_words = cb.absolute_words();
     let code = cb.finish();
-    Ok(crate::trampoline::InitCode {
-        va: init_va,
-        code,
-        entry_va,
+    Ok(PeInitCode {
+        init: crate::trampoline::InitCode {
+            va: init_va,
+            code,
+            entry_va,
+        },
+        absolute_words,
     })
 }
 
@@ -3024,15 +3065,26 @@ fn relocate_instructions_pe32(bytes: &[u8], orig_ip: u64, new_ip: u64) -> Result
 /// - Absolute addressing instead of RIP-relative
 /// - No red zone skip (x86 doesn't have a red zone)
 /// - No REX prefixes
+///
+/// The absolute addresses are what ties the code to the base the image was rewritten for.
+/// The notes that come back with the trampoline say where each of those words is, so that
+/// the image can get a base relocation for it, and where the copy of the displaced
+/// instructions is (see [`TrampolineNotes`]).
 fn generate_trampoline_pe32(
     trampoline_va: u64,
     data_va: u64,
     block: &crate::disasm::BasicBlock,
-) -> Result<crate::trampoline::Trampoline> {
+) -> Result<(crate::trampoline::Trampoline, TrampolineNotes)> {
     let block_id = block.block_id as u32;
     let return_va = block.va + block.displaced_len as u64;
 
     let mut stub = Vec::with_capacity(128);
+    // Every absolute address goes through here, so that none is written without a note.
+    let mut absolute_words = Vec::with_capacity(3);
+    let mut absolute = |stub: &mut Vec<u8>, va: u64| {
+        absolute_words.push(stub.len());
+        stub.extend_from_slice(&(va as u32).to_le_bytes());
+    };
 
     // No red zone on x86-32. Just push flags and registers.
     // pushfd
@@ -3045,7 +3097,7 @@ fn generate_trampoline_pe32(
     // mov eax, dword [data_va]  ; load SHM pointer (absolute addressing)
     // A1 <imm32> = mov eax, [moffs32]
     stub.push(0xA1);
-    stub.extend_from_slice(&(data_va as u32).to_le_bytes());
+    absolute(&mut stub, data_va);
 
     // test eax, eax
     stub.extend_from_slice(&[0x85, 0xC0]);
@@ -3058,7 +3110,7 @@ fn generate_trampoline_pe32(
     // 0F B7 0D <imm32>
     let prev_loc_va = data_va + PREV_LOC_OFFSET;
     stub.extend_from_slice(&[0x0F, 0xB7, 0x0D]);
-    stub.extend_from_slice(&(prev_loc_va as u32).to_le_bytes());
+    absolute(&mut stub, prev_loc_va);
 
     // xor ecx, BLOCK_ID
     stub.extend_from_slice(&[0x81, 0xF1]);
@@ -3075,7 +3127,7 @@ fn generate_trampoline_pe32(
     // 66 C7 05 <imm32> <imm16>
     let half_id = (block_id >> 1) as u16;
     stub.extend_from_slice(&[0x66, 0xC7, 0x05]);
-    stub.extend_from_slice(&(prev_loc_va as u32).to_le_bytes());
+    absolute(&mut stub, prev_loc_va);
     stub.extend_from_slice(&half_id.to_le_bytes());
 
     // .skip: (fix up the jz offset)
@@ -3091,7 +3143,8 @@ fn generate_trampoline_pe32(
     stub.push(0x9D);
 
     // Emit relocated displaced instructions.
-    let displaced_va = trampoline_va + stub.len() as u64;
+    let displaced_at = stub.len();
+    let displaced_va = trampoline_va + displaced_at as u64;
     let relocated = relocate_instructions_pe32(&block.displaced_bytes, block.va, displaced_va)
         .with_context(|| {
             format!(
@@ -3113,10 +3166,16 @@ fn generate_trampoline_pe32(
     stub.push(0xE9);
     stub.extend_from_slice(&jmp_rel.to_le_bytes());
 
-    Ok(crate::trampoline::Trampoline {
-        va: trampoline_va,
-        code: stub,
-    })
+    Ok((
+        crate::trampoline::Trampoline {
+            va: trampoline_va,
+            code: stub,
+        },
+        TrampolineNotes {
+            absolute_words,
+            displaced: Some((displaced_at, relocated.len())),
+        },
+    ))
 }
 
 /// Generate x86_64 machine code for a PE persistent mode wrapper.
@@ -3783,6 +3842,7 @@ fn generate_pe_init_code(
         persistent_data_va,
         PeArch::X64,
     )
+    .map(|code| code.init)
 }
 
 /// Backward-compatible wrapper: generate PE32 init code.
@@ -3804,6 +3864,7 @@ fn generate_pe32_init_code(
         _persistent_data_va,
         PeArch::X86,
     )
+    .map(|code| code.init)
 }
 
 /// DJB2 hash function (for PE export name lookup).
@@ -4824,7 +4885,7 @@ mod tests {
         let init =
             generate_pe_init_code_impl(init_va, init_va - 16, entry, library.as_ref(), None, arch)
                 .expect("init code");
-        (init.code, init_va, entry_va)
+        (init.init.code, init_va, entry_va)
     }
 
     /// Every instruction of the init code that can run once control is at `start`: both
@@ -5192,5 +5253,203 @@ mod tests {
         assert_eq!(u32_field(0x1234, "x").unwrap(), 0x1234);
         let err = u32_field(0x1_0000_0000, "section size").unwrap_err();
         assert!(err.to_string().contains("section size"), "{err}");
+    }
+
+    // ================================================================
+    // The absolute addresses in the added code, as the generators report them
+    // ================================================================
+
+    /// How much higher the second of two builds of the same code is placed. The low byte is
+    /// not zero, so that a word which follows the base differs from its first byte on.
+    const MOVED_BY: u32 = 0x0123_4567;
+
+    /// Compare `low` with `high`, the same code generated for addresses [`MOVED_BY`]
+    /// higher, and return the offsets of the 32-bit words that are higher by exactly that
+    /// much: the words that hold an absolute address. That is found out here without asking
+    /// the generator. Code that differs in any other way fails the test.
+    fn words_that_follow_the_base(low: &[u8], high: &[u8]) -> Vec<usize> {
+        assert_eq!(
+            low.len(),
+            high.len(),
+            "the code has another size at another base"
+        );
+        let mut words = Vec::new();
+        let mut at = 0;
+        while at < low.len() {
+            if low[at] == high[at] {
+                at += 1;
+                continue;
+            }
+            let word = |code: &[u8]| {
+                let bytes = code.get(at..at + 4).expect("a whole word");
+                u32::from_le_bytes(bytes.try_into().unwrap())
+            };
+            assert_eq!(
+                word(high),
+                word(low).wrapping_add(MOVED_BY),
+                "offset {at}: the two builds differ, and not by the distance between them"
+            );
+            words.push(at);
+            at += 4;
+        }
+        words
+    }
+
+    fn word_at(code: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(code[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn the_32_bit_trampoline_reports_its_absolute_words_and_its_displaced_code() {
+        const BLOCK: u64 = 0x0040_1000;
+        const DATA: u64 = 0x0041_0000;
+        const TRAMPOLINE: u64 = 0x0041_0040;
+        let windows: [&[u8]; 3] = [
+            // push ebp ; mov ebp, esp ; sub esp, 0x18
+            &[0x55, 0x89, 0xE5, 0x83, 0xEC, 0x18],
+            // mov eax, 1 ; call +0x40 (relocated as call .L ; add [esp], delta ; jmp)
+            &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xE8, 0x40, 0x00, 0x00, 0x00],
+            // xor eax, eax ; test eax, eax ; jz +0x10 (a short branch that becomes a near one)
+            &[0x31, 0xC0, 0x85, 0xC0, 0x74, 0x10],
+        ];
+        for displaced in windows {
+            let build = |moved: u64| {
+                let block = BasicBlock {
+                    va: BLOCK + moved,
+                    file_offset: 0x400,
+                    displaced_len: displaced.len(),
+                    displaced_bytes: displaced.to_vec(),
+                    block_id: 0xBEEF,
+                };
+                generate_trampoline_pe32(TRAMPOLINE + moved, DATA + moved, &block)
+                    .expect("trampoline")
+            };
+            let (low, notes) = build(0);
+            let (high, high_notes) = build(u64::from(MOVED_BY));
+            assert_eq!(notes, high_notes, "the notes do not depend on the base");
+
+            // Every word that follows the base is reported, and nothing else is.
+            assert_eq!(
+                notes.absolute_words,
+                words_that_follow_the_base(&low.code, &high.code),
+                "window {displaced:02x?}"
+            );
+            let addresses: Vec<u32> = notes
+                .absolute_words
+                .iter()
+                .map(|&at| word_at(&low.code, at))
+                .collect();
+            let prev_loc = (DATA + PREV_LOC_OFFSET) as u32;
+            assert_eq!(addresses, [DATA as u32, prev_loc, prev_loc]);
+
+            // The copy of the displaced instructions is where the notes say, and the jump
+            // back follows it.
+            let (at, len) = notes
+                .displaced
+                .expect("the generator knows where the copy is");
+            let copy = relocate_instructions_pe32(displaced, BLOCK, TRAMPOLINE + at as u64)
+                .expect("relocation");
+            assert_eq!(low.code[at..at + len], copy[..]);
+            assert_eq!(low.code.len(), at + len + 5);
+            assert_eq!(low.code[at + len], 0xE9);
+        }
+    }
+
+    #[test]
+    fn the_32_bit_init_code_reports_its_absolute_words() {
+        const DATA: u64 = 0x0041_0000;
+        const INIT: u64 = 0x0041_0010;
+        let entries: [fn(u64) -> PeEntry; 3] = [
+            |moved| PeEntry::Exe {
+                original: 0x0040_1230 + moved,
+            },
+            |moved| PeEntry::Dll {
+                original: Some(0x0040_1230 + moved),
+            },
+            |_| PeEntry::Dll { original: None },
+        ];
+        for entry in entries {
+            let build = |moved: u64| {
+                let entry = entry(moved);
+                generate_pe_init_code_impl(
+                    INIT + moved,
+                    DATA + moved,
+                    entry,
+                    None,
+                    None,
+                    PeArch::X86,
+                )
+                .expect("init code")
+            };
+            let low = build(0);
+            let high = build(u64::from(MOVED_BY));
+            assert_eq!(low.absolute_words, high.absolute_words);
+            assert_eq!(
+                low.absolute_words,
+                words_that_follow_the_base(&low.code, &high.code),
+                "entry {:?}",
+                entry(0)
+            );
+
+            // Two addresses: the data area, and the name the environment is searched for,
+            // which is stored behind the code.
+            let [data, needle] = low.absolute_words[..] else {
+                panic!("expected two absolute words: {:?}", low.absolute_words);
+            };
+            assert_eq!(u64::from(word_at(&low.code, data)), DATA);
+            let needle = (u64::from(word_at(&low.code, needle)) - INIT) as usize;
+            let name: Vec<u8> = b"__AFL_SHM_ID=".iter().flat_map(|&c| [c, 0]).collect();
+            assert_eq!(low.code[needle..needle + name.len()], name[..]);
+        }
+    }
+
+    /// 64-bit code reaches its data, its strings and the original code relative to the
+    /// instruction pointer: the same bytes work wherever the image is.
+    #[test]
+    fn the_64_bit_code_holds_no_absolute_address() {
+        const DATA: u64 = 0x1_4001_0000;
+        const INIT: u64 = 0x1_4001_0010;
+        let moved_by = u64::from(MOVED_BY);
+        for dll in [false, true] {
+            let build = |moved: u64| {
+                let original = 0x1_4000_1230 + moved;
+                let entry = if dll {
+                    PeEntry::Dll {
+                        original: Some(original),
+                    }
+                } else {
+                    PeEntry::Exe { original }
+                };
+                generate_pe_init_code_impl(
+                    INIT + moved,
+                    DATA + moved,
+                    entry,
+                    None,
+                    None,
+                    PeArch::X64,
+                )
+                .expect("init code")
+            };
+            let (low, high) = (build(0), build(moved_by));
+            assert!(low.absolute_words.is_empty());
+            assert_eq!(low.code, high.code, "dll: {dll}");
+        }
+
+        // The coverage trampoline, with a displaced lea that is RIP-relative and a call.
+        let displaced: [u8; 12] = [
+            0x48, 0x8D, 0x05, 0x00, 0x01, 0x00, 0x00, 0xE8, 0x40, 0x00, 0x00, 0x00,
+        ];
+        let build = |moved: u64| {
+            let block = BasicBlock {
+                va: 0x1_4000_1000 + moved,
+                file_offset: 0x400,
+                displaced_len: displaced.len(),
+                displaced_bytes: displaced.to_vec(),
+                block_id: 0xBEEF,
+            };
+            crate::trampoline::generate_trampoline(INIT + 0x1000 + moved, DATA + moved, &block)
+                .expect("trampoline")
+        };
+        assert_eq!(build(0).code, build(moved_by).code);
     }
 }

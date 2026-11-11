@@ -22,6 +22,9 @@ pub struct CodeBuilder {
     next_label: u32,
     bound: HashMap<Label, usize>,
     pending: Vec<(Label, Fixup)>,
+    /// Offsets of the 32-bit words written with [`CodeBuilder::abs32`] and
+    /// [`CodeBuilder::patch_abs32`].
+    absolute_words: Vec<usize>,
 }
 
 impl CodeBuilder {
@@ -32,6 +35,7 @@ impl CodeBuilder {
             next_label: 0,
             bound: HashMap::new(),
             pending: Vec::new(),
+            absolute_words: Vec::new(),
         }
     }
 
@@ -171,6 +175,31 @@ impl CodeBuilder {
     /// Patch an imm32 placeholder.
     pub fn patch_imm32(&mut self, offset: usize, value: u32) {
         self.code[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    // ---- Absolute addresses the loader has to relocate (PE32) ----
+
+    /// Emit a 32-bit word that holds an absolute address of the image, and remember where
+    /// it is: when the image is loaded somewhere else, the loader has to add the distance
+    /// to this word, so it needs a base relocation (see [`CodeBuilder::absolute_words`]).
+    pub fn abs32(&mut self, address: u32) {
+        self.absolute_words.push(self.code.len());
+        self.dword(address);
+    }
+
+    /// [`CodeBuilder::patch_imm32`] for a placeholder that receives an absolute address of
+    /// the image: the word is remembered like one written with [`CodeBuilder::abs32`].
+    pub fn patch_abs32(&mut self, offset: usize, address: u32) {
+        self.patch_imm32(offset, address);
+        self.absolute_words.push(offset);
+    }
+
+    /// Offsets into the code, in ascending order, of the words written with
+    /// [`CodeBuilder::abs32`] and [`CodeBuilder::patch_abs32`].
+    pub fn absolute_words(&self) -> Vec<usize> {
+        let mut offsets = self.absolute_words.clone();
+        offsets.sort_unstable();
+        offsets
     }
 
     // ---- Alignment ----
@@ -414,6 +443,27 @@ mod tests {
         cb.patch_imm32(fixup, 0xDEADBEEF);
         let code = cb.finish();
         assert_eq!(code, vec![0xB8, 0xEF, 0xBE, 0xAD, 0xDE]);
+    }
+
+    #[test]
+    fn absolute_words_are_remembered_wherever_they_are_written() {
+        let mut cb = CodeBuilder::new(0x1000);
+        let late = cb.mov_imm32_placeholder(0xBB); // mov ebx, <patched below>
+        cb.byte(0xBE); // mov esi, 0x403000
+        cb.abs32(0x0040_3000);
+        cb.byte(0xB8); // mov eax, 5381: a number, not an address
+        cb.dword(5381);
+        let number = cb.mov_imm32_placeholder(0xB9); // mov ecx, <a number>
+        cb.patch_imm32(number, 10);
+        cb.patch_abs32(late, 0x0040_4000);
+        assert_eq!(cb.absolute_words(), [1, 6], "in ascending order");
+        assert_eq!(
+            cb.finish(),
+            [
+                0xBB, 0x00, 0x40, 0x40, 0x00, 0xBE, 0x00, 0x30, 0x40, 0x00, 0xB8, 0x05, 0x15, 0x00,
+                0x00, 0xB9, 0x0A, 0x00, 0x00, 0x00
+            ]
+        );
     }
 
     #[test]
