@@ -395,8 +395,52 @@ fn patch_persistent_addr(
     Ok(())
 }
 
+/// Why a rewritten image has to stay at its preferred base: what
+/// [`relocations_survive_the_rewrite`] found, in the words the user is told it in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pinned {
+    /// Hooks are applied.
+    Hooks,
+    /// The inline heap sanitiser is written into the image.
+    HeapSanitiser,
+    /// A 32-bit image: the code the rewrite adds addresses its data absolutely.
+    AbsoluteCode,
+    /// The base relocation at this address lies in instructions the rewrite moves.
+    RelocationMoved(u64),
+    /// The header of the added section only fits in the place of the header of `.reloc`.
+    NoHeaderRoom,
+}
+
+impl std::fmt::Display for Pinned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Pinned::Hooks => f.write_str(
+                "hooks are applied, and a hook trampoline or a shellcode blob may hold an \
+                 absolute address",
+            ),
+            Pinned::HeapSanitiser => f.write_str(
+                "--heap-san writes allocator wrappers into the image, which may hold absolute \
+                 addresses",
+            ),
+            Pinned::AbsoluteCode => f.write_str(
+                "the code added to a 32-bit image reaches the coverage data through absolute \
+                 addresses",
+            ),
+            Pinned::RelocationMoved(va) => write!(
+                f,
+                "the base relocation at 0x{va:x} lies in an instruction that the rewrite moves \
+                 into a trampoline"
+            ),
+            Pinned::NoHeaderRoom => f.write_str(
+                "the header area has room for the header of .trcov only in the place of the \
+                 header of .reloc",
+            ),
+        }
+    }
+}
+
 /// Can the rewritten image keep its base relocations, so the loader can still put it
-/// anywhere?
+/// anywhere? `Err` says why not.
 ///
 /// Nothing a 64-bit rewrite adds needs a fixup: the init code, the coverage trampolines and
 /// the persistent wrapper address the data area, their own strings and each other
@@ -404,11 +448,11 @@ fn patch_persistent_addr(
 /// spells "afl_shm_". Three things do need one, and each of them turns the dynamic base
 /// off:
 ///
+/// * hooks or the inline heap sanitiser, whose trampolines and shellcode blobs may hold an
+///   absolute address the patcher never sees;
 /// * a 32-bit image, whose trampolines load the coverage pointer and `prev_loc` by absolute
 ///   address — those words would have to be relocated, and the rewrite has no way yet to
 ///   add relocation entries of its own;
-/// * hooks or the inline heap sanitiser, whose trampolines and shellcode blobs may hold an
-///   absolute address the patcher never sees;
 /// * a base relocation inside a window the rewrite patches: the loader would fix up bytes
 ///   that are now a `JMP rel32`, and the copy of those instructions in the trampoline would
 ///   keep the unrelocated address.
@@ -420,18 +464,70 @@ fn relocations_survive_the_rewrite(
     trampolines: &[(&BasicBlock, crate::trampoline::Trampoline)],
     persistent_addr: Option<u64>,
     persistent_displaced_len: usize,
-) -> bool {
-    if !ctx.is_64bit || !resolved_hooks.is_empty() || opts.enable_heap_san {
-        return false;
+) -> std::result::Result<(), Pinned> {
+    if !resolved_hooks.is_empty() {
+        return Err(Pinned::Hooks);
+    }
+    if opts.enable_heap_san {
+        return Err(Pinned::HeapSanitiser);
+    }
+    if !ctx.is_64bit {
+        return Err(Pinned::AbsoluteCode);
     }
     let moved: Vec<(u64, u64)> = trampolines
         .iter()
         .map(|(block, _)| (block.va, block.va + block.displaced_len as u64))
         .chain(persistent_addr.map(|va| (va, va.saturating_add(persistent_displaced_len as u64))))
         .collect();
-    !crate::pe::base_relocation_targets(data, ctx)
-        .iter()
-        .any(|&va| moved.iter().any(|&(start, end)| va >= start && va < end))
+    match crate::pe::base_relocation_targets(data, ctx)
+        .into_iter()
+        .find(|&va| moved.iter().any(|&(start, end)| va >= start && va < end))
+    {
+        Some(va) => Err(Pinned::RelocationMoved(va)),
+        None => Ok(()),
+    }
+}
+
+/// `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE`: the loader may put the image anywhere.
+const DYNAMIC_BASE: u16 = 0x0040;
+
+/// File offset of the `DllCharacteristics` field of the optional header.
+fn dll_characteristics_offset(ctx: &PeContext) -> usize {
+    if ctx.is_64bit {
+        ctx.optional_header_offset as usize + 24 + 46
+    } else {
+        ctx.optional_header_offset as usize + 28 + 42
+    }
+}
+
+/// Does the image, as `data` holds it, say that it can be loaded somewhere else than at its
+/// preferred base: by the dynamic base flag, or by having base relocations?
+fn is_relocatable(data: &[u8], ctx: &PeContext) -> bool {
+    let flags = dll_characteristics_offset(ctx);
+    let dynamic_base = data
+        .get(flags..flags + 2)
+        .is_some_and(|b| u16::from_le_bytes([b[0], b[1]]) & DYNAMIC_BASE != 0);
+    dynamic_base || crate::pe::base_relocation_directory(data, ctx) != (0, 0)
+}
+
+/// Tell the user that the image they get is tied to one address, and why. Nothing else
+/// does: the output looks like the input, and the difference only shows when the loader
+/// wants to put the image somewhere else.
+fn warn_pinned(ctx: &PeContext, reason: Pinned) {
+    let base = ctx.image_base;
+    if ctx.is_dll {
+        tracing::warn!(
+            "the rewritten DLL only works at its preferred base 0x{base:x}: {reason}. Its base \
+             relocations are removed and the dynamic base (ASLR) is turned off. A process in \
+             which that address is already taken can no longer use the DLL: the loader \
+             refuses it, or moves it without relocating it"
+        );
+    } else {
+        tracing::warn!(
+            "the rewritten program is fixed to its preferred base 0x{base:x}: {reason}. Its \
+             base relocations are removed and the dynamic base (ASLR) is turned off"
+        );
+    }
 }
 
 /// Update PE headers: NumberOfSections, SizeOfImage, CheckSum, and optionally EntryPoint.
@@ -495,14 +591,10 @@ fn update_pe_headers(
     // See `relocations_survive_the_rewrite` for when that is not needed.
     if !keep_relocations {
         // Clear IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE.
-        let dll_chars_off = if ctx.is_64bit {
-            ctx.optional_header_offset as usize + 24 + 46
-        } else {
-            ctx.optional_header_offset as usize + 28 + 42
-        };
+        let dll_chars_off = dll_characteristics_offset(ctx);
         if dll_chars_off + 2 <= data.len() {
             let old = u16::from_le_bytes([data[dll_chars_off], data[dll_chars_off + 1]]);
-            ps.write_u16(dll_chars_off, old & !0x0040, "DllCharacteristics");
+            ps.write_u16(dll_chars_off, old & !DYNAMIC_BASE, "DllCharacteristics");
         }
 
         // Zero base relocation data directory entry.
@@ -1061,8 +1153,8 @@ fn patch_pe(
         persistent_addr,
     )?;
 
-    // Can the image keep its base relocations?
-    let mut keep_relocations = relocations_survive_the_rewrite(
+    // Can the image keep its base relocations? If not, `pinned` is the reason.
+    let mut pinned = relocations_survive_the_rewrite(
         ctx,
         opts,
         resolved_hooks,
@@ -1070,7 +1162,8 @@ fn patch_pe(
         &trampolines,
         persistent_addr,
         persistent_displaced_len,
-    );
+    )
+    .err();
 
     // Check we have room for a new section header.
     // The section header table follows the optional header. We need 40 bytes.
@@ -1084,21 +1177,17 @@ fn patch_pe(
         // Keeping `.reloc` may be what leaves the table full. Relocations the loader
         // cannot reach are worse than none, so in that case the image gives up its
         // dynamic base instead of its header.
-        if keep_relocations {
+        if pinned.is_none() {
             let kept = crate::pe::strippable_header_count(ctx, &data, true);
             let end_after = ctx.section_table_offset as usize
                 + current_section_count.saturating_sub(kept) * SECTION_HEADER_SIZE;
             if end_after + SECTION_HEADER_SIZE > headers_end {
-                tracing::warn!(
-                    "the header area has room for .trcov only without .reloc: the output \
-                     cannot be relocated"
-                );
-                keep_relocations = false;
+                pinned = Some(Pinned::NoHeaderRoom);
             }
         }
         // Auto-strip expendable section headers to make room.
         let stripped =
-            crate::pe::strip_expendable_section_headers(ctx, &mut data, keep_relocations);
+            crate::pe::strip_expendable_section_headers(ctx, &mut data, pinned.is_none());
         if stripped > 0 {
             tracing::info!(
                 "stripped {stripped} expendable section headers to make room for .trcov"
@@ -1192,7 +1281,9 @@ fn patch_pe(
 
     data[header_offset..header_offset + SECTION_HEADER_SIZE].copy_from_slice(&hdr);
 
-    // Update PE headers.
+    // Update PE headers. An image that could be loaded anywhere and no longer can is worth
+    // a warning; one that was tied to its base before loses nothing.
+    let loses_its_relocations = pinned.filter(|_| is_relocatable(&data, ctx));
     update_pe_headers(
         &mut data,
         ctx,
@@ -1202,12 +1293,16 @@ fn patch_pe(
         need_init_code,
         &init_code,
         current_section_count,
-        keep_relocations,
+        pinned.is_none(),
     )?;
 
     // Put the new function table in place and point the exception directory at it.
     if let Some(unwind) = &unwind {
         unwind.install(&mut data, ctx, new_section_va, new_section_raw_offset)?;
+    }
+
+    if let Some(reason) = loses_its_relocations {
+        warn_pinned(ctx, reason);
     }
 
     let segment_size = section_raw_size;
