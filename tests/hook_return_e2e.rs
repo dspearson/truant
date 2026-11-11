@@ -323,6 +323,53 @@ fn the_entry_trampoline_preserves_the_arguments() {
     }
 }
 
+/// The entry point of an ELF program is not called: `[rsp]` is `argc` there, not a return
+/// address, and `_start` never returns. A return hook on it replaced `argc` with a stub
+/// address (a sweep over every function of `ls` and `sort` found it: `ls` crashed, `sort`
+/// waited for input). It is refused now; a `pre` hook at the same place is fine.
+#[test]
+fn a_return_hook_at_the_entry_point_is_refused() {
+    let td = test_dir();
+    let input = compile_bin_flags(td.path(), "ret_entry", PROGRAM, &["-O0", "-pthread"]);
+    let output = bin_path(td.path(), "ret_entry_out");
+    let entry = find_symbol_va(&input, "_start").unwrap();
+
+    for target in ["_start".to_string(), format!("{entry:#x}")] {
+        let hooks = write_hooks(
+            td.path(),
+            "ret_entry",
+            &hook_toml(&target, "", ADD_1000_SYSV),
+        );
+        for no_coverage in [false, true] {
+            let mut config = coverage_config(&input, &output);
+            config.hooks = Some(hooks.clone());
+            config.no_coverage = no_coverage;
+            let err = format!(
+                "{:#}",
+                truant::rewrite(&config).expect_err("a return hook on _start must be refused")
+            );
+            assert!(
+                err.contains("entry point") && err.contains("return hook"),
+                "{target}: {err}"
+            );
+            assert!(
+                !output.exists(),
+                "{target}: a refused rewrite left an output"
+            );
+        }
+    }
+
+    // A pre hook there runs before the first instruction of the program.
+    let hooks = write_hooks(
+        td.path(),
+        "pre_entry",
+        "[[hook]]\ntarget = \"_start\"\nmode = \"pre\"\nshellcode = [0xC3]\n",
+    );
+    let result = rewrite_no_cov(&input, &output, &hooks);
+    assert_eq!(result.hooks_applied, 1);
+    assert_eq!(stdout_of(&output, &["rec", "3"]), "rec=3");
+}
+
 // ---------------------------------------------------------------------------
 // Windows x64 and x86 under wine
 // ---------------------------------------------------------------------------

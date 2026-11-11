@@ -15,7 +15,8 @@
 //!
 //! The hook sweep found that a return hook breaks a recursive function on AArch64 (one saved
 //! return address per hook, where the x86 trampolines keep one per activation). That is not
-//! fixed: the rewrite refuses the case it can see, and the sweep expects the refusal.
+//! fixed: the rewrite refuses the case it can see, and the sweep expects the refusal. A
+//! return hook on `_start` is refused as well: nothing calls the entry point.
 #![cfg(feature = "aarch64")]
 
 mod aarch64_common;
@@ -66,6 +67,15 @@ fn with_hook(
     )
     .unwrap();
     rewrite_bytes(program, |c| c.hooks = Some(spec.to_path_buf()))
+}
+
+/// A return hook at the entry point is refused on every architecture: nothing calls the
+/// entry point, and it never returns.
+fn assert_refused_at_entry(result: Result<(truant::RewriteResult, Vec<u8>), String>, what: &str) {
+    let message = result
+        .err()
+        .unwrap_or_else(|| panic!("{what}: a return hook at the entry point was accepted"));
+    assert!(message.contains("entry point"), "{what}: {message}");
 }
 
 /// A return hook on a function that calls itself is refused (see the top of this file).
@@ -269,8 +279,12 @@ fn a_hook_on_any_function_changes_nothing() {
             for mode in ["pre", "post", "return"] {
                 let what = format!("{level}: {mode} hook on {name} ({address:#x})");
                 let rewritten = with_hook(program, &spec, address, mode);
-                if name == RECURSIVE && mode == "return" {
-                    assert_refused_as_recursive(rewritten, &what);
+                if mode == "return" && (name == RECURSIVE || name == "_start") {
+                    if name == RECURSIVE {
+                        assert_refused_as_recursive(rewritten, &what);
+                    } else {
+                        assert_refused_at_entry(rewritten, &what);
+                    }
                     refused += 1;
                     continue;
                 }
@@ -280,19 +294,17 @@ fn a_hook_on_any_function_changes_nothing() {
                 let (outcome, steps) = run_by_hand(&out);
                 assert_eq!(outcome, Outcome::Exited(STATUS), "{what}");
                 // Every function of the program is called, so the handler ran: the run is
-                // longer than the one without the hook. (`_start` never returns.)
-                if !(name == "_start" && mode == "return") {
-                    assert!(
-                        steps > plain_steps,
-                        "{what}: {steps} instructions with the hook, {plain_steps} without"
-                    );
-                }
+                // longer than the one without the hook.
+                assert!(
+                    steps > plain_steps,
+                    "{what}: {steps} instructions with the hook, {plain_steps} without"
+                );
                 runs += 1;
             }
         }
     }
-    assert!(runs >= PROGRAMS.len() * 12 * 3, "only {runs} hooked runs");
-    assert_eq!(refused, PROGRAMS.len(), "one refusal for each program");
+    assert!(runs >= PROGRAMS.len() * 11 * 3, "only {runs} hooked runs");
+    assert_eq!(refused, 2 * PROGRAMS.len(), "two refusals for each program");
 }
 
 /// The same checks on the real thing, where there is one.
@@ -346,8 +358,9 @@ fn the_programs_run_natively_before_and_after_a_rewrite() {
             for mode in ["pre", "post", "return"] {
                 let what = format!("{level}: {mode} hook on {name} ({address:#x})");
                 let rewritten = with_hook(program, &spec, address, mode);
-                if name == RECURSIVE && mode == "return" {
-                    assert_refused_as_recursive(rewritten, &what);
+                if mode == "return" && (name == RECURSIVE || name == "_start") {
+                    // Refused; the sweep in the interpreter checks the messages.
+                    assert!(rewritten.is_err(), "{what}");
                     continue;
                 }
                 let (_, out) = rewritten.unwrap_or_else(|e| panic!("{what}: {e}"));

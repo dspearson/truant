@@ -235,6 +235,26 @@ pub fn check_aarch64_return_hooks(
     Ok(())
 }
 
+/// Refuse a return hook at the entry point of an ELF file.
+///
+/// The entry point is jumped to by the kernel or the dynamic loader, not called: where a
+/// function has its return address the stack holds `argc`, and the entry code never
+/// returns. The hook could never run, and on x86 its entry trampoline replaced `argc` with
+/// the address of a stub (`ls` then crashed, and `sort` waited for input that never came).
+pub fn check_return_hook_at_elf_entry(hooks: &[ResolvedHook], entry: u64) -> Result<()> {
+    if hooks
+        .iter()
+        .any(|h| h.mode == HookMode::Return && h.target_va == entry)
+    {
+        bail!(
+            "a return hook at the entry point (0x{entry:x}) cannot be used: the entry point is \
+             not called, so it has no return address and never returns. Use a `pre` hook there, \
+             or put the return hook on `main`"
+        );
+    }
+    Ok(())
+}
+
 /// Where a direct branch at `pc` goes: `b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`.
 fn aarch64_direct_branch_target(word: u32, pc: u64) -> Option<u64> {
     let scaled = |field: u32, bits: u32| {
@@ -271,6 +291,19 @@ mod tests {
     // Encodings from llvm-mc.
     const A64_NOP: u32 = 0xD503_201F;
     const A64_RET: u32 = 0xD65F_03C0;
+
+    #[test]
+    fn return_hook_at_the_elf_entry_point_is_refused() {
+        let err = check_return_hook_at_elf_entry(&[hook(0x2000, 5), return_hook(0x1000)], 0x1000)
+            .expect_err("a return hook at the entry point");
+        assert!(
+            format!("{err:#}").contains("entry point (0x1000)"),
+            "{err:#}"
+        );
+        // Any other mode there, and a return hook anywhere else, are fine.
+        check_return_hook_at_elf_entry(&[hook(0x1000, 5), return_hook(0x2000)], 0x1000).unwrap();
+        check_return_hook_at_elf_entry(&[], 0x1000).unwrap();
+    }
 
     #[test]
     fn aarch64_direct_branch_targets() {

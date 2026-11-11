@@ -171,7 +171,8 @@ returned before it is entered again: a function that calls itself is refused wit
 recursion through another function, or two threads inside the function at the same time, are not
 detected and send a return to the wrong place. Because the return address is replaced while the
 function runs, a C++ exception or `longjmp` that leaves the function through a return hook cannot
-unwind past it.
+unwind past it. A return hook at the entry point of an ELF file is refused: the entry point is not
+called and never returns (hook `main` instead).
 
 ## Hook specification format
 

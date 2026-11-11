@@ -855,6 +855,10 @@ fn rewrite_impl(
     )
     .map_err(|e| TruantError::InvalidConfig(format!("{e:#}")))?
     .blocks;
+    if binary_format == BinaryFormat::Elf {
+        plan::check_return_hook_at_elf_entry(&resolved_hooks, ctx.entry_point())
+            .map_err(|e| TruantError::InvalidConfig(format!("{e:#}")))?;
+    }
     if matches!(ctx.architecture(), CpuArchitecture::AArch64) {
         let start = ctx.text_section_offset() as usize;
         let text = start
