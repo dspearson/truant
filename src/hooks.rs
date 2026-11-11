@@ -977,8 +977,8 @@ fn build_symbol_map_macho(data: &[u8]) -> Result<std::collections::HashMap<Strin
 /// Resolve hook definitions for PE binaries.
 ///
 /// Scans PE export directory and import table for symbol name lookups.
-/// For imports, locates the IAT thunk stub (`jmp [rip+disp32]`) in .text
-/// and hooks that stub — analogous to ELF PLT hooks.
+/// For imports, locates the IAT thunk stub in .text (`jmp [rip+disp32]` in a 64-bit
+/// image, `jmp [abs32]` in a 32-bit one) and hooks that stub — analogous to ELF PLT hooks.
 /// Rejects duplicate targets (same VA).
 pub fn resolve_hooks_pe(
     config: &HookConfig,
@@ -1009,6 +1009,17 @@ impl HookResolver for PeResolver<'_> {
             Ok(va)
         } else if let Some(&va) = self.import_thunk_map.get(name) {
             Ok(va)
+        } else if let Some(import) = self.ctx.imports.iter().find(|imp| imp.name == name) {
+            // The counterpart of an ELF binary built with -fno-plt.
+            bail!(
+                "hook[{}]: '{}' is imported from {}, but the program has no stub of its own for \
+                 it (its calls go through the import address table directly, as code that \
+                 declares the function __declspec(dllimport) does), so there is no code here to \
+                 hook; use the address of a caller instead",
+                index,
+                name,
+                import.dll,
+            )
         } else {
             bail!(
                 "hook[{}]: symbol '{}' not found in PE exports or imports",
@@ -1053,10 +1064,10 @@ impl HookResolver for PeResolver<'_> {
 
 /// Build a map from import function names to their IAT thunk VAs.
 ///
-/// For each PE import, scans .text for a `jmp [rip+disp32]` (FF 25) thunk
-/// that references the import's IAT slot. This is the PE analogue of an ELF
-/// PLT stub. Multiple imports with the same name (from different DLLs) will
-/// use the first thunk found.
+/// For each PE import, scans .text for the thunk (`FF 25`: `jmp [rip+disp32]`, or
+/// `jmp [abs32]` in a 32-bit image) that references the import's IAT slot. This is the
+/// PE analogue of an ELF PLT stub. Multiple imports with the same name (from different
+/// DLLs) will use the first thunk found.
 fn build_import_thunk_map(
     data: &[u8],
     ctx: &crate::pe::PeContext,

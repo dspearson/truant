@@ -715,9 +715,13 @@ fn coff_symbol_name(data: &[u8], sym_offset: usize, string_table: Option<usize>)
 ///
 /// PE binaries compiled with MSVC/MinGW emit 6-byte thunks for each import:
 /// ```text
-/// FF 25 xx xx xx xx    ; jmp [rip + disp32]
+/// FF 25 xx xx xx xx    ; 64-bit: jmp [rip + disp32]
+/// FF 25 xx xx xx xx    ; 32-bit: jmp [abs32]
 /// ```
-/// where rip+disp32 points to the IAT slot (image_base + iat_rva).
+/// The two opcode bytes are the same, but the operand is not: 64-bit code addresses the IAT
+/// slot (image_base + iat_rva) relative to the end of the instruction, 32-bit code by its
+/// absolute address. (Reading the 32-bit operand as a displacement found no thunk in any
+/// 32-bit image, so no import of one could be hooked by name.)
 ///
 /// Returns the VA of the thunk if found.
 pub fn find_iat_thunk(data: &[u8], ctx: &PeContext, iat_rva: u64) -> Option<u64> {
@@ -731,21 +735,26 @@ pub fn find_iat_thunk(data: &[u8], ctx: &PeContext, iat_rva: u64) -> Option<u64>
 
     let iat_va = ctx.image_base + iat_rva;
 
-    // Scan .text for FF 25 xx xx xx xx (JMP [rip + disp32]).
+    // Scan .text for FF 25 xx xx xx xx.
     let text_bytes = &data[text_start..text_end];
     for i in 0..text_bytes.len().saturating_sub(5) {
         if text_bytes[i] == 0xFF && text_bytes[i + 1] == 0x25 {
-            // Decode disp32 (little-endian, signed).
-            let disp = i32::from_le_bytes([
+            // Decode the operand (little-endian).
+            let operand = [
                 text_bytes[i + 2],
                 text_bytes[i + 3],
                 text_bytes[i + 4],
                 text_bytes[i + 5],
-            ]);
-            // RIP value after this 6-byte instruction.
+            ];
             let instr_va = text.va + i as u64;
-            let rip_after = instr_va + 6;
-            let target_va = (rip_after as i64 + disp as i64) as u64;
+            let target_va = if ctx.is_64bit {
+                // A signed displacement from the RIP value after this 6-byte instruction.
+                let rip_after = instr_va + 6;
+                (rip_after as i64 + i32::from_le_bytes(operand) as i64) as u64
+            } else {
+                // The address itself.
+                u64::from(u32::from_le_bytes(operand))
+            };
 
             if target_va == iat_va {
                 return Some(instr_va);
@@ -1423,6 +1432,50 @@ mod tests {
 
         let result = find_iat_thunk(&data, &ctx, iat_rva_target);
         assert_eq!(result, Some(thunk2_va));
+    }
+
+    /// The thunk of a 32-bit image holds the address of the IAT slot itself.
+    #[test]
+    fn test_find_iat_thunk_32_bit_operand_is_an_address() {
+        let image_base = 0x40_0000u64;
+        let text_va = image_base + 0x1000;
+        let mut ctx = make_test_ctx(text_va, 0x400, 0x100, image_base);
+        ctx.is_64bit = false;
+        let iat_rva = 0x6120u64;
+
+        // jmp dword ptr [0x406120], 0x30 bytes into the text.
+        let mut data = vec![0xCC; 0x500];
+        data[0x430] = 0xFF;
+        data[0x431] = 0x25;
+        data[0x432..0x436].copy_from_slice(&((image_base + iat_rva) as u32).to_le_bytes());
+        assert_eq!(find_iat_thunk(&data, &ctx, iat_rva), Some(text_va + 0x30));
+        // The thunk of another slot is not this one.
+        assert_eq!(find_iat_thunk(&data, &ctx, iat_rva + 4), None);
+
+        // In a 64-bit image the same bytes are a displacement and lead somewhere else.
+        ctx.is_64bit = true;
+        assert_eq!(find_iat_thunk(&data, &ctx, iat_rva), None);
+    }
+
+    /// And the other way round: the displacement of a 64-bit thunk is not an address.
+    #[test]
+    fn test_find_iat_thunk_64_bit_operand_is_a_displacement() {
+        let image_base = 0x40_0000u64;
+        let text_va = image_base + 0x1000;
+        let mut ctx = make_test_ctx(text_va, 0x400, 0x100, image_base);
+        let iat_rva = 0x6120u64;
+
+        // jmp qword ptr [rip + d], 0x10 bytes into the text, with d chosen to reach the slot.
+        let thunk_va = text_va + 0x10;
+        let disp = (image_base + iat_rva) as i64 - (thunk_va as i64 + 6);
+        let mut data = vec![0xCC; 0x500];
+        data[0x410] = 0xFF;
+        data[0x411] = 0x25;
+        data[0x412..0x416].copy_from_slice(&(disp as i32).to_le_bytes());
+        assert_eq!(find_iat_thunk(&data, &ctx, iat_rva), Some(thunk_va));
+
+        ctx.is_64bit = false;
+        assert_eq!(find_iat_thunk(&data, &ctx, iat_rva), None);
     }
 
     #[test]
