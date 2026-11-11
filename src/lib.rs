@@ -1109,6 +1109,21 @@ fn persistent_window(
                 .as_any()
                 .downcast_ref::<PeBinaryContext>()
                 .ok_or_else(|| anyhow::anyhow!("expected a PE context"))?;
+            // The persistent wrappers for PE files are known not to work properly (the tests
+            // that show it are on the branch wip/pe-persistent). The 32-bit one fails every
+            // time the program reaches the function, so there is nothing to be had from it.
+            if !pe_ctx.inner().is_64bit {
+                anyhow::bail!(
+                    "persistent mode is not available for 32-bit PE files: the wrapper that \
+                     would be generated does not work (the rewritten program fails as soon as \
+                     it reaches the function). Rewrite without --persistent-addr"
+                );
+            }
+            tracing::warn!(
+                "persistent mode for 64-bit PE files is unreliable: the rewritten program \
+                 fails when no fuzzer drives it, and the function does not get its original \
+                 arguments in every iteration (see the README, Known limitations)"
+            );
             pe_disasm::extract_displaced_bytes_pe(data, pe_ctx.inner(), addr, min)?.1
         }
         BinaryFormat::MachO => {

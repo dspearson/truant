@@ -322,11 +322,17 @@ on a PE file.
 | Runtime toggle | x | x | x | x |
 | Library handler hooks | x | x | x | x |
 | Coverage instrumentation | x | x | x | x |
-| Persistent mode | x | x | x | x |
+| Persistent mode | x | x | (x) | - |
 | Heap sanitiser | x | x | x | x |
 | Sidecar sanitiser | x | x | - | - |
 | Forkserver | x | x | - | - |
 | AArch64 | x | x | - | - |
+
+Persistent mode on Windows: `--persistent-addr` is refused for a 32-bit PE file, because the
+wrapper that would be generated for it does not work. For a 64-bit PE file the wrapper is
+generated and truant warns: the rewritten program fails when no fuzzer drives it, and the function
+does not get its original arguments in every iteration, so only a function that takes no arguments
+is safe to use.
 
 ### ELF binary types tested
 

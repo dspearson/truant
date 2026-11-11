@@ -1,0 +1,96 @@
+//! Options that a PE rewrite refuses, or accepts only with a warning.
+//!
+//! The tests need MinGW to build their inputs and skip without it; nothing is run.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use truant::{RewriteConfig, rewrite};
+
+const SRC: &str = r#"
+#include <stdio.h>
+__declspec(dllexport) int fuzz_one(int n) {
+    int total = 0;
+    for (int i = 0; i < n; i++) total += (i % 3 == 0) ? i : 1;
+    return total;
+}
+int main(int argc, char **argv) {
+    (void)argv;
+    printf("%d\n", fuzz_one(argc + 20));
+    return 0;
+}
+"#;
+
+/// Build the program for `bits` and return it with the address of `fuzz_one`.
+fn build(dir: &Path, bits: u32) -> Option<(PathBuf, u64)> {
+    let have = if bits == 32 {
+        common::mingw32_available()
+    } else {
+        common::mingw_available()
+    };
+    if !have {
+        eprintln!("SKIP: no MinGW compiler for {bits}-bit Windows");
+        return None;
+    }
+    let exe = common::compile_pe_with(dir, &format!("persist{bits}"), SRC, bits, &["-O1"])
+        .expect("MinGW compile failed");
+    let data = std::fs::read(&exe).unwrap();
+    let pe = goblin::pe::PE::parse(&data).expect("the program parses");
+    let export = pe
+        .exports
+        .iter()
+        .find(|e| e.name == Some("fuzz_one"))
+        .expect("the program exports fuzz_one");
+    Some((exe, pe.image_base as u64 + export.rva as u64))
+}
+
+fn persistent_config(input: &Path, output: &Path, addr: u64, dry_run: bool) -> RewriteConfig {
+    RewriteConfig {
+        persistent_addr: Some(addr),
+        persistent_count: 100,
+        dry_run,
+        ..common::coverage_config(input, output)
+    }
+}
+
+/// The persistent wrapper generated for a 32-bit PE file does not work: the rewritten program
+/// fails every time it reaches the function. Until the wrapper is rewritten the option is
+/// refused, with the reason, instead of producing such a program.
+#[test]
+fn persistent_mode_is_refused_for_a_32_bit_pe_file() {
+    let td = common::test_dir();
+    let Some((exe, fuzz_one)) = build(td.path(), 32) else {
+        return;
+    };
+    let output = td.path().join("out.exe");
+    for dry_run in [false, true] {
+        let err = rewrite(&persistent_config(&exe, &output, fuzz_one, dry_run))
+            .expect_err("persistent mode on a 32-bit PE file must be refused");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("--persistent-addr") && message.contains("32-bit PE"),
+            "dry_run {dry_run}: {message}"
+        );
+        assert!(!output.exists(), "dry_run {dry_run}: an output was written");
+    }
+
+    // The same program is fine without the option.
+    rewrite(&common::coverage_config(&exe, &output)).expect("plain coverage rewrite");
+    assert!(output.exists());
+}
+
+/// A 64-bit PE file still gets its wrapper (it works for some targets when a fuzzer drives
+/// it); the rewrite warns. This pins that the refusal above is for 32-bit files only.
+#[test]
+fn persistent_mode_is_still_generated_for_a_64_bit_pe_file() {
+    let td = common::test_dir();
+    let Some((exe, fuzz_one)) = build(td.path(), 64) else {
+        return;
+    };
+    let output = td.path().join("out.exe");
+    let result = rewrite(&persistent_config(&exe, &output, fuzz_one, false))
+        .expect("persistent rewrite of a 64-bit PE file");
+    assert!(result.persistent_mode);
+    assert!(output.exists());
+}
