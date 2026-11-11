@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use anyhow::{Result, bail};
 
 use crate::disasm::{BasicBlock, CodeFacts};
-use crate::hooks::ResolvedHook;
+use crate::hooks::{HookMode, ResolvedHook};
 
 /// The code overwritten by the persistent-mode entry.
 #[derive(Debug, Clone, Copy)]
@@ -184,10 +184,165 @@ fn check_against_code(w: &Window, facts: &CodeFacts) -> Result<()> {
     Ok(())
 }
 
+/// Refuse the return hooks on AArch64 code that are certain to go wrong.
+///
+/// A return hook replaces the function's return address and has to remember the real one.
+/// The x86 trampolines keep a pool of slots for that, one per activation of the function.
+/// The AArch64 trampolines keep ONE per hook: when the function is entered again before it
+/// has returned, the second activation overwrites what the first one saved and the first
+/// return goes astray. (A clang-built recursive function with a return hook ended in a jump
+/// to a garbage address at every optimisation level.)
+///
+/// What can be seen in the code is refused here: a function that calls, or branches to, its
+/// own first instruction. Recursion through another function and two threads inside the
+/// function at the same time cannot be seen; the README says so.
+///
+/// `text` is the code that starts at `text_va`. `function_starts` are the known function
+/// entry points: the hooked function ends where the next one starts, and without a later
+/// start there is nothing to go by and the hook is let through.
+pub fn check_aarch64_return_hooks(
+    hooks: &[ResolvedHook],
+    text: &[u8],
+    text_va: u64,
+    function_starts: &[u64],
+) -> Result<()> {
+    let text_end = text_va.saturating_add(text.len() as u64);
+    for hook in hooks.iter().filter(|h| h.mode == HookMode::Return) {
+        let start = hook.target_va;
+        if start < text_va || start >= text_end {
+            continue;
+        }
+        let Some(next) = function_starts.iter().copied().filter(|&f| f > start).min() else {
+            continue;
+        };
+        let end = next.min(text_end);
+        let mut pc = start;
+        while pc + 4 <= end {
+            let at = (pc - text_va) as usize;
+            let word = u32::from_le_bytes([text[at], text[at + 1], text[at + 2], text[at + 3]]);
+            if aarch64_direct_branch_target(word, pc) == Some(start) {
+                bail!(
+                    "a return hook on 0x{start:x} cannot be used: the function calls itself or \
+                     branches back to its first instruction (at 0x{pc:x}). On AArch64 a return \
+                     hook remembers one return address per hook, so the function must have \
+                     returned before it is entered again. Use a `pre` or `post` hook, or put the \
+                     return hook on a function that calls this one"
+                );
+            }
+            pc += 4;
+        }
+    }
+    Ok(())
+}
+
+/// Where a direct branch at `pc` goes: `b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`.
+fn aarch64_direct_branch_target(word: u32, pc: u64) -> Option<u64> {
+    let scaled = |field: u32, bits: u32| {
+        let shift = 64 - bits;
+        (((u64::from(field) << shift) as i64) >> shift) * 4
+    };
+    let offset = if word & 0x7C00_0000 == 0x1400_0000 {
+        scaled(word & 0x03FF_FFFF, 26)
+    } else if word & 0xFF00_0000 == 0x5400_0000 || word & 0x7E00_0000 == 0x3400_0000 {
+        scaled(word >> 5 & 0x7_FFFF, 19)
+    } else if word & 0x7E00_0000 == 0x3600_0000 {
+        scaled(word >> 5 & 0x3FFF, 14)
+    } else {
+        return None;
+    };
+    Some(pc.wrapping_add(offset as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hooks::{HookMode, HookSource};
+
+    fn a64(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn return_hook(target: u64) -> ResolvedHook {
+        let mut h = hook(target, 4);
+        h.mode = HookMode::Return;
+        h
+    }
+
+    // Encodings from llvm-mc.
+    const A64_NOP: u32 = 0xD503_201F;
+    const A64_RET: u32 = 0xD65F_03C0;
+
+    #[test]
+    fn aarch64_direct_branch_targets() {
+        let pc = 0x40_1000;
+        for (word, target, what) in [
+            (0x9400_0002u32, Some(pc + 8), "bl .+8"),
+            (0x97FF_FFFE, Some(pc - 8), "bl .-8"),
+            (0x1400_0004, Some(pc + 16), "b .+16"),
+            (0x17FF_FFFF, Some(pc - 4), "b .-4"),
+            (0x54FF_FFC1, Some(pc - 8), "b.ne .-8"),
+            (0xB400_0040, Some(pc + 8), "cbz x0, .+8"),
+            (0x35FF_FFE1, Some(pc - 4), "cbnz w1, .-4"),
+            (0x3600_0040, Some(pc + 8), "tbz w0, #0, .+8"),
+            (0xB7FF_FFC0, Some(pc - 8), "tbnz x0, #63, .-8"),
+            (A64_NOP, None, "nop"),
+            (A64_RET, None, "ret"),
+            (0xD63F_0200, None, "blr x16"),
+            (0x9100_0421, None, "add x1, x1, #1"),
+        ] {
+            assert_eq!(aarch64_direct_branch_target(word, pc), target, "{what}");
+        }
+    }
+
+    #[test]
+    fn aarch64_return_hook_on_a_function_that_enters_itself_is_refused() {
+        const TEXT: u64 = 0x40_1000;
+        // f at +0 (5 words) calls itself at +8; g at +0x14 calls f; h at +0x20 loops back
+        // to its own start with a conditional branch.
+        let text = a64(&[
+            0xA9BF_7BFD, // f:  stp x29, x30, [sp, #-16]!
+            A64_NOP,
+            0x97FF_FFFE, //     bl f
+            0xA8C1_7BFD, //     ldp x29, x30, [sp], #16
+            A64_RET,
+            A64_NOP,     // g:
+            0x97FF_FFFA, //     bl f
+            A64_RET,
+            0xF100_0400, // h:  subs x0, x0, #1
+            0x54FF_FFE1, //     b.ne h
+            A64_RET,
+            A64_NOP, // i:
+            A64_RET,
+        ]);
+        let starts = [TEXT, TEXT + 0x14, TEXT + 0x20, TEXT + 0x2C];
+
+        let err = check_aarch64_return_hooks(&[return_hook(TEXT)], &text, TEXT, &starts)
+            .expect_err("f calls itself");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("0x401000") && msg.contains("0x401008"),
+            "{msg}"
+        );
+        assert!(msg.contains("calls itself"), "{msg}");
+
+        let err = check_aarch64_return_hooks(&[return_hook(TEXT + 0x20)], &text, TEXT, &starts)
+            .expect_err("h branches to its own start");
+        assert!(format!("{err:#}").contains("0x401024"), "{err:#}");
+
+        // g only calls another function.
+        check_aarch64_return_hooks(&[return_hook(TEXT + 0x14)], &text, TEXT, &starts).unwrap();
+        // Other modes run the handler in place: nothing is remembered between activations.
+        let mut pre = return_hook(TEXT);
+        pre.mode = HookMode::Pre;
+        check_aarch64_return_hooks(&[pre], &text, TEXT, &starts).unwrap();
+        // The last function has no known end, and a target outside the text has no code to
+        // look at: both are let through.
+        check_aarch64_return_hooks(&[return_hook(TEXT + 0x2C)], &text, TEXT, &starts).unwrap();
+        check_aarch64_return_hooks(&[return_hook(TEXT)], &text, TEXT, &[]).unwrap();
+        check_aarch64_return_hooks(&[return_hook(0x50_0000)], &text, TEXT, &starts).unwrap();
+        // A function start past the end of the text bounds nothing beyond the text.
+        check_aarch64_return_hooks(&[return_hook(TEXT + 0x2C)], &text, TEXT, &[u64::MAX]).unwrap();
+    }
 
     fn hook(target: u64, len: usize) -> ResolvedHook {
         ResolvedHook {

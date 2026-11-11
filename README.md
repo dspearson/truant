@@ -164,10 +164,14 @@ void my_post_handler(uint64_t *regs) {
 | `return` | Call handler when the function returns (the return address is redirected at function entry). |
 
 Notes on `return` hooks: the `condition` is evaluated when the function is entered, where the
-arguments are still in their registers. Up to 32 activations of one hook can be in flight at the
-same time (recursion depth plus threads); a further activation runs without the hook. Because the
-return address on the stack is replaced while the function runs, a C++ exception or `longjmp` that
-leaves the function through a return hook cannot unwind past it.
+arguments are still in their registers. On x86 and x86-64 up to 32 activations of one hook can be
+in flight at the same time (recursion depth plus threads); a further activation runs without the
+hook. On AArch64 a return hook remembers a single return address, so the function must have
+returned before it is entered again: a function that calls itself is refused with an error, but
+recursion through another function, or two threads inside the function at the same time, are not
+detected and send a return to the wrong place. Because the return address is replaced while the
+function runs, a C++ exception or `longjmp` that leaves the function through a return hook cannot
+unwind past it.
 
 ## Hook specification format
 

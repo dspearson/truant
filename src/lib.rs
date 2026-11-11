@@ -855,6 +855,21 @@ fn rewrite_impl(
     )
     .map_err(|e| TruantError::InvalidConfig(format!("{e:#}")))?
     .blocks;
+    if matches!(ctx.architecture(), CpuArchitecture::AArch64) {
+        let start = ctx.text_section_offset() as usize;
+        let text = start
+            .checked_add(ctx.text_section_size() as usize)
+            .and_then(|end| data.get(start..end));
+        if let Some(text) = text {
+            plan::check_aarch64_return_hooks(
+                &resolved_hooks,
+                text,
+                ctx.text_section_va(),
+                ctx.func_symbols(),
+            )
+            .map_err(|e| TruantError::InvalidConfig(format!("{e:#}")))?;
+        }
+    }
 
     // A dry run stops here: the options, the hooks and the patch plan have been checked
     // like a real rewrite would check them, and nothing has been written.
