@@ -711,6 +711,64 @@ fn coff_symbol_name(data: &[u8], sym_offset: usize, string_table: Option<usize>)
     Some(&raw[..len])
 }
 
+/// The names the COFF symbol table gives to the address `va`: external and file-local
+/// symbols defined exactly there, in file order. Section symbols (`.text`) are left out. A
+/// stripped image has no symbol table and yields nothing, as does a table that does not
+/// lie inside the file.
+pub fn coff_symbol_names_at(data: &[u8], ctx: &PeContext, va: u64) -> Vec<String> {
+    let coff = ctx.coff_header_offset as usize;
+    let (Some(table), Some(count)) = (
+        coff.checked_add(8).and_then(|off| read_u32_at(data, off)),
+        coff.checked_add(12).and_then(|off| read_u32_at(data, off)),
+    ) else {
+        return Vec::new();
+    };
+    if table == 0 {
+        return Vec::new();
+    }
+    let string_table = coff_string_table_offset(data, coff);
+
+    let mut names = Vec::new();
+    let mut index = 0u32;
+    while index < count {
+        let Some(record) = (index as usize)
+            .checked_mul(COFF_SYMBOL_SIZE)
+            .and_then(|off| off.checked_add(table as usize))
+        else {
+            break;
+        };
+        let Some(fields) = record
+            .checked_add(COFF_SYMBOL_SIZE)
+            .and_then(|end| data.get(record..end))
+        else {
+            break;
+        };
+        let value = u32::from_le_bytes([fields[8], fields[9], fields[10], fields[11]]);
+        let section_number = u16::from_le_bytes([fields[12], fields[13]]);
+        let storage_class = fields[16];
+        let aux_records = fields[17];
+
+        // `Value` counts from the start of the symbol's own section (numbered from 1).
+        let symbol_va = (section_number as usize)
+            .checked_sub(1)
+            .and_then(|i| ctx.sections.get(i))
+            .and_then(|section| section.virtual_address.checked_add(u64::from(value)));
+        if symbol_va == Some(va)
+            && matches!(
+                storage_class,
+                COFF_SYM_CLASS_EXTERNAL | COFF_SYM_CLASS_STATIC
+            )
+            && let Some(name) = coff_symbol_name(data, record, string_table)
+            && !name.is_empty()
+            && !name.starts_with(b".")
+        {
+            names.push(String::from_utf8_lossy(name).into_owned());
+        }
+        index = index.saturating_add(1 + u32::from(aux_records));
+    }
+    names
+}
+
 /// Find an IAT thunk stub in .text for the given IAT entry RVA.
 ///
 /// PE binaries compiled with MSVC/MinGW emit 6-byte thunks for each import:
@@ -1364,6 +1422,35 @@ mod tests {
         // And a count whose byte length overflows a usize offset.
         data[0x40 + 12..0x40 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse_coff_text_data_ranges(&data, 0x40, &text, &sections).is_empty());
+    }
+
+    #[test]
+    fn the_names_of_an_address_come_from_the_coff_symbols() {
+        let image_base = 0x40_0000u64;
+        let text_va = image_base + 0x1000;
+        let mut ctx = make_test_ctx(text_va, 0x400, 0x100, image_base);
+        ctx.coff_header_offset = 0x40;
+        let mut data = coff_blob(&[
+            // The section symbol, two names for one function, a neighbour, a symbol that is
+            // not in any section (absolute), and a label.
+            coff_symbol(".text", 0x20, 1, 0x00, COFF_SYM_CLASS_STATIC),
+            coff_symbol("_puts", 0x20, 1, 0x20, COFF_SYM_CLASS_EXTERNAL),
+            coff_symbol("_alias", 0x20, 1, 0x20, COFF_SYM_CLASS_STATIC),
+            coff_symbol("_other", 0x28, 1, 0x20, COFF_SYM_CLASS_EXTERNAL),
+            coff_symbol("_abs", 0x20, 0xFFFF, 0x00, COFF_SYM_CLASS_EXTERNAL),
+            coff_symbol("L1", 0x20, 1, 0x00, 6),
+        ]);
+        let at = |data: &[u8], offset: u64| coff_symbol_names_at(data, &ctx, text_va + offset);
+        assert_eq!(at(&data, 0x20), ["_puts", "_alias"]);
+        assert_eq!(at(&data, 0x28), ["_other"]);
+        assert!(at(&data, 0x24).is_empty());
+
+        // A count that runs past the end of the file is read as far as the file goes.
+        data[0x40 + 12..0x40 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(at(&data, 0x28), ["_other"]);
+        // No symbol table, or no file to speak of: no names, and nothing read out of bounds.
+        assert!(at(&[0u8; 0x60], 0x20).is_empty());
+        assert!(at(&[], 0x20).is_empty());
     }
 
     #[test]

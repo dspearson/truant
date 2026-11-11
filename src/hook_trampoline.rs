@@ -2700,12 +2700,15 @@ fn generate_pe32_hook_trampoline(
             shellcode_va,
             toggle_va,
         ),
+        // Through this dispatch the replaced function is taken to be cdecl. The PE patcher
+        // calls the generator itself, with what the function really removes.
         HookMode::Replace => generate_pe32_replace_hook_trampoline(
             trampoline_va,
             hook,
             hook_data_va,
             shellcode_va,
             toggle_va,
+            0,
         ),
         HookMode::Return => anyhow::bail!(
             "Return mode hooks must use generate_return_hook_trampolines() (hook at 0x{:x})",
@@ -2872,14 +2875,23 @@ fn generate_pe32_post_hook_trampoline(
 /// Generate a PE32 replace-hook trampoline.
 ///
 /// The handler receives (RegContext*, original_func_ptr) via cdecl.
-/// After the handler returns, we restore registers and RET to caller.
+/// After the handler returns, we restore registers and return to the caller.
 /// An original-function stub is appended for the handler to call.
-fn generate_pe32_replace_hook_trampoline(
+///
+/// The trampoline returns in the place of the replaced function, so it has to leave the
+/// stack as that function would have. `callee_pop` is the number of bytes of arguments
+/// the function removes when it returns: 0 for a cdecl function (`ret`), the operand of
+/// its `ret N` for a stdcall or fastcall one. With a plain `ret` in place of a `ret 12`
+/// every call left 12 bytes on the caller's stack. The PE patcher reads the number from
+/// the function (`crate::pe_disasm::callee_pop_bytes`); [`generate_hook_trampoline`] has
+/// no image to read and passes 0.
+pub fn generate_pe32_replace_hook_trampoline(
     trampoline_va: u64,
     hook: &ResolvedHook,
     hook_data_va: u64,
     shellcode_va: Option<u64>,
     toggle_va: Option<u64>,
+    callee_pop: u16,
 ) -> Result<Trampoline> {
     let return_va = hook.target_va + hook.displaced_len as u64;
     let mut code = Vec::with_capacity(256);
@@ -2911,8 +2923,13 @@ fn generate_pe32_replace_hook_trampoline(
     // 5. Restore registers
     emit_restore_regs_pe32(&mut code);
 
-    // 6. RET to caller
-    code.push(0xC3);
+    // 6. Return to the caller the way the replaced function does.
+    if callee_pop == 0 {
+        code.push(0xC3); // ret
+    } else {
+        code.push(0xC2); // ret imm16
+        code.extend_from_slice(&callee_pop.to_le_bytes());
+    }
 
     // === Fallback path (toggle/condition was false) ===
     let has_fallback = toggle_fixup.is_some() || cond_fixup.is_some();
@@ -5713,6 +5730,52 @@ mod tests {
             .enumerate()
             .any(|(i, w)| w[0] == 0xE9 && i + 5 <= tramp.code.len());
         assert!(has_jmp, "PE32 replace-hook should have JMP rel32 in stub");
+    }
+
+    /// A replace trampoline returns in the place of the replaced function: with `ret` for
+    /// a cdecl function, with `ret N` for one that removes N bytes of arguments itself.
+    #[test]
+    fn test_pe32_replace_hook_returns_the_way_the_function_does() {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+        const VA: u64 = 0x600000;
+        let hook = make_test_hook_pe32(HookMode::Replace);
+        for (callee_pop, toggle) in [(0u16, None), (12, None), (8, Some(0x580000u64))] {
+            let tramp = generate_pe32_replace_hook_trampoline(
+                VA,
+                &hook,
+                0x500000,
+                Some(0x500000),
+                toggle,
+                callee_pop,
+            )
+            .expect("replace trampoline");
+            // The handler's path ends with the restore (popad; add esp, 4; popfd) and the
+            // return. It comes before the path that a toggle can send the call down.
+            let restore = [0x61, 0x83, 0xC4, 0x04, 0x9D];
+            let at = tramp
+                .code
+                .windows(restore.len())
+                .position(|w| w == restore)
+                .expect("the registers are restored")
+                + restore.len();
+            let ret = Decoder::with_ip(32, &tramp.code[at..], VA + at as u64, DecoderOptions::NONE)
+                .decode();
+            assert_eq!(ret.mnemonic(), Mnemonic::Ret, "callee_pop {callee_pop}");
+            if callee_pop == 0 {
+                assert_eq!(ret.op_count(), 0, "a plain ret");
+            } else {
+                assert_eq!(ret.immediate16(), callee_pop);
+            }
+        }
+
+        // The dispatch that has no image to read builds the cdecl form.
+        let generic =
+            generate_hook_trampoline(VA, &hook, 0x500000, Some(0x500000), TargetAbi::Win32, None)
+                .expect("generic");
+        let cdecl =
+            generate_pe32_replace_hook_trampoline(VA, &hook, 0x500000, Some(0x500000), None, 0)
+                .expect("cdecl");
+        assert_eq!(generic.code, cdecl.code);
     }
 
     #[test]

@@ -948,14 +948,36 @@ fn patch_pe(
                     }
                 }
             } else {
-                match crate::hook_trampoline::generate_hook_trampoline(
-                    current_va,
-                    hook,
-                    hook_data_va,
-                    sc_va,
-                    hook_abi,
-                    toggle_va,
-                ) {
+                // A replace hook returns to the caller in the function's place. In a 32-bit
+                // image that means removing the arguments the function would have removed
+                // (`ret N`), which is read from the function here; the resolver has
+                // already refused a function for which it cannot be read.
+                let generated = if hook_abi == TargetAbi::Win32
+                    && hook.mode == crate::hooks::HookMode::Replace
+                {
+                    crate::pe_disasm::callee_pop_bytes(&data, ctx, hook.target_va).and_then(
+                        |callee_pop| {
+                            crate::hook_trampoline::generate_pe32_replace_hook_trampoline(
+                                current_va,
+                                hook,
+                                hook_data_va,
+                                sc_va,
+                                toggle_va,
+                                callee_pop,
+                            )
+                        },
+                    )
+                } else {
+                    crate::hook_trampoline::generate_hook_trampoline(
+                        current_va,
+                        hook,
+                        hook_data_va,
+                        sc_va,
+                        hook_abi,
+                        toggle_va,
+                    )
+                };
+                match generated {
                     Ok(tramp) => {
                         current_va += tramp.code.len() as u64;
                         current_va = align_up(current_va, 8);

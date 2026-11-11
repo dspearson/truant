@@ -512,6 +512,153 @@ pub fn extract_displaced_bytes_pe(
     Ok((displaced, total_len))
 }
 
+/// The most instructions [`callee_pop_bytes`] follows before it stops looking.
+const MAX_FOLLOWED_INSTRUCTIONS: usize = 100_000;
+
+/// How many bytes of arguments the 32-bit function at `va` takes off the stack when it
+/// returns: the operand of its `ret`. A cdecl function returns with a plain `ret` (0) and
+/// leaves the arguments to its caller; a stdcall or fastcall function removes its stack
+/// arguments itself (`ret 12`).
+///
+/// A replace hook returns to the caller in the function's place, so it has to return the
+/// same way: with a plain `ret` for a function that ends in `ret 12`, every call would
+/// leave the caller's stack pointer 12 bytes from where the caller expects it.
+///
+/// The number is read from the function itself. Its code is followed from `va` to every
+/// `ret` that can be reached without leaving through an indirect jump: across both sides
+/// of a conditional jump, past calls, and along direct jumps (a tail call leads into a
+/// function that has to return the same way, or the tail call would not be valid). All
+/// the returns that are found have to agree.
+///
+/// A function with no return of its own to read (an import thunk is a single indirect
+/// jump) is judged by its COFF symbol, whose name carries the calling convention
+/// ([`pop_bytes_of_name`]).
+///
+/// An error means that nothing in the image says how the function returns, or that what
+/// it says is not consistent: there is no default.
+///
+/// A call is stepped over as if it came back. Behind one that does not (a call of
+/// `abort`), the code that follows in the file is read as well, which can be the next
+/// function. Where that one returns differently, the answer is the "more than one way"
+/// error and not a wrong number. Only a function that never returns at all can get the
+/// number of its neighbour, and for such a function there is no right one.
+pub fn callee_pop_bytes(data: &[u8], ctx: &PeContext, va: u64) -> Result<u16> {
+    let mut pops: BTreeSet<u16> = BTreeSet::new();
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let mut work = vec![va];
+    while let Some(ip) = work.pop() {
+        if seen.len() >= MAX_FOLLOWED_INSTRUCTIONS {
+            break;
+        }
+        // Only code that the file holds, in a section that can be executed, is followed.
+        if crate::pe::exec_section_for_va(ip, ctx).is_none() || !seen.insert(ip) {
+            continue;
+        }
+        let Some(bytes) = va_to_file_offset_pe(ip, ctx).and_then(|offset| data.get(offset..))
+        else {
+            continue;
+        };
+        let bytes = &bytes[..bytes.len().min(15)];
+        let instr = Decoder::with_ip(32, bytes, ip, DecoderOptions::NONE).decode();
+        if instr.is_invalid() {
+            continue;
+        }
+        match instr.flow_control() {
+            FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {
+                work.push(instr.next_ip());
+            }
+            FlowControl::ConditionalBranch => {
+                work.push(instr.next_ip());
+                work.push(instr.near_branch_target());
+            }
+            FlowControl::UnconditionalBranch => {
+                if matches!(
+                    instr.op0_kind(),
+                    OpKind::NearBranch16 | OpKind::NearBranch32
+                ) {
+                    work.push(instr.near_branch_target());
+                }
+            }
+            FlowControl::Return => {
+                if instr.mnemonic() == Mnemonic::Ret {
+                    pops.insert(if instr.op_count() == 1 {
+                        instr.immediate16()
+                    } else {
+                        0
+                    });
+                }
+            }
+            // An indirect jump, an interrupt or an undefined instruction ends the path.
+            _ => {}
+        }
+    }
+
+    let describe = |pop: &u16| match pop {
+        0 => "ret".to_string(),
+        n => format!("ret {n}"),
+    };
+    if pops.len() > 1 {
+        bail!(
+            "the function at 0x{va:x} returns in more than one way ({}), so it is not clear \
+             how many bytes of arguments it removes from the stack",
+            pops.iter().map(describe).collect::<Vec<_>>().join(", "),
+        );
+    }
+    if let Some(&pop) = pops.first() {
+        return Ok(pop);
+    }
+
+    // No return of its own: go by the name.
+    let names = crate::pe::coff_symbol_names_at(data, ctx, va);
+    let named: BTreeSet<u16> = names
+        .iter()
+        .filter_map(|name| pop_bytes_of_name(name))
+        .collect();
+    if named.len() > 1 {
+        bail!(
+            "the function at 0x{va:x} has no `ret` of its own, and its symbols ({}) do not \
+             agree on how it returns",
+            names.join(", "),
+        );
+    }
+    named.first().copied().ok_or_else(|| {
+        anyhow::anyhow!(
+            "no `ret` of the function at 0x{va:x} can be reached (it leaves through an \
+             indirect jump, as an import thunk does), and the image has no symbol for it \
+             that says how it returns"
+        )
+    })
+}
+
+/// What the name of a 32-bit COFF symbol says about how its function returns. The compiler
+/// writes the calling convention into the name: `_name@N` is a stdcall function, which
+/// removes its N bytes of arguments from the stack, and `_name` is a cdecl function, which
+/// removes none.
+///
+/// Every other shape says nothing that can be relied on here, and yields `None`: the N of
+/// a fastcall name (`@name@N`) also counts the arguments that travel in registers, and a
+/// C++ name (`?name@@...`, `__Z...`) may belong to a member function, which removes its
+/// stack arguments whatever the name looks like.
+fn pop_bytes_of_name(name: &str) -> Option<u16> {
+    let is_c_identifier = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with(|c: char| c.is_ascii_digit())
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    let rest = name.strip_prefix('_')?;
+    match rest.split_once('@') {
+        None => (is_c_identifier(rest) && !rest.starts_with("_Z")).then_some(0),
+        Some((base, bytes)) => {
+            let decimal = !bytes.is_empty() && bytes.bytes().all(|b| b.is_ascii_digit());
+            if is_c_identifier(base) && decimal {
+                bytes.parse().ok()
+            } else {
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,5 +1159,129 @@ mod tests {
         ctx.text.offset = u64::MAX;
         ctx.text.size = 16;
         assert!(find_basic_blocks_pe(&ctx, &data, &None).is_err());
+    }
+
+    // ---- How a 32-bit function returns ----
+
+    /// What the function at the start of `code` removes from the stack when it returns.
+    fn pop_of(code: &[u8]) -> Result<u16> {
+        let (ctx, data) = synthetic(code, vec![]);
+        callee_pop_bytes(&data, &ctx, TEXT_VA)
+    }
+
+    /// As [`pop_of`], for an image whose COFF symbol table names the start of the text
+    /// with each of `names` (eight characters at most).
+    fn pop_of_named(code: &[u8], names: &[&str]) -> Result<u16> {
+        let (ctx, mut data) = synthetic(code, vec![]);
+        // The context says that the COFF header is at offset 0: the symbol table pointer
+        // is at +8 and the symbol count at +12.
+        let table = data.len() as u32;
+        data[8..12].copy_from_slice(&table.to_le_bytes());
+        data[12..16].copy_from_slice(&(names.len() as u32).to_le_bytes());
+        for name in names {
+            let mut record = [0u8; 18];
+            record[..name.len()].copy_from_slice(name.as_bytes());
+            record[12] = 1; // section 1, value 0: the start of the text
+            record[14] = 0x20; // a function
+            record[16] = 2; // external
+            data.extend_from_slice(&record);
+        }
+        callee_pop_bytes(&data, &ctx, TEXT_VA)
+    }
+
+    #[test]
+    fn a_plain_ret_removes_nothing() {
+        // mov eax, [esp+4] ; ret
+        assert_eq!(pop_of(&[0x8B, 0x44, 0x24, 0x04, 0xC3]).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_operand_of_ret_is_read_on_every_path() {
+        // cmp dword [esp+4], 0 ; je +3 ; ret 8 ; xor eax, eax ; ret 8
+        let code = [
+            0x83, 0x7C, 0x24, 0x04, 0x00, 0x74, 0x03, 0xC2, 0x08, 0x00, 0x31, 0xC0, 0xC2, 0x08,
+            0x00,
+        ];
+        assert_eq!(pop_of(&code).unwrap(), 8);
+    }
+
+    #[test]
+    fn returns_that_disagree_are_an_error() {
+        // test eax, eax ; je +3 ; ret 8 ; ret
+        let err = pop_of(&[0x85, 0xC0, 0x74, 0x03, 0xC2, 0x08, 0x00, 0xC3]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("more than one way (ret, ret 8)"), "{msg}");
+    }
+
+    #[test]
+    fn a_direct_jump_is_followed_and_a_call_is_stepped_over() {
+        // jmp +3 ; int3 int3 int3 ; ret 4
+        assert_eq!(
+            pop_of(&[0xEB, 0x03, 0xCC, 0xCC, 0xCC, 0xC2, 0x04, 0x00]).unwrap(),
+            4
+        );
+        // call +4 ; ret ; int3 int3 int3 ; the callee: ret 8
+        let code = [
+            0xE8, 0x04, 0x00, 0x00, 0x00, 0xC3, 0xCC, 0xCC, 0xCC, 0xC2, 0x08, 0x00,
+        ];
+        assert_eq!(pop_of(&code).unwrap(), 0);
+    }
+
+    #[test]
+    fn code_behind_the_end_of_a_path_is_not_read() {
+        // ret ; ret 8 (whatever follows the function)
+        assert_eq!(pop_of(&[0xC3, 0xC2, 0x08, 0x00]).unwrap(), 0);
+        // int3 ; ret 8: nothing can be reached
+        assert!(pop_of(&[0xCC, 0xC2, 0x08, 0x00]).is_err());
+        // A jump out of the image leads nowhere.
+        assert!(pop_of(&[0xE9, 0x00, 0x00, 0x10, 0x00]).is_err());
+    }
+
+    #[test]
+    fn a_function_without_a_return_of_its_own_goes_by_its_name() {
+        // An import thunk: jmp dword ptr [0x402000]
+        let thunk = [0xFF, 0x25, 0x00, 0x20, 0x40, 0x00];
+        let err = pop_of(&thunk).unwrap_err();
+        assert!(format!("{err:#}").contains("no `ret`"), "{err:#}");
+
+        assert_eq!(pop_of_named(&thunk, &["_puts"]).unwrap(), 0);
+        assert_eq!(pop_of_named(&thunk, &["_Sleep@4"]).unwrap(), 4);
+        // A name that says nothing does not count, next to one that does or alone.
+        assert_eq!(pop_of_named(&thunk, &["@f@8", "_f@8"]).unwrap(), 8);
+        assert!(pop_of_named(&thunk, &["@f@8"]).is_err());
+        // Two names that disagree.
+        let err = pop_of_named(&thunk, &["_f", "_f@8"]).unwrap_err();
+        assert!(format!("{err:#}").contains("do not agree"), "{err:#}");
+
+        // The code decides where it can: a name is not consulted for a function that
+        // returns itself.
+        assert_eq!(pop_of_named(&[0xC2, 0x0C, 0x00], &["_f"]).unwrap(), 12);
+    }
+
+    #[test]
+    fn what_a_symbol_name_says_about_the_return() {
+        assert_eq!(pop_bytes_of_name("_puts"), Some(0));
+        assert_eq!(pop_bytes_of_name("_Sleep@4"), Some(4));
+        assert_eq!(pop_bytes_of_name("_add3@12"), Some(12));
+        assert_eq!(pop_bytes_of_name("_GetTickCount@0"), Some(0));
+        // fastcall, C++ (MSVC and Itanium), and things that are not names of C functions
+        for name in [
+            "@fast3@12",
+            "?what@exception@@UBEPBDXZ",
+            "__Z3addii",
+            "__ZN3Foo3barEi",
+            "puts",
+            "_",
+            "",
+            "_f@",
+            "_f@x",
+            "_@4",
+            "_f@4@8",
+            "_f@99999999",
+            "_3d",
+            "_a.b",
+        ] {
+            assert_eq!(pop_bytes_of_name(name), None, "{name:?}");
+        }
     }
 }

@@ -980,6 +980,11 @@ fn build_symbol_map_macho(data: &[u8]) -> Result<std::collections::HashMap<Strin
 /// For imports, locates the IAT thunk stub in .text (`jmp [rip+disp32]` in a 64-bit
 /// image, `jmp [abs32]` in a 32-bit one) and hooks that stub — analogous to ELF PLT hooks.
 /// Rejects duplicate targets (same VA).
+///
+/// A `replace` hook in a 32-bit image is also checked here: its trampoline returns to the
+/// caller in the function's place and has to remove the arguments from the stack that the
+/// function would have removed (`ret N`). A function for which the image does not say how
+/// it returns is refused, rather than replaced by something that returns differently.
 pub fn resolve_hooks_pe(
     config: &HookConfig,
     data: &[u8],
@@ -993,7 +998,25 @@ pub fn resolve_hooks_pe(
         data,
         ctx,
     };
-    resolve_hooks_generic(config, &resolver)
+    let resolved = resolve_hooks_generic(config, &resolver)?;
+
+    if !ctx.is_64bit {
+        for (i, hook) in resolved.iter().enumerate() {
+            if hook.mode != HookMode::Replace {
+                continue;
+            }
+            crate::pe_disasm::callee_pop_bytes(data, ctx, hook.target_va).with_context(|| {
+                format!(
+                    "hook[{}] (target={}): cannot tell how the function returns, which a \
+                     replace hook in a 32-bit image has to do in its place (use a pre or a \
+                     return hook, or replace a function that calls it)",
+                    i,
+                    config.hook.get(i).map_or("?", |def| def.target.as_str()),
+                )
+            })?;
+        }
+    }
+    Ok(resolved)
 }
 
 struct PeResolver<'a> {
