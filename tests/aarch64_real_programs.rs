@@ -8,7 +8,8 @@
 //! damages any path gives another status, a fault, or a program that never ends.
 //!
 //! They run in the interpreter of `aarch64_common::emu`, before and after a rewrite: with
-//! coverage, under the forkserver, and with a hook on every function in turn. On an AArch64
+//! coverage, under the forkserver, with persistent mode around every function in turn (and
+//! no fuzzer), and with a hook on every function in turn. On an AArch64
 //! Linux machine the same files are also run for real.
 //!
 //! The hook sweep found that a return hook breaks a recursive function on AArch64 (one saved
@@ -200,6 +201,47 @@ fn the_forkserver_runs_the_program_once_per_test_case() {
         assert_eq!(maps[0], maps[1], "{level}: the same input, another map");
         assert_eq!(maps[0], maps[2], "{level}: the same input, another map");
     }
+}
+
+/// Persistent mode wraps one function in a loop for the fuzzer. Without a fuzzer the wrapper
+/// has to stay out of the way: the program runs once and ends as it always does, whichever
+/// function is wrapped (the recursive one too).
+#[test]
+fn persistent_mode_without_a_fuzzer_runs_the_program_once() {
+    let mut runs = 0;
+    for (level, program) in PROGRAMS {
+        for (name, address) in functions(program) {
+            if name == "_start" {
+                continue;
+            }
+            for (forkserver, defer) in [(false, false), (true, false), (true, true)] {
+                let what = format!(
+                    "{level}: persistent mode on {name} ({address:#x}), forkserver {forkserver}, \
+                     defer {defer}"
+                );
+                let (result, out) = rewrite_bytes(program, |c| {
+                    c.persistent_addr = Some(address);
+                    c.persistent_count = 5;
+                    c.forkserver = forkserver;
+                    c.defer = defer;
+                })
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(result.persistent_mode, "{what}");
+
+                let (outcome, _) = run_by_hand(&out);
+                assert_eq!(outcome, Outcome::Exited(STATUS), "{what}, run by hand");
+                // A coverage map in the environment, and nobody on the forkserver pipes.
+                let mut fuzzer = Fuzzer::by_hand(&out);
+                assert_eq!(
+                    fuzzer.world.run(),
+                    Outcome::Exited(STATUS),
+                    "{what}, with a coverage map"
+                );
+                runs += 1;
+            }
+        }
+    }
+    assert!(runs >= 4 * 11 * 3, "only {runs} runs");
 }
 
 /// A hook that does nothing, on every function of every program in turn, in each mode that
