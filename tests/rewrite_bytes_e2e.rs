@@ -337,6 +337,47 @@ fn damaged_elf_files_give_errors_not_panics() {
     }
 }
 
+/// The same for AArch64 code: the seed is a clang-built static program (the -O1 build of
+/// `tests/fixtures/aarch64/prog.c`), so the AArch64 block analysis, the trampolines, the
+/// persistent wrapper and the hook trampolines all have real code to work on.
+#[cfg(feature = "aarch64")]
+#[test]
+fn damaged_aarch64_elf_files_give_errors_not_panics() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/elf/rewritable_aarch64.bin");
+    let data = std::fs::read(&path).unwrap();
+    let config = memory_config(Path::new("/nonexistent/output"));
+    let mut forkserver_off = config.clone();
+    forkserver_off.forkserver = false;
+    forkserver_off.no_coverage = false;
+
+    let dir = test_dir();
+    let hooks = write_hooks(
+        dir.path(),
+        "smoke",
+        // `ret`
+        "[[hook]]\ntarget = \"run\"\nmode = \"pre\"\nshellcode = [0xC0, 0x03, 0x5F, 0xD6]\n",
+    );
+    let mut persistent = config.clone();
+    persistent.persistent_addr = Some(find_symbol_va(&path, "pick").unwrap());
+    persistent.persistent_count = 7;
+    let mut hooks_only = config.clone();
+    hooks_only.hooks = Some(hooks.clone());
+    hooks_only.no_coverage = true;
+    let mut both = config.clone();
+    both.hooks = Some(hooks.clone());
+
+    for (variant, config) in [
+        ("coverage", &config),
+        ("no-forkserver", &forkserver_off),
+        ("persistent", &persistent),
+        ("hooks-only", &hooks_only),
+        ("hooks+coverage", &both),
+    ] {
+        let label = format!("aarch64/{variant}");
+        survive_damage_of_a_working_seed(&label, &data, iterations(600), config);
+    }
+}
+
 /// The configuration the fuzz target of `format` derives from the last byte of its input
 /// (`fuzz_elf_patch` also takes the entry point from the ELF header; the PE and Mach-O
 /// targets only switch the forkserver and the coverage), so that the checked-in inputs
