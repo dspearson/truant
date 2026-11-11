@@ -2,7 +2,8 @@
 //!
 //! The other AArch64 tests run hand-written code: a few instructions around the one thing
 //! each test is about. The programs here (`tests/fixtures/aarch64/prog_*.elf`) are what clang
-//! makes of `prog.c` at four optimisation levels: prologues and epilogues, a jump table,
+//! makes of `prog.c` at four optimisation levels, and once more as a position-independent
+//! executable: prologues and epilogues, a jump table,
 //! calls through pointers, `adrp` pairs, compare-and-branch and test-and-branch forms,
 //! recursion. The program's exit status depends on everything it computes, so a rewrite that
 //! damages any path gives another status, a fault, or a program that never ends.
@@ -33,7 +34,13 @@ const PROGRAMS: &[(&str, &[u8])] = &[
     ("-O1", include_bytes!("fixtures/aarch64/prog_O1.elf")),
     ("-O2", include_bytes!("fixtures/aarch64/prog_O2.elf")),
     ("-Os", include_bytes!("fixtures/aarch64/prog_Os.elf")),
+    // Position-independent (a static-pie, `ET_DYN`), linked at address zero.
+    (PIE, include_bytes!("fixtures/aarch64/prog_pie_O2.elf")),
 ];
+
+/// The position-independent build. It has no start-up code that would relocate it, so it
+/// only runs where it is mapped at the addresses in the file: in the interpreter.
+const PIE: &str = "-O2 -fPIE";
 
 /// `ret`: a handler that does nothing.
 const RET_SHELLCODE: &str = "[0xC0, 0x03, 0x5F, 0xD6]";
@@ -241,7 +248,7 @@ fn persistent_mode_without_a_fuzzer_runs_the_program_once() {
             }
         }
     }
-    assert!(runs >= 4 * 11 * 3, "only {runs} runs");
+    assert!(runs >= PROGRAMS.len() * 11 * 3, "only {runs} runs");
 }
 
 /// A hook that does nothing, on every function of every program in turn, in each mode that
@@ -282,7 +289,7 @@ fn a_hook_on_any_function_changes_nothing() {
             }
         }
     }
-    assert!(runs >= 4 * 12 * 3, "only {runs} hooked runs");
+    assert!(runs >= PROGRAMS.len() * 12 * 3, "only {runs} hooked runs");
     assert_eq!(refused, PROGRAMS.len(), "one refusal for each program");
 }
 
@@ -320,7 +327,7 @@ fn the_programs_run_natively_before_and_after_a_rewrite() {
         panic!("{what}: the file stayed busy");
     };
 
-    for (level, program) in PROGRAMS {
+    for (level, program) in PROGRAMS.iter().filter(|(level, _)| *level != PIE) {
         assert_eq!(status_of(program, level), STATUS, "{level}: the original");
 
         let (_, out) = rewrite_bytes(program, |_| {}).expect("rewrite");
