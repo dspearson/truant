@@ -29,6 +29,8 @@ use aarch64_common::*;
 /// levels agree).
 const STATUS: i32 = 34;
 
+/// The -O0 and -O2 builds have a build-id note, whose program header entry the rewrite takes
+/// for its segment; the others have none, and their program header table is moved.
 const PROGRAMS: &[(&str, &[u8])] = &[
     ("-O0", include_bytes!("fixtures/aarch64/prog_O0.elf")),
     ("-O1", include_bytes!("fixtures/aarch64/prog_O1.elf")),

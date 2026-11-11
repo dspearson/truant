@@ -18,7 +18,13 @@ trap 'rm -rf "$tmp"' EXIT
 for level in O0 O1 O2 Os; do
     clang --target=aarch64-linux-gnu "-$level" -ffreestanding -fno-stack-protector -fno-builtin \
         -mgeneral-regs-only -fno-pic -nostdlib -c prog.c -o "$tmp/prog.o"
-    $LLD -static -e _start --build-id=none -o "prog_$level.elf" "$tmp/prog.o"
+    # Two layouts: with a build-id note (truant turns the PT_NOTE entry into its segment)
+    # and without one (no entry to spare, so the program header table has to be moved).
+    case "$level" in
+        O0 | O2) id=sha1 ;;
+        *) id=none ;;
+    esac
+    $LLD -static -e _start "--build-id=$id" -o "prog_$level.elf" "$tmp/prog.o"
 done
 clang --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector -fno-builtin \
     -mgeneral-regs-only -fPIE -nostdlib -c prog.c -o "$tmp/prog.o"
