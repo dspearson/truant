@@ -562,8 +562,8 @@ fn patch_pe(
 
     // Layout within the new section:
     // [data area: 16 bytes] [persistent_data: 200 bytes if persistent]
-    // [init code] [trampoline_0] ... [trampoline_N]
-    // [persistent_wrapper] [hook data slots] [toggle bytes] [return slots] [hook trampolines]
+    // [init code] [trampoline_0] ... [trampoline_N] [hook data slots]
+    // [persistent_wrapper] [toggle bytes] [return slots] [shellcode blobs] [hook trampolines]
     let data_va = new_section_va;
     let use_persistent = persistent_addr.is_some();
 
@@ -611,6 +611,9 @@ fn patch_pe(
     // Library hooks need init code to run even in no-coverage mode,
     // because LoadLibraryA + GetProcAddress must be called to resolve handlers.
     let need_init_code = !no_coverage || has_lib_hooks;
+    // The address of the hook data slots that the init code was generated with, if it
+    // fills any (see `hook_data_va` below).
+    let mut init_hook_data_va: Option<u64> = None;
 
     if !need_init_code {
         init_code = crate::trampoline::InitCode {
@@ -766,12 +769,34 @@ fn patch_pe(
                 } else {
                     init_code = init_pass2;
                 }
+                init_hook_data_va = Some(hook_data_va_final);
             } else {
                 init_code = init_pass2;
+                init_hook_data_va = Some(hook_data_va_est);
             }
         } else {
             init_code = init_pass1;
         }
+    }
+
+    // The slots that hold the addresses of the library handlers: one pointer per handler,
+    // directly behind the coverage trampolines. That is where the init code above stores
+    // what it looks up, and the hook trampolines below load from the same address. (The
+    // slots were once reserved further down, behind the persistent wrapper, while the init
+    // code went on storing here. With persistent mode it then wrote the handler addresses
+    // over the first instructions of the wrapper, and every hook called through a slot that
+    // nothing had filled.)
+    let ptr_size: u64 = if ctx.is_64bit { 8 } else { 4 };
+    let hook_data_size = (num_hook_slots as u64) * ptr_size;
+    let hook_data_va = current_va;
+    current_va += hook_data_size;
+    if let Some(filled) = init_hook_data_va
+        && filled != hook_data_va
+    {
+        bail!(
+            "internal error: the init code fills the hook data slots at 0x{filled:x}, but they \
+             are laid out at 0x{hook_data_va:x}"
+        );
     }
 
     // Persistent wrapper (pipe-based, no fork).
@@ -820,14 +845,12 @@ fn patch_pe(
         persistent_wrapper = Some(wrapper);
     }
 
-    // Hook data slots.
-    let ptr_size: u64 = if ctx.is_64bit { 8 } else { 4 };
+    // The other hook data: toggle bytes and return slots.
     let hook_abi = if ctx.is_64bit {
         TargetAbi::Win64
     } else {
         TargetAbi::Win32
     };
-    let hook_data_size = (num_hook_slots as u64) * ptr_size;
     let toggle_area_size = if resolved_hooks.is_empty() {
         0u64
     } else {
@@ -836,8 +859,6 @@ fn patch_pe(
     let return_slot_count = hooks::count_return_hooks(resolved_hooks);
     let return_slot_area_size = (return_slot_count as u64) * ptr_size;
 
-    let hook_data_va = current_va;
-    current_va += hook_data_size;
     let toggle_data_va = current_va;
     current_va += toggle_area_size;
     let return_slot_va = current_va;
