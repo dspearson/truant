@@ -1348,7 +1348,7 @@ mod tests {
     fn test_relocate_bcond() {
         // B.EQ +0x20
         let imm19 = (0x20i32 / 4) as u32 & 0x7_FFFF;
-        let raw = 0x5400_0000u32 | (imm19 << 5) | 0x0; // cond=EQ
+        let raw = 0x5400_0000u32 | (imm19 << 5); // cond=EQ (0)
 
         let original_va = 0x1000u64;
         let new_va = 0x20000u64;
@@ -1519,7 +1519,7 @@ mod tests {
 
         // B.EQ +0x20
         let imm19_beq = (0x20i32 / 4) as u32 & 0x7_FFFF;
-        let beq = 0x5400_0000u32 | (imm19_beq << 5) | 0x0; // cond=EQ
+        let beq = 0x5400_0000u32 | (imm19_beq << 5); // cond=EQ (0)
         assert_eq!(compute_branch_target(beq, 0x1000), Some(0x1020));
 
         // B/BL return None — islands can't extend their ±128 MiB range
@@ -1585,7 +1585,7 @@ mod tests {
         assert_eq!(new_imm14, 2, "TBZ should branch +2 instructions (+8 bytes)");
 
         // TBNZ x0, #5, original → rewrite to +8
-        let tbnz = 0x3700_0000u32 | (5u32 << 19) | (0x40u32 << 5) | 0;
+        let tbnz = 0x3700_0000u32 | (5u32 << 19) | (0x40u32 << 5); // Rt = x0
         let rewritten_tbnz = rewrite_branch_to_island(tbnz, 8);
         assert_eq!(
             rewritten_tbnz & 0xFF00_0000,

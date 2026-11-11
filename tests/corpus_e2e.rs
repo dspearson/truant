@@ -655,7 +655,7 @@ fn corpus_pre_hook_modifies_argument() {
             continue;
         }
         assert!(
-            code >= 0 && code <= 255,
+            (0..=255).contains(&code),
             "[{}] pre-hook zero-arg: unexpected exit code {}",
             bin.name,
             code,

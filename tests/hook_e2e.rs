@@ -435,14 +435,12 @@ fn library_handler_hook() {
     let handler_so = compile_so(
         td.path(),
         "e2e_handler",
-        &format!(
-            r#"
+        r#"
         #include <stdint.h>
-        void my_handler(void *ctx) {{
+        void my_handler(void *ctx) {
             *(uint64_t *)ctx = 77;
-        }}
+        }
     "#,
-        ),
     );
 
     let input = compile_bin(

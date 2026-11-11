@@ -177,7 +177,7 @@ pub fn find_plt_va(binary: &Path, name: &str) -> Option<u64> {
             .lines()
             .find(|line| line.contains(&needle))
             .and_then(|line| {
-                let addr_str = line.trim().split_whitespace().next()?;
+                let addr_str = line.split_whitespace().next()?;
                 u64::from_str_radix(addr_str, 16).ok()
             })
         {

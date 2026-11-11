@@ -2658,7 +2658,7 @@ mod tests {
         } else {
             0x1000
         };
-        let text_seg_vmaddr: u64 = 0x10000_0000;
+        let text_seg_vmaddr: u64 = 0x1_0000_0000;
         let text_seg_fileoff: u64 = 0;
         let text_seg_size: u64 = page_sz as u64;
 
@@ -2706,7 +2706,7 @@ mod tests {
         lc_off += 24;
 
         // --- LC_SYMTAB (24 bytes) ---
-        let symtab_symoff = linkedit_fileoff as u32 + 0; // symbols at start of LINKEDIT
+        let symtab_symoff = linkedit_fileoff as u32; // symbols at start of LINKEDIT
         let symtab_stroff = linkedit_fileoff as u32 + 64; // strings 64 bytes in
         put_u32(&mut data, lc_off, LC_SYMTAB);
         put_u32(&mut data, lc_off + 4, 24);
@@ -3159,7 +3159,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
@@ -3211,7 +3211,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
@@ -3257,7 +3257,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
@@ -3298,7 +3298,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
@@ -3337,7 +3337,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
@@ -3384,7 +3384,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
@@ -3425,7 +3425,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
@@ -3464,7 +3464,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
@@ -3799,7 +3799,7 @@ mod tests {
         } else {
             0x1000
         };
-        let text_seg_vmaddr: u64 = 0x10000_0000;
+        let text_seg_vmaddr: u64 = 0x1_0000_0000;
         let text_seg_fileoff: u64 = 0;
         let text_seg_size: u64 = page_sz as u64;
         let text_section_va = text_seg_vmaddr + 0x800;
@@ -4241,7 +4241,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
@@ -4497,7 +4497,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
@@ -4564,7 +4564,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
@@ -4674,7 +4674,7 @@ mod tests {
 
         let block = BasicBlock {
             va: ctx.text.va,
-            file_offset: ctx.text.offset as u64,
+            file_offset: ctx.text.offset,
             displaced_bytes: vec![0x90; 16],
             displaced_len: 5,
             block_id: 0x1234,
