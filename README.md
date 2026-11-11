@@ -332,11 +332,44 @@ on a PE file.
 | Forkserver | x | x | - | - |
 | AArch64 | x | x | - | - |
 
-Persistent mode on Windows: `--persistent-addr` is refused for a 32-bit PE file, because the
-wrapper that would be generated for it does not work. For a 64-bit PE file the wrapper is
-generated and truant warns: the rewritten program fails when no fuzzer drives it, and the function
-does not get its original arguments in every iteration, so only a function that takes no arguments
-is safe to use.
+`(x)`: see the first entry under [Known limitations](#known-limitations).
+
+## Known limitations
+
+What is known not to work, or has not been run where it would have to run:
+
+- **Persistent mode on Windows.** `--persistent-addr` is refused for a 32-bit PE file, because the
+  wrapper that would be generated for it does not work. For a 64-bit PE file the wrapper is
+  generated and truant warns: the rewritten program fails when no fuzzer drives it, and the
+  function does not get its original arguments in every iteration, so only a function that takes
+  no arguments is safe to use.
+- **Start-up code on macOS.** The code that is added to a Mach-O file to run before the program
+  (it attaches the coverage map, and it is where the forkserver and the persistent-mode loop live)
+  has defects that were found by review and are not fixed, on arm64 in particular. Treat coverage,
+  the forkserver and `--persistent-addr` on macOS as experimental until they have been run there.
+  Hooks without coverage (`--no-coverage`) add no start-up code; that combination on a file with
+  chained fixups is tested for one kind of hook only.
+- **Mach-O and AArch64 have not been run on the real thing.** The Mach-O output is checked by
+  decoding it and against synthetic files; the AArch64 code is additionally run in an interpreter
+  with a toy kernel (hand-written cases and clang-built programs, see
+  `tests/aarch64_real_programs.rs`). Nothing was run on macOS or on AArch64 hardware while this
+  was written: the CI jobs on `macos-latest` and `ubuntu-24.04-arm` are the first real runs.
+- **Return hooks on AArch64 support one activation at a time**, and no return hook can be unwound
+  through (see [Hook modes](#hook-modes)).
+- **Vector state around handler calls.** On x86-64 the handler call saves and restores the vector
+  registers with `xsave` (SSE, AVX and AVX-512 state, sized from CPUID). The AVX-512 part and the
+  fallback for processors without `xsave` have not been run on such a processor.
+- **32-bit PE files lose ASLR.** The code added to a 32-bit image contains absolute addresses, so
+  the rewritten image has its relocations removed and is loaded at its preferred base only. A
+  rewritten 32-bit DLL whose preferred base is taken cannot be loaded. 64-bit images keep their
+  relocations and stay relocatable.
+- **Windows unwind information.** The added section has no unwind information (`.pdata`), so a
+  Windows x64 exception that is raised while a handler or a displaced call runs cannot be unwound
+  through the added code.
+- **The program header table of some ELF files is moved** (see above): such an output needs Linux
+  5.18 or later.
+- **Rewriting twice** is refused, but only the output of this version is recognised: do not feed
+  the output of an older truant to a newer one.
 
 ### ELF binary types tested
 
@@ -348,7 +381,7 @@ is safe to use.
 
 ### Mach-O details
 
-- Automatically strips non-essential load commands (LC_UUID, LC_BUILD_VERSION, etc.) when header space is insufficient for the new segment, enabling instrumentation of tight system binaries
+- When the header has no room for the new segment's load command, informational load commands are removed to make room (`LC_UUID`, `LC_SOURCE_VERSION`, `LC_DATA_IN_CODE`, `LC_FUNCTION_STARTS`, in that order, and only as many as needed). Commands the loader needs, such as `LC_BUILD_VERSION` and `LC_LOAD_DYLINKER`, are never removed; if there is still no room the rewrite fails with an error
 - ARM64 displaced instructions are properly relocated (ADRP, ADR, LDR literal, B, BL, B.cond, CBZ/CBNZ, TBZ/TBNZ)
 - Universal (fat) binaries: each slice is instrumented independently and re-packaged
 - The output is ad-hoc signed (`codesign -f -s -`) before it is put in place when `codesign` is available; a file that cannot be signed is an error and nothing is written. When rewriting on another system, sign the output on a Mac before use: Apple Silicon does not run unsigned code
