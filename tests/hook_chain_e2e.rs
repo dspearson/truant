@@ -14,7 +14,9 @@
 //!
 //! Run with: cargo test --test hook_chain_e2e -- --test-threads=1
 
-#![cfg(target_os = "linux")]
+// The handlers are x86 machine code and the programs are built for the host: this runs
+// where it was verified, on x86-64 Linux (the Windows cases run there too, under Wine).
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod common;
 mod hook_probe;

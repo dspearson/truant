@@ -513,6 +513,10 @@ fn damaged_macho_files_give_errors_not_panics() {
     }
 
     for (name, data, text_va) in macho_seeds() {
+        // An arm64 file can only be rewritten by a build with the `aarch64` feature.
+        if name.contains("arm64") && !cfg!(feature = "aarch64") {
+            continue;
+        }
         let mut persistent = config.clone();
         persistent.persistent_addr = Some(text_va);
         persistent.persistent_count = 7;

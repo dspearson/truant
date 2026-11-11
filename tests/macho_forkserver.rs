@@ -46,6 +46,7 @@ fn x86_syscall(n: u32) -> Vec<u8> {
     v
 }
 
+#[cfg(feature = "aarch64")]
 /// `movz x16, #n; svc #0x80`
 fn arm64_syscall(n: u32) -> Vec<u8> {
     let mut v = (0xD280_0000u32 | (n << 5) | 16).to_le_bytes().to_vec();
@@ -70,6 +71,7 @@ fn x86_64_text() -> Vec<u8> {
     text
 }
 
+#[cfg(feature = "aarch64")]
 fn arm64_text() -> Vec<u8> {
     let words: [u32; 7] = [
         0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
@@ -91,6 +93,7 @@ fn x86_64_exe() -> MachoBuilder {
     MachoBuilder::exe_x86_64().text_bytes(&x86_64_text())
 }
 
+#[cfg(feature = "aarch64")]
 fn arm64_exe() -> MachoBuilder {
     MachoBuilder::exe_arm64().text_bytes(&arm64_text())
 }

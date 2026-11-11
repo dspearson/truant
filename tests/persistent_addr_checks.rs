@@ -12,6 +12,7 @@ use common::*;
 use truant::{RewriteConfig, rewrite};
 
 /// A small function with a conditional branch, so that there are blocks to instrument.
+#[cfg(feature = "aarch64")]
 fn arm64_text() -> Vec<u8> {
     let words: [u32; 7] = [
         0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
@@ -64,6 +65,7 @@ fn persistent_at(builder: MachoBuilder, addr: impl Fn(u64) -> u64) -> Result<(),
 /// checked the address: one outside `__text` (a typo, an address from another build) was
 /// turned into a file offset all the same and whatever was there was overwritten with a
 /// branch; one in the middle of an instruction cut it in half.
+#[cfg(feature = "aarch64")]
 #[test]
 fn an_arm64_persistent_address_must_be_an_instruction_in_text() {
     let exe = || MachoBuilder::exe_arm64().text_bytes(&arm64_text());

@@ -22,6 +22,7 @@ fn x86_64_text() -> Vec<u8> {
     text
 }
 
+#[cfg(feature = "aarch64")]
 fn arm64_text() -> Vec<u8> {
     let words: [u32; 7] = [
         0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
@@ -45,16 +46,18 @@ fn arm64_text() -> Vec<u8> {
 /// dylib was rewritten without a sanitiser and only a warning said so.
 #[test]
 fn heap_san_on_a_dynamic_library_is_refused() {
-    for (what, builder) in [
-        (
-            "x86-64",
-            MachoBuilder::dylib_x86_64().text_bytes(&x86_64_text()),
-        ),
-        (
-            "arm64",
-            MachoBuilder::dylib_arm64().text_bytes(&arm64_text()),
-        ),
-    ] {
+    #[cfg_attr(not(feature = "aarch64"), allow(unused_mut))]
+    let mut libraries = vec![(
+        "x86-64",
+        MachoBuilder::dylib_x86_64().text_bytes(&x86_64_text()),
+    )];
+    // An arm64 file can only be rewritten by a build with the `aarch64` feature.
+    #[cfg(feature = "aarch64")]
+    libraries.push((
+        "arm64",
+        MachoBuilder::dylib_arm64().text_bytes(&arm64_text()),
+    ));
+    for (what, builder) in libraries {
         let text_va = builder.text_va();
         let built = builder
             .symbol("_malloc", text_va)
@@ -90,7 +93,7 @@ fn heap_san_on_a_dynamic_library_is_refused() {
 
 /// Run the truant binary with `tools` in front of PATH (a stand-in `codesign` lives
 /// there), retrying while the freshly written script is still "text file busy".
-#[cfg(unix)]
+#[cfg(all(unix, feature = "aarch64"))]
 fn truant_with_tools(tools: &std::path::Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
     let mut path = std::ffi::OsString::from(tools);
     path.push(":");
@@ -109,7 +112,7 @@ fn truant_with_tools(tools: &std::path::Path, args: &[&std::ffi::OsStr]) -> std:
     panic!("the stand-in codesign stayed busy");
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "aarch64"))]
 fn write_codesign(tools: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     let script = tools.join("codesign");
@@ -121,7 +124,7 @@ fn write_codesign(tools: &std::path::Path, body: &str) {
 /// signature used to be a warning: the rewrite reported success and left the unsigned file.
 /// It is an error now, nothing replaces the previous output, and a thin file and a
 /// universal one behave alike. (`codesign` is a stand-in script: there is none here.)
-#[cfg(unix)]
+#[cfg(all(unix, feature = "aarch64"))]
 #[test]
 fn a_rewrite_whose_output_cannot_be_signed_fails_and_leaves_the_old_output() {
     use std::ffi::OsStr;

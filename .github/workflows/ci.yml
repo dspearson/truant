@@ -505,8 +505,17 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      # Tests, benches and examples are linted too, with and without the default features.
       - name: Clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy without default features
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
 
       - name: Format check
         run: cargo fmt --check
+
+      # The fuzz targets are a separate crate that nothing else builds.
+      - name: Fuzz targets compile
+        run: cargo check --bins
+        working-directory: fuzz

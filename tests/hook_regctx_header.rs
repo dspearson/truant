@@ -149,12 +149,22 @@ fn header_still_compiles_as_older_c_and_as_c_plus_plus() {
 #[test]
 fn truant_regctx_t_is_the_context_of_the_target_architecture() {
     let td = test_dir();
-    // 64-bit host: x86-64.
-    let src = format!(
-        "#include \"truant_regctx.h\"\nTRUANT_STATIC_ASSERT(sizeof(truant_regctx_t) == {REG_CONTEXT_SIZE}, \"host\");\n"
-    );
-    compile("gcc", &["-std=c11"], &include_dir(), td.path(), &src)
-        .unwrap_or_else(|e| panic!("x86-64 truant_regctx_t:\n{e}"));
+    // The host compiler picks the context of the host: x86-64 or AArch64 (whose 272 bytes
+    // are a literal here because the AArch64 trampolines keep their constant private).
+    let host_size = if cfg!(target_arch = "x86_64") {
+        Some(REG_CONTEXT_SIZE)
+    } else if cfg!(target_arch = "aarch64") {
+        Some(272)
+    } else {
+        None
+    };
+    if let Some(host_size) = host_size {
+        let src = format!(
+            "#include \"truant_regctx.h\"\nTRUANT_STATIC_ASSERT(sizeof(truant_regctx_t) == {host_size}, \"host\");\n"
+        );
+        compile("gcc", &["-std=c11"], &include_dir(), td.path(), &src)
+            .unwrap_or_else(|e| panic!("the host's truant_regctx_t:\n{e}"));
+    }
     // 32-bit Windows: the PE32 context.
     if compiler_available("i686-w64-mingw32-gcc") {
         let src = format!(
