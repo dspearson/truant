@@ -378,9 +378,16 @@ What is known not to work, or has not been run where it would have to run:
   `--heap-san`, or when an instruction that the rewrite moves carries a base relocation, it is
   fixed to its preferred base too. An executable does not mind. A DLL that is fixed to an address
   which is already taken in the process cannot be loaded.
-- **Windows unwind information.** The added section has no unwind information (`.pdata`), so a
-  Windows x64 exception that is raised while a handler or a displaced call runs cannot be unwound
-  through the added code.
+- **Windows unwind information is partial.** In a 64-bit image that has a function table, the
+  coverage trampolines get function table entries of their own (for the displaced instructions,
+  for the first block of a function, and for most of the trampoline's own save code), and the
+  exception directory points at the extended table. An exception at a displaced instruction is
+  then unwound into the callers. Not described: the three instructions that restore the registers,
+  the fix-up behind a relocated call, hook trampolines and the persistent-mode wrapper. A fault at
+  a displaced instruction is not offered to a `__try` in the same function, only to the handlers
+  of its callers. All of this was checked under Wine and against the published unwinding
+  algorithm, not on Windows itself. `llvm-readobj` and `objdump` keep showing the original table:
+  they look for a section named `.pdata`, the system follows the exception directory.
 - **The program header table of some ELF files is moved** (see above): such an output needs Linux
   5.18 or later.
 - **Rewriting twice** is refused, but only the output of this version is recognised: do not feed
