@@ -5,6 +5,7 @@
 //! Uses goblin::pe for parsing.
 
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
 
 /// .text section location.
 #[derive(Debug, Clone)]
@@ -711,24 +712,23 @@ fn coff_symbol_name(data: &[u8], sym_offset: usize, string_table: Option<usize>)
     Some(&raw[..len])
 }
 
-/// The names the COFF symbol table gives to the address `va`: external and file-local
-/// symbols defined exactly there, in file order. Section symbols (`.text`) are left out. A
-/// stripped image has no symbol table and yields nothing, as does a table that does not
-/// lie inside the file.
-pub fn coff_symbol_names_at(data: &[u8], ctx: &PeContext, va: u64) -> Vec<String> {
+/// Hands `visit` the address and the name of every symbol of the COFF symbol table that is
+/// defined in a section: the external and the file-local ones, in file order. Section
+/// symbols (`.text`) are left out. A stripped image has no symbol table and yields
+/// nothing, and a table that runs past the end of the file is read as far as the file goes.
+fn for_each_coff_symbol(data: &[u8], ctx: &PeContext, mut visit: impl FnMut(u64, &[u8])) {
     let coff = ctx.coff_header_offset as usize;
     let (Some(table), Some(count)) = (
         coff.checked_add(8).and_then(|off| read_u32_at(data, off)),
         coff.checked_add(12).and_then(|off| read_u32_at(data, off)),
     ) else {
-        return Vec::new();
+        return;
     };
     if table == 0 {
-        return Vec::new();
+        return;
     }
     let string_table = coff_string_table_offset(data, coff);
 
-    let mut names = Vec::new();
     let mut index = 0u32;
     while index < count {
         let Some(record) = (index as usize)
@@ -753,7 +753,7 @@ pub fn coff_symbol_names_at(data: &[u8], ctx: &PeContext, va: u64) -> Vec<String
             .checked_sub(1)
             .and_then(|i| ctx.sections.get(i))
             .and_then(|section| section.virtual_address.checked_add(u64::from(value)));
-        if symbol_va == Some(va)
+        if let Some(symbol_va) = symbol_va
             && matches!(
                 storage_class,
                 COFF_SYM_CLASS_EXTERNAL | COFF_SYM_CLASS_STATIC
@@ -762,11 +762,35 @@ pub fn coff_symbol_names_at(data: &[u8], ctx: &PeContext, va: u64) -> Vec<String
             && !name.is_empty()
             && !name.starts_with(b".")
         {
-            names.push(String::from_utf8_lossy(name).into_owned());
+            visit(symbol_va, name);
         }
         index = index.saturating_add(1 + u32::from(aux_records));
     }
+}
+
+/// The names the COFF symbol table gives to the address `va` (see
+/// [`for_each_coff_symbol`]), in file order.
+pub fn coff_symbol_names_at(data: &[u8], ctx: &PeContext, va: u64) -> Vec<String> {
+    let mut names = Vec::new();
+    for_each_coff_symbol(data, ctx, |symbol_va, name| {
+        if symbol_va == va {
+            names.push(String::from_utf8_lossy(name).into_owned());
+        }
+    });
     names
+}
+
+/// The addresses in executable sections that the COFF symbol table names. In an image that
+/// still has its symbols these are the starts of its functions, and of the pieces of
+/// functions that the compiler has moved away from them (`name.cold`).
+pub fn coff_code_symbol_addresses(data: &[u8], ctx: &PeContext) -> BTreeSet<u64> {
+    let mut addresses = BTreeSet::new();
+    for_each_coff_symbol(data, ctx, |symbol_va, _| {
+        if exec_section_for_va(symbol_va, ctx).is_some() {
+            addresses.insert(symbol_va);
+        }
+    });
+    addresses
 }
 
 /// Find an IAT thunk stub in .text for the given IAT entry RVA.
@@ -1445,12 +1469,45 @@ mod tests {
         assert_eq!(at(&data, 0x28), ["_other"]);
         assert!(at(&data, 0x24).is_empty());
 
+        // The addresses in the code that have a name, whatever it is.
+        let named: Vec<u64> = coff_code_symbol_addresses(&data, &ctx)
+            .into_iter()
+            .collect();
+        assert_eq!(named, [text_va + 0x20, text_va + 0x28]);
+
         // A count that runs past the end of the file is read as far as the file goes.
         data[0x40 + 12..0x40 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(at(&data, 0x28), ["_other"]);
         // No symbol table, or no file to speak of: no names, and nothing read out of bounds.
         assert!(at(&[0u8; 0x60], 0x20).is_empty());
         assert!(at(&[], 0x20).is_empty());
+        assert!(coff_code_symbol_addresses(&[], &ctx).is_empty());
+    }
+
+    #[test]
+    fn a_symbol_outside_the_code_is_not_a_code_address() {
+        let image_base = 0x40_0000u64;
+        let text_va = image_base + 0x1000;
+        let mut ctx = make_test_ctx(text_va, 0x400, 0x100, image_base);
+        ctx.coff_header_offset = 0x40;
+        ctx.sections.push(PeSection {
+            name: ".data".to_string(),
+            virtual_address: text_va + 0x1000,
+            virtual_size: 0x100,
+            raw_offset: 0x600,
+            raw_size: 0x100,
+            characteristics: 0xC000_0040,
+        });
+        let data = coff_blob(&[
+            coff_symbol("_f", 0x10, 1, 0x20, COFF_SYM_CLASS_EXTERNAL),
+            coff_symbol("_var", 0x10, 2, 0x00, COFF_SYM_CLASS_EXTERNAL),
+            // Behind the end of the code section.
+            coff_symbol("_end", 0x100, 1, 0x00, COFF_SYM_CLASS_EXTERNAL),
+        ]);
+        let named: Vec<u64> = coff_code_symbol_addresses(&data, &ctx)
+            .into_iter()
+            .collect();
+        assert_eq!(named, [text_va + 0x10]);
     }
 
     #[test]

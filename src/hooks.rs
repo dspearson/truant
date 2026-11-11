@@ -1000,20 +1000,22 @@ pub fn resolve_hooks_pe(
     };
     let resolved = resolve_hooks_generic(config, &resolver)?;
 
-    if !ctx.is_64bit {
+    if !ctx.is_64bit && resolved.iter().any(|hook| hook.mode == HookMode::Replace) {
+        let function_starts = crate::pe_disasm::known_function_starts(data, ctx);
         for (i, hook) in resolved.iter().enumerate() {
             if hook.mode != HookMode::Replace {
                 continue;
             }
-            crate::pe_disasm::callee_pop_bytes(data, ctx, hook.target_va).with_context(|| {
-                format!(
-                    "hook[{}] (target={}): cannot tell how the function returns, which a \
-                     replace hook in a 32-bit image has to do in its place (use a pre or a \
-                     return hook, or replace a function that calls it)",
-                    i,
-                    config.hook.get(i).map_or("?", |def| def.target.as_str()),
-                )
-            })?;
+            crate::pe_disasm::callee_pop_bytes(data, ctx, &function_starts, hook.target_va)
+                .with_context(|| {
+                    format!(
+                        "hook[{}] (target={}): cannot tell how the function returns, which a \
+                         replace hook in a 32-bit image has to do in its place (use a pre or \
+                         a return hook, or replace a function that calls it)",
+                        i,
+                        config.hook.get(i).map_or("?", |def| def.target.as_str()),
+                    )
+                })?;
         }
     }
     Ok(resolved)

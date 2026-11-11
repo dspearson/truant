@@ -893,6 +893,14 @@ fn patch_pe(
 
     let mut return_trampolines: Vec<crate::trampoline::Trampoline> = Vec::new();
 
+    // Where the functions of a 32-bit image start: needed to read how a function returns
+    // that a replace hook returns for (see below), and only then.
+    let win32_function_starts = (hook_abi == TargetAbi::Win32
+        && resolved_hooks
+            .iter()
+            .any(|hook| hook.mode == crate::hooks::HookMode::Replace))
+    .then(|| crate::pe_disasm::known_function_starts(&data, ctx));
+
     for indices in va_groups.values() {
         if indices.len() == 1 {
             let i = indices[0];
@@ -952,11 +960,15 @@ fn patch_pe(
                 // image that means removing the arguments the function would have removed
                 // (`ret N`), which is read from the function here; the resolver has
                 // already refused a function for which it cannot be read.
-                let generated = if hook_abi == TargetAbi::Win32
-                    && hook.mode == crate::hooks::HookMode::Replace
-                {
-                    crate::pe_disasm::callee_pop_bytes(&data, ctx, hook.target_va).and_then(
-                        |callee_pop| {
+                let generated = match &win32_function_starts {
+                    Some(function_starts) if hook.mode == crate::hooks::HookMode::Replace => {
+                        crate::pe_disasm::callee_pop_bytes(
+                            &data,
+                            ctx,
+                            function_starts,
+                            hook.target_va,
+                        )
+                        .and_then(|callee_pop| {
                             crate::hook_trampoline::generate_pe32_replace_hook_trampoline(
                                 current_va,
                                 hook,
@@ -965,17 +977,16 @@ fn patch_pe(
                                 toggle_va,
                                 callee_pop,
                             )
-                        },
-                    )
-                } else {
-                    crate::hook_trampoline::generate_hook_trampoline(
+                        })
+                    }
+                    _ => crate::hook_trampoline::generate_hook_trampoline(
                         current_va,
                         hook,
                         hook_data_va,
                         sc_va,
                         hook_abi,
                         toggle_va,
-                    )
+                    ),
                 };
                 match generated {
                     Ok(tramp) => {
