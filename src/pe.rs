@@ -862,21 +862,18 @@ pub fn va_to_file_offset_pe(va: u64, ctx: &PeContext) -> Option<usize> {
     None
 }
 
-/// File offset of the base relocation data directory entry (`IMAGE_DIRECTORY_ENTRY_BASERELOC`,
-/// index 5): an RVA and a size.
-pub fn base_relocation_directory_offset(ctx: &PeContext) -> usize {
-    let data_directories = if ctx.is_64bit {
-        ctx.optional_header_offset as usize + 24 + 88
-    } else {
-        ctx.optional_header_offset as usize + 28 + 68
-    };
-    data_directories + 5 * 8
-}
+/// Index of the base relocation table in the data directories
+/// (`IMAGE_DIRECTORY_ENTRY_BASERELOC`).
+const BASE_RELOCATION_DIRECTORY_INDEX: usize = 5;
 
 /// The RVA and size the base relocation directory points at, as the file currently reads.
-/// `(0, 0)` means the loader will relocate nothing.
+/// `(0, 0)` means the loader will relocate nothing. That is also the answer for an image
+/// whose headers have fewer than six data directories: it has no such entry, and the bytes
+/// at the place where the entry would be belong to the section table.
 pub fn base_relocation_directory(data: &[u8], ctx: &PeContext) -> (u32, u32) {
-    let dd = base_relocation_directory_offset(ctx);
+    let Ok(dd) = data_directory_offset(data, ctx, BASE_RELOCATION_DIRECTORY_INDEX) else {
+        return (0, 0);
+    };
     match (read_u32_at(data, dd), read_u32_at(data, dd + 4)) {
         (Some(rva), Some(size)) => (rva, size),
         _ => (0, 0),
@@ -2100,6 +2097,41 @@ mod tests {
         let ctx = PeContext::parse(&data).unwrap();
         assert_eq!(base_relocation_directory(&data, &ctx), (0, 0));
         assert!(base_relocation_targets(&data, &ctx).is_empty());
+    }
+
+    /// An image with five data directories has no entry for base relocations: the eight
+    /// bytes behind the fifth entry are the name of the first section, not an RVA and a
+    /// size.
+    #[test]
+    fn an_image_with_five_data_directories_has_no_relocation_directory() {
+        for is_64bit in [true, false] {
+            let mut data = build_minimal_pe(is_64bit);
+            let count_off = MIN_OPT + if is_64bit { 108 } else { 92 };
+            let optional_size =
+                u16::from_le_bytes([data[MIN_COFF + 16], data[MIN_COFF + 17]]) as usize;
+            let table = MIN_OPT + optional_size;
+            // Eleven of the sixteen entries go, and the section table moves up behind the
+            // rest.
+            let cut = 11 * 8;
+            put_u32(&mut data, count_off, 5);
+            put_u16(&mut data, MIN_COFF + 16, (optional_size - cut) as u16);
+            data.copy_within(table..table + 40, table - cut);
+            data[table - cut + 40..table + 40].fill(0);
+
+            let ctx = PeContext::parse(&data).unwrap();
+            let name = ctx.section_table_offset as usize;
+            assert_ne!(
+                &data[name..name + 8],
+                &[0u8; 8],
+                "the test needs a section name where entry 5 would be"
+            );
+            assert_eq!(
+                base_relocation_directory(&data, &ctx),
+                (0, 0),
+                "the name of the first section was read as a directory"
+            );
+            assert!(base_relocation_targets(&data, &ctx).is_empty());
+        }
     }
 
     #[test]

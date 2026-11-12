@@ -1177,6 +1177,108 @@ fn an_image_that_never_had_relocations_gets_no_warning() {
     );
 }
 
+/// The image with five data directories in place of sixteen: the optional header ends behind
+/// the fifth and the section table moves up against it. Entry 5 would say where the base
+/// relocations are, so this image has no place to say it (and is marked as one that cannot
+/// be moved). Linkers write sixteen entries; fewer are allowed, and files that were packed
+/// or made by hand have them.
+fn with_five_data_directories(image: &[u8]) -> Vec<u8> {
+    const KEPT: usize = 5;
+    let mut data = without_relocations(image);
+    let layout = common::pe_layout(&data);
+    let count_off = layout.opt + if layout.is_64bit { 108 } else { 92 };
+    let count = u32_at(&data, count_off) as usize;
+    assert!(
+        count > KEPT,
+        "the linker was expected to write more than {KEPT} data directories"
+    );
+    let cut = (count - KEPT) * 8;
+    let table_len = layout.number_of_sections * 40;
+    common::put_u32(&mut data, count_off, KEPT as u32);
+    let size_off = layout.coff + 16;
+    let size = u16::from_le_bytes(data[size_off..size_off + 2].try_into().unwrap());
+    common::put_u16(&mut data, size_off, size - cut as u16);
+    data.copy_within(
+        layout.sections..layout.sections + table_len,
+        layout.sections - cut,
+    );
+    data[layout.sections - cut + table_len..layout.sections + table_len].fill(0);
+    data
+}
+
+/// In an image with fewer than six data directories the eight bytes at the place of entry 5
+/// are the name of the first section. A rewrite that ties the image to its base must
+/// neither clear them as "the relocation directory" (a `.text` section without its name)
+/// nor read them as one (a warning about relocations the image never had). The image is
+/// odd but valid: it runs before and after.
+fn an_image_with_five_data_directories_keeps_its_section_table(bits: u32, hooked: bool) {
+    if !have_mingw(bits) {
+        return;
+    }
+    let td = common::test_dir();
+    let exe = common::compile_pe_with(td.path(), "five", EXE_SRC, bits, &["-O1"])
+        .expect("MinGW compile failed");
+    let input = with_five_data_directories(&std::fs::read(&exe).unwrap());
+    let five = td.path().join("five_directories.exe");
+    std::fs::write(&five, &input).unwrap();
+
+    let hooks = common::write_hooks(td.path(), "hooks", HOOK_ON_WORK);
+    let extra: &[&str] = if hooked {
+        &["--hooks", hooks.to_str().unwrap()]
+    } else {
+        &[]
+    };
+    let output = td.path().join("five_directories_rw.exe");
+    let log = rewrite_with_the_tool(&five, &output, extra);
+    let rewritten = std::fs::read(&output).unwrap();
+
+    let names =
+        |image: &[u8]| -> Vec<String> { sections(image).into_iter().map(|s| s.name).collect() };
+    let (before, after) = (names(&input), names(&rewritten));
+    assert_eq!(before.first().map(String::as_str), Some(".text"));
+    assert_eq!(
+        after[..before.len()],
+        before[..],
+        "{bits}-bit: the rewrite changed the names of the sections it found"
+    );
+    assert_eq!(
+        pinned_warning(&log),
+        None,
+        "{bits}-bit: the image had no relocations to lose"
+    );
+
+    if common::wine_available() {
+        let (original, rewrite) = (run_under_wine(&five, &[]), run_under_wine(&output, &[]));
+        assert_eq!(
+            original.code,
+            Some(0),
+            "the image with five data directories does not run: {}",
+            original.describe()
+        );
+        assert_eq!(
+            (rewrite.code, &rewrite.stdout),
+            (original.code, &original.stdout),
+            "{bits}-bit: the rewritten image behaves differently: {}",
+            rewrite.describe()
+        );
+    }
+}
+
+#[test]
+fn a_hooked_64_bit_image_with_five_data_directories_keeps_its_section_table() {
+    an_image_with_five_data_directories_keeps_its_section_table(64, true);
+}
+
+#[test]
+fn a_hooked_32_bit_image_with_five_data_directories_keeps_its_section_table() {
+    an_image_with_five_data_directories_keeps_its_section_table(32, true);
+}
+
+#[test]
+fn a_32_bit_image_with_five_data_directories_keeps_its_section_table() {
+    an_image_with_five_data_directories_keeps_its_section_table(32, false);
+}
+
 /// Nor does such an image get relocations from the rewrite: the loader never moves it, so
 /// the absolute addresses in the code added to a 32-bit image are right as they are.
 #[test]
