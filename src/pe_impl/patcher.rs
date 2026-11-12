@@ -511,6 +511,9 @@ fn relocations_survive_the_rewrite(
 
 /// `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE`: the loader may put the image anywhere.
 const DYNAMIC_BASE: u16 = 0x0040;
+/// `IMAGE_FILE_RELOCS_STRIPPED` in the file header: the image has no base relocations and
+/// has to be loaded at its preferred base.
+const RELOCS_STRIPPED: u16 = 0x0001;
 
 /// File offset of the `DllCharacteristics` field of the optional header.
 fn dll_characteristics_offset(ctx: &PeContext) -> usize {
@@ -618,10 +621,26 @@ fn update_pe_headers(
             ps.write_u16(dll_chars_off, old & !DYNAMIC_BASE, "DllCharacteristics");
         }
 
-        // Zero base relocation data directory entry.
-        let reloc_dd_off = crate::pe::base_relocation_directory_offset(ctx);
-        if reloc_dd_off + 8 <= data.len() {
+        // Zero the base relocation directory entry, if the image has one: an optional
+        // header with fewer than six data directories ends in front of it, and the bytes
+        // at that offset belong to the section table.
+        if let Ok(reloc_dd_off) = crate::pe::data_directory_offset(data, ctx, 5) {
             ps.zero(reloc_dd_off, 8, "BaseRelocationDirectory");
+        }
+
+        // Say in the file header that the relocations are gone. A loader that cannot give
+        // the image its preferred base then refuses it. With only the directory emptied,
+        // Wine maps a DLL somewhere else as it is, and the first absolute address it uses
+        // crashes the process.
+        let characteristics_off = ctx.coff_header_offset as usize + 18;
+        if characteristics_off + 2 <= data.len() {
+            let old =
+                u16::from_le_bytes([data[characteristics_off], data[characteristics_off + 1]]);
+            ps.write_u16(
+                characteristics_off,
+                old | RELOCS_STRIPPED,
+                "Characteristics",
+            );
         }
     }
 

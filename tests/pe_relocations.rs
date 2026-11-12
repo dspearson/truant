@@ -990,6 +990,81 @@ fn a_dll_that_loses_its_relocations_is_told_so(bits: u32) {
     );
 }
 
+/// The file characteristics (`IMAGE_FILE_HEADER.Characteristics`).
+fn file_characteristics(data: &[u8]) -> u16 {
+    let pe = u32_at(data, 0x3C) as usize;
+    u16::from_le_bytes(data[pe + 22..pe + 24].try_into().unwrap())
+}
+
+/// A DLL that lost its relocations cannot be used at another address, and its file header
+/// has to say so (`IMAGE_FILE_RELOCS_STRIPPED`): a loader that cannot give the DLL its
+/// preferred base then refuses it. Only the relocation directory used to be emptied. Wine
+/// took that for "nothing to relocate", mapped the DLL somewhere else as it was, and the
+/// first use of an absolute address crashed the process.
+fn a_pinned_dll_is_refused_when_its_base_is_taken(bits: u32) {
+    if !common::require_wine_pe(bits == 32) {
+        return;
+    }
+    let td = common::test_dir();
+    let dll = common::compile_pe_with(td.path(), "pinned", DLL_SRC, bits, &["-shared", "-O1"])
+        .expect("MinGW compile failed");
+    let host = common::compile_pe_with(td.path(), "pinned_host", REBASE_HOST_SRC, bits, &["-O1"])
+        .expect("MinGW compile failed");
+    let hooks = common::write_hooks(td.path(), "hooks", HOOK_ON_WORK);
+    let output = td.path().join("pinned_rw.dll");
+    rewrite_with_the_tool(&dll, &output, &["--hooks", hooks.to_str().unwrap()]);
+
+    let image = std::fs::read(&output).unwrap();
+    let after = headers(&image);
+    assert_eq!(after.dll_characteristics & DYNAMIC_BASE, 0);
+    assert_eq!((after.reloc_rva, after.reloc_size), (0, 0));
+    assert_ne!(
+        file_characteristics(&image) & RELOCS_STRIPPED,
+        0,
+        "the file header does not say that the relocations are gone"
+    );
+    assert_eq!(
+        file_characteristics(&std::fs::read(&dll).unwrap()) & RELOCS_STRIPPED,
+        0,
+        "the input was expected to have relocations"
+    );
+
+    // With its base free the DLL loads there and works like the original.
+    let original = run_under_wine(&host, &[&common::wine_path(&dll), "0", "0"]);
+    let Some((false, true, _, work)) = host_report(&String::from_utf8_lossy(&original.stdout))
+    else {
+        panic!("the original DLL did not load: {}", original.describe());
+    };
+    let free = run_under_wine(&host, &[&common::wine_path(&output), "0", "0"]);
+    assert_eq!(
+        host_report(&String::from_utf8_lossy(&free.stdout)),
+        Some((false, true, after.image_base, work)),
+        "the rewritten DLL at its preferred base: {}",
+        free.describe()
+    );
+
+    // With its base taken it is refused; it is not loaded somewhere else unrelocated.
+    let base = format!("{:x}", after.image_base);
+    let size = format!("{:x}", after.size_of_image);
+    let taken = run_under_wine(&host, &[&common::wine_path(&output), &base, &size]);
+    let stdout = String::from_utf8_lossy(&taken.stdout);
+    assert!(
+        stdout.contains("taken=1 loaded=0") && taken.code == Some(1),
+        "the loader was expected to refuse the DLL: {}",
+        taken.describe()
+    );
+}
+
+#[test]
+fn a_32_bit_dll_without_relocations_is_refused_when_its_base_is_taken() {
+    a_pinned_dll_is_refused_when_its_base_is_taken(32);
+}
+
+#[test]
+fn a_64_bit_dll_without_relocations_is_refused_when_its_base_is_taken() {
+    a_pinned_dll_is_refused_when_its_base_is_taken(64);
+}
+
 #[test]
 fn a_64_bit_dll_that_loses_its_relocations_is_told_so() {
     a_dll_that_loses_its_relocations_is_told_so(64);
