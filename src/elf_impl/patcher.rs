@@ -98,6 +98,17 @@ pub fn patch(
     let segment_va = align_up(ctx.highest_va_end, segment_align).saturating_add(segment_align);
     crate::addr::check_segment_base(segment_va, ctx.highest_va_end)?;
 
+    // On AArch64 every patched block reaches its trampoline with a `b`, which spans 128 MiB.
+    // When all of .text is further than that from the new segment, say so here instead of
+    // failing block by block.
+    if ctx.e_machine == goblin::elf::header::EM_AARCH64 && !no_coverage && !blocks.is_empty() {
+        crate::addr::check_aarch64_branch_reach(
+            ctx.text.va.saturating_add(ctx.text.size),
+            segment_va,
+        )
+        .context("cannot place the rewritten code in reach of the original")?;
+    }
+
     // Layout within the new segment:
     // [data area: 16 bytes] [persistent_data: 160 (if enabled)] [init code]
     // [trampoline_0] ... [trampoline_N] [persistent_wrapper (if enabled)] [heap_san]

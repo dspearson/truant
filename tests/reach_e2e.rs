@@ -46,8 +46,58 @@ fn a_segment_beyond_two_gib_is_refused_with_an_explanation() {
     assert!(!out.exists());
 }
 
+/// On AArch64 the limit is the 128 MiB of a `b` instruction. A program with more `.bss` than
+/// that used to fail one block at a time, a warning each, and end with "all basic blocks
+/// failed trampoline generation". With less it must simply work: the branches then span
+/// about a hundred megabytes, which nothing else in the suite makes them do.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn an_aarch64_segment_beyond_128_mib_is_refused_and_one_within_reach_runs() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    for link in ["-no-pie", "-pie"] {
+        let dir = test_dir();
+        let big = compile_bin_flags(
+            dir.path(),
+            "bigbss",
+            BIG_BSS,
+            &["-O1", link, "-DHUGE_BYTES=(200ULL<<20)"],
+        );
+        let out = dir.path().join("bigbss.cov");
+        let err = truant::rewrite(&coverage_config(&big, &out)).expect_err("must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("128 MiB") && msg.contains(".bss"),
+            "{link}: {msg}"
+        );
+        assert!(
+            !out.exists(),
+            "a refused rewrite must not leave an output file"
+        );
+
+        let near = compile_bin_flags(
+            dir.path(),
+            "nearbss",
+            BIG_BSS,
+            &["-O1", link, "-DHUGE_BYTES=(100ULL<<20)"],
+        );
+        let out = dir.path().join("nearbss.cov");
+        let result = truant::rewrite(&coverage_config(&near, &out)).expect("within reach");
+        assert!(
+            result.blocks_instrumented > 0,
+            "{link}: nothing instrumented"
+        );
+        assert_same_behaviour(&near, &out, &[]);
+        assert_same_behaviour(&near, &out, &["a", "b"]);
+    }
+}
+
 /// Set the load address of the executable `PT_LOAD` of an ELF64 image.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn set_code_segment_address(elf: &mut [u8], vaddr: u64) {
     let word = |at: usize, width: usize| -> u64 {
         let mut bytes = [0u8; 8];
@@ -70,7 +120,10 @@ fn set_code_segment_address(elf: &mut [u8], vaddr: u64) {
 /// A load address at the very top of the address space left no room for the new segment
 /// after it, and the arithmetic that places it overflowed (a panic in debug builds, a
 /// wrapped address in release builds). Found by `damaged_elf_files_give_errors_not_panics`.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn a_segment_at_the_top_of_the_address_space_is_refused_not_overflowed() {
     if !require_tools(&["gcc"]) {

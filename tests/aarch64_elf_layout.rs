@@ -8,6 +8,11 @@
 //!   pages; the kernel maps a segment at page granularity, so on a 64 KiB kernel a segment
 //!   whose address and file offset agree only modulo 4 KiB lands at the wrong place.
 //!
+//! * A patched instruction reaches its trampoline with a `b`, which spans 128 MiB. With a
+//!   `.bss` larger than that between the code and the new segment no block can be patched;
+//!   every block failed on its own (a warning each) and the rewrite ended with "all basic
+//!   blocks failed trampoline generation". It is refused up front with the reason.
+//!
 //! Static-only: the rewritten files are inspected, not run.
 #![cfg(feature = "aarch64")]
 
@@ -55,4 +60,49 @@ fn the_rewritten_file_keeps_the_original_segment_intact() {
     let (_, out) = rewrite_bytes(&elf, |_| {}).expect("rewrite");
     let (orig, new) = (load_segments(&elf), load_segments(&out));
     assert_eq!(new[0], orig[0], "the first PT_LOAD is not touched");
+}
+
+/// A real program (clang -O2, see `aarch64_real_programs`): code, data and a small `.bss`.
+const PROGRAM: &[u8] = include_bytes!("fixtures/aarch64/prog_O2.elf");
+
+/// `elf` with a `.bss` of `memsz` bytes: the memory size of its last writable segment.
+fn with_bss_of(elf: &[u8], memsz: u64) -> Vec<u8> {
+    let mut out = elf.to_vec();
+    let phoff = u64::from_le_bytes(out[0x20..0x28].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(out[0x38..0x3a].try_into().unwrap()) as usize;
+    let writable_load = (0..phnum)
+        .map(|i| phoff + i * 56)
+        .rfind(|&ph| {
+            let p_type = u32::from_le_bytes(out[ph..ph + 4].try_into().unwrap());
+            let p_flags = u32::from_le_bytes(out[ph + 4..ph + 8].try_into().unwrap());
+            p_type == 1 && p_flags & 2 != 0
+        })
+        .expect("a writable PT_LOAD");
+    out[writable_load + 40..writable_load + 48].copy_from_slice(&memsz.to_le_bytes());
+    out
+}
+
+#[test]
+fn code_out_of_reach_of_the_new_segment_is_refused_with_the_reason() {
+    for mib in [128u64, 200, 3000] {
+        let err = rewrite_error(&with_bss_of(PROGRAM, mib << 20), |_| {});
+        assert!(
+            err.contains("128 MiB") && err.contains(".bss"),
+            "{mib} MiB of .bss: the error should say what is out of reach: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_large_bss_within_reach_is_no_obstacle() {
+    let (plain, _) = rewrite_bytes(PROGRAM, |_| {}).expect("rewrite");
+    // 100 MiB between the code and its trampolines: every branch still arrives.
+    let (far, out) = rewrite_bytes(&with_bss_of(PROGRAM, 100 << 20), |_| {}).expect("rewrite");
+    assert_eq!(far.blocks_instrumented, plain.blocks_instrumented);
+    let segments = load_segments(&out);
+    let added = segments.last().expect("segments");
+    assert!(
+        added.0 > 0x21_0000 + (100 << 20),
+        "the new segment lies behind the .bss: {segments:x?}"
+    );
 }

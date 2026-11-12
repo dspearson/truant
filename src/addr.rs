@@ -59,6 +59,28 @@ pub fn check_reach(code_lo: u64, code_hi: u64, segment_va: u64, segment_end: u64
     Ok(())
 }
 
+/// How far an AArch64 `b` or `bl` reaches in either direction: a signed 26-bit count of
+/// 4-byte words.
+pub const AARCH64_BRANCH_REACH: u64 = 128 << 20;
+
+/// On AArch64 a patched instruction reaches its trampoline with a `b`. Refuse when the new
+/// segment at `segment_va` starts further from the end of the code (`code_end`) than a `b`
+/// reaches: not one block could be patched, and each would fail on its own without saying
+/// what the matter is. Code that is only partly out of reach is left to the per-block check,
+/// which skips the blocks that are too far.
+pub fn check_aarch64_branch_reach(code_end: u64, segment_va: u64) -> Result<()> {
+    let gap = segment_va.saturating_sub(code_end);
+    if gap >= AARCH64_BRANCH_REACH {
+        bail!(
+            "the code added by the rewrite would start at 0x{segment_va:x}, {} MiB after the end \
+             of the program's code (0x{code_end:x}), but an AArch64 branch spans at most \
+             128 MiB. This usually means the binary has a very large .bss or data segment",
+            gap >> 20
+        );
+    }
+    Ok(())
+}
+
 fn gib(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / (1u64 << 30) as f64)
 }
@@ -92,6 +114,21 @@ mod tests {
         assert!(rel32(u64::MAX, 0).is_err());
         assert!(rel32(0, u64::MAX).is_err());
         assert_eq!(rel32(u64::MAX, u64::MAX).unwrap(), 0);
+    }
+
+    #[test]
+    fn aarch64_branch_reach_is_128_mib_from_the_end_of_the_code() {
+        // 64 KiB short of the limit: left to the per-block check.
+        check_aarch64_branch_reach(0x41_0000, 0x41_0000 + AARCH64_BRANCH_REACH - 0x1_0000).unwrap();
+        // At the limit and beyond: no branch from the code can arrive.
+        for gap in [AARCH64_BRANCH_REACH, 200 << 20, 3 << 30] {
+            let err = check_aarch64_branch_reach(0x41_0000, 0x41_0000 + gap).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("128 MiB") && msg.contains(".bss"), "{msg}");
+            assert!(msg.contains(&format!("{} MiB after", gap >> 20)), "{msg}");
+        }
+        // A segment below the code end (never produced, but not an underflow).
+        check_aarch64_branch_reach(0x4000_0000, 0x1000).unwrap();
     }
 
     #[test]
