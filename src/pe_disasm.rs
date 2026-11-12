@@ -356,12 +356,22 @@ fn relocated_data_words(
 
 /// Detect basic blocks in the .text section of a PE binary.
 ///
-/// `instrument_modules` is not used for PE: every block is a candidate.
+/// A function-name filter (`instrument_modules`) is refused: it used to be ignored without a
+/// word, so a rewrite that was asked for a few functions instrumented the whole image.
 pub fn find_basic_blocks_pe(
     ctx: &PeContext,
     data: &[u8],
-    _instrument_modules: &Option<Vec<String>>,
+    instrument_modules: &Option<Vec<String>>,
 ) -> Result<DisassemblyResult> {
+    if let Some(names) = instrument_modules
+        && !names.is_empty()
+    {
+        bail!(
+            "--instrument-modules is not supported for PE files: the filter selects functions \
+             by symbol name, and the symbols of a PE image are not read for it. Leave the \
+             option out to instrument the whole image"
+        );
+    }
     let text = &ctx.text;
     let span = usize::try_from(text.offset)
         .ok()

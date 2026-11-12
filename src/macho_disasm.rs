@@ -362,9 +362,18 @@ pub fn find_basic_blocks_macho(
     Ok(result)
 }
 
-/// Address ranges of the functions whose symbol name contains any of `modules`. A Mach-O
-/// symbol has no size, so a function runs to the next known function start.
-fn module_ranges(
+/// The known function entry points of a Mach-O text: the linker's list (`LC_FUNCTION_STARTS`),
+/// or the symbols when there is none, and the initialisers. For the AArch64 block finder,
+/// which applies the same function-name filter.
+#[cfg(feature = "aarch64")]
+pub(crate) fn function_starts(ctx: &MachOContext, data: &[u8], text: &TextRegion) -> BTreeSet<u64> {
+    collect_hints(ctx, data, text).function_starts
+}
+
+/// Address ranges of the functions whose symbol name contains any of `modules`: what
+/// `--instrument-modules` selects in a Mach-O file, whatever the machine. A Mach-O symbol
+/// has no size, so a function runs to the next known function start.
+pub(crate) fn module_ranges(
     data: &[u8],
     modules: &[String],
     function_starts: &BTreeSet<u64>,

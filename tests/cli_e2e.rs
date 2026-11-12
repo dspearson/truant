@@ -212,3 +212,22 @@ int main(int argc, char **argv) { (void)argv; return twice(argc + 20); }
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// The help text of `--instrument-modules` described another feature ("only instrument named
+/// shared libraries"). The option filters functions by symbol name.
+#[test]
+fn the_help_text_says_what_instrument_modules_filters() {
+    let out = truant().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let at = text
+        .find("--instrument-modules")
+        .expect("the option is listed");
+    let entry = text[at..].split("\n\n").next().unwrap_or("");
+    let entry = entry.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        entry.contains("functions whose symbol name contains"),
+        "{entry}"
+    );
+    assert!(!entry.contains("shared libraries"), "{entry}");
+}

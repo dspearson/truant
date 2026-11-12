@@ -35,6 +35,9 @@ pub enum SymKind {
     Func,
     /// A local mapping symbol (`$x` starts code, `$d` starts data), `STT_NOTYPE`.
     Mapping,
+    /// A function the file only refers to: a global `STT_FUNC` in no section, with value 0,
+    /// as an import appears in a symbol table.
+    Import,
 }
 
 /// One entry of the synthetic `.symtab`.
@@ -52,6 +55,15 @@ impl Sym {
             addr,
             size,
             kind: SymKind::Func,
+        }
+    }
+
+    pub fn import(name: &str) -> Self {
+        Sym {
+            name: name.to_string(),
+            addr: 0,
+            size: 0,
+            kind: SymKind::Import,
         }
     }
 
@@ -118,15 +130,20 @@ pub fn build_elf_with_data(text: &[u8], entry: u64, symbols: &[Sym], data: &[u8]
         .filter(|&i| symbols[i].kind == SymKind::Mapping)
         .collect();
     let first_global = ordered.len() + 1;
-    ordered.extend((0..symbols.len()).filter(|&i| symbols[i].kind == SymKind::Func));
+    ordered.extend((0..symbols.len()).filter(|&i| symbols[i].kind != SymKind::Mapping));
     let mut symtab = vec![0u8; 24];
     for &i in &ordered {
         let s = &symbols[i];
         put32(&mut symtab, name_offsets[i]);
         // st_info: (bind << 4) | type. Local NOTYPE = 0x00; global FUNC = 0x12.
-        symtab.push(if s.kind == SymKind::Func { 0x12 } else { 0x00 });
+        symtab.push(if s.kind == SymKind::Mapping {
+            0x00
+        } else {
+            0x12
+        });
         symtab.push(0); // st_other
-        put16(&mut symtab, 1); // st_shndx: .text
+        // st_shndx: .text, or SHN_UNDEF for an import.
+        put16(&mut symtab, if s.kind == SymKind::Import { 0 } else { 1 });
         put64(&mut symtab, s.addr);
         put64(&mut symtab, s.size);
     }

@@ -119,3 +119,99 @@ fn instrument_modules_filter_leaves_neighbouring_functions_intact() {
     let chain = format!("{err:#}");
     assert!(chain.contains("matched 0 symbols"), "{chain}");
 }
+
+/// Two small functions next to `main`. `printf` and `atoi` are imports.
+const MODULES_C: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+__attribute__((noinline)) int alpha_fn(int x) { return x > 3 ? x * 3 + 7 : x - 1; }
+__attribute__((noinline)) int beta_fn(int x) { return x % 2 ? 42 : x + 5; }
+#ifndef LIBRARY
+int main(int argc, char **argv) {
+    int n = argc > 1 ? atoi(argv[1]) : argc;
+    int a = alpha_fn(n), b = beta_fn(n);
+    printf("%d %d\n", a, b);
+    return (a + b) & 0x7f;
+}
+#endif
+"#;
+
+/// A filter names functions of the file by their symbols. A name that only an import
+/// carries (`printf`) stands for no code here. On AArch64 it used to: an import has address
+/// 0 and no size, which was read as a function at address 0 that is 64 KiB long, and in a
+/// position-independent executable, linked at 0, that is the whole program. `main` selected
+/// everything there for the same reason (`__libc_start_main` is an import).
+#[test]
+fn a_filter_names_functions_of_the_file_and_not_its_imports() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    for pie in ["-no-pie", "-pie"] {
+        let dir = test_dir();
+        let original = compile_bin_flags(dir.path(), "modules_c", MODULES_C, &["-O1", pie]);
+        let blocks = |names: &[&str]| -> Result<usize, String> {
+            let out = dir.path().join(format!("modules_c.{}", names.join("+")));
+            let mut config = coverage_config(&original, &out);
+            config.instrument_modules = Some(names.iter().map(|n| n.to_string()).collect());
+            let result = truant::rewrite(&config).map_err(|e| format!("{e:#}"))?;
+            assert_same_behaviour(&original, &out, &[]);
+            assert_same_behaviour(&original, &out, &["7"]);
+            Ok(result.blocks_instrumented)
+        };
+        let all =
+            rewrite_coverage(&original, &dir.path().join("modules_c.all")).blocks_instrumented;
+        let alpha = blocks(&["alpha_fn"]).expect("alpha_fn");
+        let beta = blocks(&["beta_fn"]).expect("beta_fn");
+        let main = blocks(&["main"]).expect("main");
+        assert!(
+            alpha > 0 && beta > 0 && main > 0,
+            "{pie}: {alpha} {beta} {main}"
+        );
+        assert_eq!(
+            blocks(&["alpha_fn", "beta_fn"]).expect("both"),
+            alpha + beta,
+            "{pie}"
+        );
+        assert!(
+            alpha + beta + main < all,
+            "{pie}: the three functions are not the whole program: \
+             {alpha} + {beta} + {main} of {all} blocks"
+        );
+
+        let err = blocks(&["printf"]).expect_err("printf is not in this file");
+        assert!(err.contains("matched 0 symbols"), "{pie}: {err}");
+        assert_eq!(
+            blocks(&["printf", "alpha_fn"]).expect("both"),
+            alpha,
+            "{pie}"
+        );
+    }
+}
+
+/// A stripped shared library has no `.symtab`; its exported functions are named by `.dynsym`,
+/// which the AArch64 filter did not read.
+#[test]
+fn a_filter_finds_the_exported_functions_of_a_stripped_library() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    let dir = test_dir();
+    let library = compile_so(
+        dir.path(),
+        "modules_so",
+        &format!("#define LIBRARY 1\n{MODULES_C}"),
+    );
+    let stripped = std::process::Command::new("strip")
+        .arg(&library)
+        .status()
+        .expect("strip");
+    assert!(stripped.success());
+
+    let all = rewrite_coverage(&library, &dir.path().join("all.so")).blocks_instrumented;
+    let mut config = coverage_config(&library, &dir.path().join("alpha.so"));
+    config.instrument_modules = Some(vec!["alpha_fn".to_string()]);
+    let alpha = truant::rewrite(&config)
+        .expect("an exported function is named by .dynsym")
+        .blocks_instrumented;
+    assert!(alpha > 0 && alpha < all, "{alpha} of {all} blocks");
+}

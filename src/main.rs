@@ -126,7 +126,11 @@ fn main() -> Result<()> {
             Arg::new("instrument_modules")
                 .long("instrument-modules")
                 .num_args(1..)
-                .help("Only instrument named shared libraries (multi-module)"),
+                .value_name("NAME")
+                .help(
+                    "Only instrument functions whose symbol name contains one of these \
+                     strings (ELF and Mach-O)",
+                ),
         );
 
     let matches = cli.get_matches();

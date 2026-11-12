@@ -286,6 +286,20 @@ How persistent mode behaves:
 - When the fuzzer closes the control pipe the forkserver exits (and kills a child that is parked
   between iterations); it does not run the program itself.
 
+To instrument part of a program only, name the functions:
+
+```sh
+# Only the functions whose symbol name contains "parse" or "decode_"
+truant target_binary -o target_instrumented --instrument-modules parse decode_
+```
+
+`--instrument-modules` takes one or more strings and keeps the blocks of every function whose
+symbol name contains one of them (both the static and the dynamic symbol table of an ELF file are
+read, so the exported functions of a stripped library can be named). A function symbol without a
+size ends at the next function. An imported function names no code in the file, and a filter that
+matches nothing is an error. The filter needs symbols, so it does nothing useful on a stripped
+executable; it is refused for PE files.
+
 Things to know:
 
 - Run truant on the original binary with every option you want at once. The output of a rewrite

@@ -273,6 +273,47 @@ fn the_module_filter_ends_a_function_at_the_next_one() {
     assert!(error.is_err());
 }
 
+/// The same for an arm64 file, whose blocks the AArch64 block finder finds. It had a filter
+/// of its own that still took 64 KiB after every symbol it matched.
+#[cfg(feature = "aarch64")]
+#[test]
+fn the_module_filter_ends_an_arm64_function_at_the_next_one() {
+    // Three functions of three instructions each: nop, nop, ret.
+    let text: Vec<u8> = [0xD503_201Fu32, 0xD503_201F, 0xD65F_03C0]
+        .repeat(3)
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let b = MachoBuilder::exe_arm64().text_bytes(&text);
+    let t = b.text_va();
+    let built = b
+        .symbol("_main", t)
+        .symbol("_helper", t + 12)
+        .symbol("_other", t + 24)
+        .build();
+    let dir = test_dir();
+    let (input, output) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::write(&input, &built.bytes).unwrap();
+    let blocks = |names: Option<&[&str]>| {
+        let mut config = coverage_config(&input, &output);
+        config.instrument_modules = names.map(|n| n.iter().map(|s| s.to_string()).collect());
+        rewrite(&config)
+            .map(|result| result.blocks_instrumented)
+            .map_err(|e| format!("{e:#}"))
+    };
+
+    let all = blocks(None).expect("rewrite");
+    let one = blocks(Some(&["_other"])).expect("the last function");
+    assert!(one > 0);
+    assert_eq!(all, 3 * one, "three equal functions");
+    assert_eq!(blocks(Some(&["_helper"])).expect("the middle one"), one);
+    assert_eq!(blocks(Some(&["_main"])).expect("the first one"), one);
+    assert_eq!(blocks(Some(&["_main", "_other"])).expect("two"), 2 * one);
+
+    let error = blocks(Some(&["_nothing"])).expect_err("no such function");
+    assert!(error.contains("matched 0 symbols"), "{error}");
+}
+
 #[test]
 fn a_hook_in_the_middle_of_an_instruction_is_refused() {
     // The block builder's facts are what tell the hook planner where instructions start.

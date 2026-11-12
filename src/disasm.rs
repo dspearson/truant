@@ -252,8 +252,11 @@ pub fn find_basic_blocks(
     Ok(result)
 }
 
-/// Address ranges of the functions whose symbol name contains any of `modules`.
-fn module_ranges(
+/// Address ranges of the functions whose symbol name contains any of `modules`: what
+/// `--instrument-modules` selects in an ELF file, whatever the machine. Both symbol tables
+/// are read (a stripped shared library only has `.dynsym`); a symbol in no section is an
+/// import and names no code here.
+pub(crate) fn module_ranges(
     elf: &goblin::elf::Elf,
     modules: &[String],
     function_starts: &BTreeSet<u64>,

@@ -211,3 +211,30 @@ fn a_32_bit_pe_file_takes_one_library_handler() {
     let result = rewrite(&config).expect("two library handlers in a 64-bit image");
     assert_eq!(result.hooks_applied, 2);
 }
+
+/// `--instrument-modules` selects functions by symbol name. For a PE file the option was
+/// ignored without a word and the whole image was instrumented. It is refused instead.
+#[test]
+fn a_function_name_filter_is_refused_for_a_pe_file() {
+    for bits in [64, 32] {
+        let dir = common::test_dir();
+        let Some((exe, _)) = build(dir.path(), bits) else {
+            return;
+        };
+        let out = dir.path().join("filtered.exe");
+        let config = RewriteConfig {
+            instrument_modules: Some(vec!["fuzz_one".to_string()]),
+            ..common::coverage_config(&exe, &out)
+        };
+        let error = rewrite(&config).expect_err("the filter cannot be honoured");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("--instrument-modules") && message.contains("PE"),
+            "{bits}-bit: {message}"
+        );
+        assert!(
+            !out.exists(),
+            "{bits}-bit: a refused rewrite leaves no file"
+        );
+    }
+}

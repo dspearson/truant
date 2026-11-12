@@ -446,56 +446,40 @@ impl Disassembler for AArch64Disassembler {
             });
         }
 
-        // Apply instrument_modules filter if requested.
+        // Apply instrument_modules filter if requested. Which addresses a name stands for is
+        // decided by the same code as on x86-64; the blocks were found on the whole text.
         if let Some(filter) = instrument_modules
             && !filter.is_empty()
         {
-            let allowed_ranges: Vec<(u64, u64)> = if is_elf {
+            let region = crate::x86_blocks::TextRegion {
+                va: text_va,
+                file_offset: text_offset,
+                size: text_size,
+            };
+            let allowed_ranges: Vec<(u64, u64)> = if let Some(macho) =
+                ctx.as_any()
+                    .downcast_ref::<crate::macho_impl::MachOBinaryContext>()
+            {
+                let starts =
+                    crate::macho_disasm::function_starts(macho.inner(), binary_data, &region);
+                crate::macho_disasm::module_ranges(binary_data, filter, &starts, &region)?
+            } else {
                 let elf = goblin::elf::Elf::parse(binary_data)
                     .context("goblin ELF parse failed during instrument_modules filter")?;
-                elf.syms
+                // A function symbol without a size ends at the next function symbol.
+                let starts: std::collections::BTreeSet<u64> = elf
+                    .syms
                     .iter()
-                    .filter(|sym| sym.st_type() == goblin::elf::sym::STT_FUNC)
-                    .filter_map(|sym| {
-                        let name = elf.strtab.get_at(sym.st_name)?;
-                        if filter.iter().any(|m| name.contains(m.as_str())) {
-                            let end = if sym.st_size > 0 {
-                                sym.st_value + sym.st_size
-                            } else {
-                                sym.st_value + 0x10000
-                            };
-                            Some((sym.st_value, end))
-                        } else {
-                            None
-                        }
+                    .chain(elf.dynsyms.iter())
+                    .filter(|sym| {
+                        sym.st_type() == goblin::elf::sym::STT_FUNC
+                            && sym.st_shndx != 0
+                            && region.contains(sym.st_value)
                     })
-                    .collect()
-            } else {
-                // Mach-O: use goblin Mach-O parser for symbol extraction
-                let macho = goblin::mach::MachO::parse(binary_data, 0)
-                    .context("goblin Mach-O parse failed during instrument_modules filter")?;
-                let mut ranges = Vec::new();
-                if let Some(ref symbols) = macho.symbols {
-                    for (name, nlist) in symbols.iter().flatten() {
-                        if nlist.is_undefined() || nlist.n_value == 0 {
-                            continue;
-                        }
-                        if filter.iter().any(|m| name.contains(m.as_str())) {
-                            let end = nlist.n_value + 0x10000;
-                            ranges.push((nlist.n_value, end));
-                        }
-                    }
-                }
-                ranges
+                    .map(|sym| sym.st_value)
+                    .collect();
+                crate::disasm::module_ranges(&elf, filter, &starts, &region)?
             };
-
-            if allowed_ranges.is_empty() {
-                anyhow::bail!(
-                    "--instrument-modules filter matched 0 symbols for modules {:?}; \
-                         check module names match symbol table (use `nm -D <binary>` to list symbols)",
-                    filter
-                );
-            }
 
             let before = blocks.len();
             blocks.retain(|b| {
