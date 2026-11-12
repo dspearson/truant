@@ -1012,63 +1012,120 @@ int main(void) { return fib(5); }
 }
 
 // ====================================================================
-// PE32: ASLR (DYNAMIC_BASE) is disabled after rewrite
+// PE32: a coverage rewrite keeps ASLR (DYNAMIC_BASE) and gives the image a
+// relocation table that fits it; hooks still take both away
+// (tests/pe_relocations.rs checks the table itself)
 // ====================================================================
 
-#[test]
-fn pe32_rewrite_disables_aslr() {
-    if !common::mingw32_available() {
-        eprintln!("SKIP: i686-w64-mingw32-gcc not available");
-        return;
-    }
+/// A 32-bit program with an exported function to hook.
+const PE32_RELOCATABLE_SRC: &str = r#"
+__declspec(dllexport) int target_func(void) { return 42; }
+int main(void) { return target_func(); }
+"#;
 
-    let td = common::test_dir();
-    let src = r#"int main(void) { return 0; }"#;
-    let input = require_pe32(td.path(), "pe32_aslr", src);
-    let output = td.path().join("pe32_aslr_out.exe");
-
-    common::rewrite_pe(&input, &output);
-
-    let data = std::fs::read(&output).unwrap();
+/// `(DllCharacteristics, RVA and size of the base relocation directory)` of a PE32 file.
+fn pe32_relocatability(path: &Path) -> (u16, u32, u32) {
+    let data = std::fs::read(path).unwrap();
     let e_lfanew = u32::from_le_bytes(data[0x3C..0x40].try_into().unwrap()) as usize;
     let opt = e_lfanew + 4 + 20;
     // PE32: DllCharacteristics at windows_fields + 42 = opt + 28 + 42 = opt + 70
     let dll_chars_off = opt + 70;
-    let dll_chars = u16::from_le_bytes(data[dll_chars_off..dll_chars_off + 2].try_into().unwrap());
-    assert_eq!(
-        dll_chars & 0x0040,
-        0,
-        "DYNAMIC_BASE should be cleared for PE32 (DllCharacteristics=0x{:04X})",
-        dll_chars
-    );
+    // PE32: data dirs at opt + 96, base reloc = entry 5 (at +40 bytes offset)
+    let reloc_dd_off = opt + 96 + 5 * 8;
+    (
+        u16::from_le_bytes(data[dll_chars_off..dll_chars_off + 2].try_into().unwrap()),
+        u32::from_le_bytes(data[reloc_dd_off..reloc_dd_off + 4].try_into().unwrap()),
+        u32::from_le_bytes(data[reloc_dd_off + 4..reloc_dd_off + 8].try_into().unwrap()),
+    )
 }
 
-// ====================================================================
-// PE32: relocation data directory is zeroed after rewrite
-// ====================================================================
+/// Rewrite the PE32 program with a hook on its exported function.
+fn rewrite_pe32_with_a_hook(dir: &Path, input: &Path, output: &Path) {
+    let hooks = common::write_hooks(
+        dir,
+        "pe32_pinned",
+        r#"
+[[hook]]
+target = "target_func"
+mode = "pre"
+shellcode = [0xC3]
+"#,
+    );
+    let result = common::rewrite_pe_hooked(input, output, &hooks);
+    assert!(result.hooks_applied > 0, "the hook was not applied");
+}
 
 #[test]
-fn pe32_rewrite_zeroes_reloc_directory() {
+fn pe32_rewrite_keeps_aslr() {
     if !common::mingw32_available() {
         eprintln!("SKIP: i686-w64-mingw32-gcc not available");
         return;
     }
 
     let td = common::test_dir();
-    let src = r#"int main(void) { return 0; }"#;
-    let input = require_pe32(td.path(), "pe32_reloc", src);
-    let output = td.path().join("pe32_reloc_out.exe");
+    let input = require_pe32(td.path(), "pe32_aslr", PE32_RELOCATABLE_SRC);
+    let (before, _, _) = pe32_relocatability(&input);
+    assert_ne!(
+        before & 0x0040,
+        0,
+        "MinGW was expected to link with a dynamic base"
+    );
 
+    let output = td.path().join("pe32_aslr_out.exe");
     common::rewrite_pe(&input, &output);
+    let (dll_chars, _, _) = pe32_relocatability(&output);
+    assert_eq!(
+        dll_chars, before,
+        "a coverage rewrite should leave DllCharacteristics alone, DYNAMIC_BASE included"
+    );
 
+    // A hook may bring absolute addresses that no relocation covers.
+    let hooked = td.path().join("pe32_aslr_hooked.exe");
+    rewrite_pe32_with_a_hook(td.path(), &input, &hooked);
+    let (dll_chars, _, _) = pe32_relocatability(&hooked);
+    assert_eq!(
+        dll_chars & 0x0040,
+        0,
+        "DYNAMIC_BASE should be cleared for a hooked PE32 (DllCharacteristics=0x{:04X})",
+        dll_chars
+    );
+}
+
+#[test]
+fn pe32_rewrite_moves_reloc_directory() {
+    if !common::mingw32_available() {
+        eprintln!("SKIP: i686-w64-mingw32-gcc not available");
+        return;
+    }
+
+    let td = common::test_dir();
+    let input = require_pe32(td.path(), "pe32_reloc", PE32_RELOCATABLE_SRC);
+    let (_, old_rva, old_size) = pe32_relocatability(&input);
+    assert!(
+        old_rva != 0 && old_size != 0,
+        "MinGW was expected to link with base relocations"
+    );
+
+    // The table of a rewritten image is a new one, in the section the rewrite adds.
+    let output = td.path().join("pe32_reloc_out.exe");
+    common::rewrite_pe(&input, &output);
+    let (_, reloc_rva, reloc_size) = pe32_relocatability(&output);
     let data = std::fs::read(&output).unwrap();
-    let e_lfanew = u32::from_le_bytes(data[0x3C..0x40].try_into().unwrap()) as usize;
-    let opt = e_lfanew + 4 + 20;
-    // PE32: data dirs at opt + 96, base reloc = entry 5 (at +40 bytes offset)
-    let reloc_dd_off = opt + 96 + 5 * 8;
-    let reloc_rva = u32::from_le_bytes(data[reloc_dd_off..reloc_dd_off + 4].try_into().unwrap());
-    let reloc_size =
-        u32::from_le_bytes(data[reloc_dd_off + 4..reloc_dd_off + 8].try_into().unwrap());
+    let (trcov_size, trcov_rva, ..) = find_section(&data, ".trcov").unwrap();
+    assert!(
+        reloc_rva >= trcov_rva && reloc_rva + reloc_size <= trcov_rva + trcov_size,
+        "the base relocation directory (RVA 0x{reloc_rva:x}, {reloc_size} bytes) should be in \
+         .trcov (RVA 0x{trcov_rva:x}, {trcov_size} bytes)"
+    );
+    assert!(
+        reloc_size > old_size,
+        "the new table should also cover the added code ({reloc_size} bytes, was {old_size})"
+    );
+
+    // With a hook the image is tied to its base, and the loader gets no relocations.
+    let hooked = td.path().join("pe32_reloc_hooked.exe");
+    rewrite_pe32_with_a_hook(td.path(), &input, &hooked);
+    let (_, reloc_rva, reloc_size) = pe32_relocatability(&hooked);
     assert_eq!(reloc_rva, 0, "base relocation RVA should be zeroed");
     assert_eq!(reloc_size, 0, "base relocation size should be zeroed");
 }

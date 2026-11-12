@@ -9,7 +9,7 @@ use crate::traits::{BinaryContext, Patcher, TrampolineGenerator};
 use crate::trampoline::{DATA_SIZE, PREV_LOC_OFFSET};
 
 use super::code_builder::{CodeBuilder, Label, PeArch};
-use super::reloc::TrampolineNotes;
+use super::reloc::{self, RelocTable, TrampolineNotes};
 
 /// Information about a hook library to resolve directly in PE init code.
 ///
@@ -398,16 +398,16 @@ fn patch_persistent_addr(
 
 /// Why a rewritten image has to stay at its preferred base: what
 /// [`relocations_survive_the_rewrite`] found, in the words the user is told it in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Pinned {
     /// Hooks are applied.
     Hooks,
     /// The inline heap sanitiser is written into the image.
     HeapSanitiser,
-    /// A 32-bit image: the code the rewrite adds addresses its data absolutely.
-    AbsoluteCode,
-    /// The base relocation at this address lies in instructions the rewrite moves.
-    RelocationMoved(u64),
+    /// A 32-bit image gets the wrapper of persistent mode.
+    PersistentWrapper,
+    /// The base relocations of the image cannot be carried over.
+    Relocations(reloc::Refused),
     /// The header of the added section only fits in the place of the header of `.reloc`.
     NoHeaderRoom,
 }
@@ -423,15 +423,11 @@ impl std::fmt::Display for Pinned {
                 "--heap-san writes allocator wrappers into the image, which may hold absolute \
                  addresses",
             ),
-            Pinned::AbsoluteCode => f.write_str(
-                "the code added to a 32-bit image reaches the coverage data through absolute \
+            Pinned::PersistentWrapper => f.write_str(
+                "the wrapper that persistent mode adds to a 32-bit image holds absolute \
                  addresses",
             ),
-            Pinned::RelocationMoved(va) => write!(
-                f,
-                "the base relocation at 0x{va:x} lies in an instruction that the rewrite moves \
-                 into a trampoline"
-            ),
+            Pinned::Relocations(refused) => write!(f, "{refused}"),
             Pinned::NoHeaderRoom => f.write_str(
                 "the header area has room for the header of .trcov only in the place of the \
                  header of .reloc",
@@ -440,53 +436,77 @@ impl std::fmt::Display for Pinned {
     }
 }
 
-/// Can the rewritten image keep its base relocations, so the loader can still put it
-/// anywhere? `Err` says why not.
+/// What the rewrite needs to know to say what becomes of the base relocations.
+struct RelocationInputs<'a> {
+    opts: &'a InstrumentationOptions,
+    resolved_hooks: &'a [ResolvedHook],
+    /// The image before anything is patched.
+    data: &'a [u8],
+    trampolines: &'a [(&'a BasicBlock, crate::trampoline::Trampoline)],
+    trampoline_notes: &'a [TrampolineNotes],
+    init_code: &'a PeInitCode,
+    /// The window persistent mode patches: `(address, length)`.
+    persistent_window: Option<(u64, usize)>,
+    /// Where the added section starts, and the first free address in it.
+    section_va: u64,
+    free_va: u64,
+}
+
+/// Can the rewritten image keep base relocations, so the loader can still put it anywhere?
+/// `Ok(None)`: yes, the ones it has. `Ok(Some(table))`: yes, with this new table, which
+/// has to be put at the address it was laid out for. `Err` says why not.
 ///
-/// Nothing a 64-bit rewrite adds needs a fixup: the init code, the coverage trampolines and
-/// the persistent wrapper address the data area, their own strings and each other
-/// RIP-relative, the patched branches are rel32, and the only `imm64` in the init code
-/// spells "afl_shm_". Three things do need one, and each of them turns the dynamic base
-/// off:
+/// A rewrite disturbs the relocations of an image in two ways (see [`reloc`]): it moves
+/// instructions that hold relocated words into trampolines, and in a 32-bit image the code
+/// it adds has absolute addresses of its own. Both are accounted for by [`reloc::plan`]:
+/// the entries of the moved words move along, the generators of the added code report
+/// their absolute words, and the image gets a new table if anything changed. Nothing a
+/// 64-bit rewrite adds needs a fixup (the init code, the coverage trampolines and the
+/// persistent wrapper address the data area, their own strings and each other RIP-relative,
+/// the patched branches are rel32, and the only `imm64` in the init code spells
+/// "afl_shm_"), so a 64-bit image usually keeps the table it has.
+///
+/// What is not accounted for still turns the dynamic base off:
 ///
 /// * hooks or the inline heap sanitiser, whose trampolines and shellcode blobs may hold an
 ///   absolute address the patcher never sees;
-/// * a 32-bit image, whose trampolines load the coverage pointer and `prev_loc` by absolute
-///   address — those words would have to be relocated, and the rewrite has no way yet to
-///   add relocation entries of its own;
-/// * a base relocation inside a window the rewrite patches: the loader would fix up bytes
-///   that are now a `JMP rel32`, and the copy of those instructions in the trampoline would
-///   keep the unrelocated address.
+/// * persistent mode in a 32-bit image, whose wrapper holds absolute addresses that nothing
+///   reports (the library refuses such a rewrite before the patcher runs; this is for a
+///   caller that gets here all the same), and a relocation in the window that persistent
+///   mode patches in a 64-bit one;
+/// * a relocation table that cannot be read exactly, or an entry in a patched window whose
+///   place in the trampoline cannot be told exactly ([`reloc::Refusal`]).
+///
+/// A third way to lose them is decided by the caller: no room for the header of the added
+/// section except in the place of the header of `.reloc`.
 fn relocations_survive_the_rewrite(
     ctx: &PeContext,
-    opts: &InstrumentationOptions,
-    resolved_hooks: &[ResolvedHook],
-    data: &[u8],
-    trampolines: &[(&BasicBlock, crate::trampoline::Trampoline)],
-    persistent_addr: Option<u64>,
-    persistent_displaced_len: usize,
-) -> std::result::Result<(), Pinned> {
-    if !resolved_hooks.is_empty() {
+    inputs: &RelocationInputs<'_>,
+) -> std::result::Result<Option<RelocTable>, Pinned> {
+    if !inputs.resolved_hooks.is_empty() {
         return Err(Pinned::Hooks);
     }
-    if opts.enable_heap_san {
+    if inputs.opts.enable_heap_san {
         return Err(Pinned::HeapSanitiser);
     }
-    if !ctx.is_64bit {
-        return Err(Pinned::AbsoluteCode);
+    if !ctx.is_64bit && inputs.persistent_window.is_some() {
+        return Err(Pinned::PersistentWrapper);
     }
-    let moved: Vec<(u64, u64)> = trampolines
-        .iter()
-        .map(|(block, _)| (block.va, block.va + block.displaced_len as u64))
-        .chain(persistent_addr.map(|va| (va, va.saturating_add(persistent_displaced_len as u64))))
-        .collect();
-    match crate::pe::base_relocation_targets(data, ctx)
-        .into_iter()
-        .find(|&va| moved.iter().any(|&(start, end)| va >= start && va < end))
-    {
-        Some(va) => Err(Pinned::RelocationMoved(va)),
-        None => Ok(()),
-    }
+    let plan = reloc::plan(&reloc::Rewrite {
+        ctx,
+        data: inputs.data,
+        trampolines: inputs.trampolines,
+        notes: inputs.trampoline_notes,
+        init_va: inputs.init_code.va,
+        init_absolute_words: &inputs.init_code.absolute_words,
+        opaque_window: inputs.persistent_window,
+        section_va: inputs.section_va,
+    })
+    .map_err(Pinned::Relocations)?;
+    Ok(match plan {
+        reloc::Plan::Unchanged => None,
+        reloc::Plan::Rebuilt(fixups) => Some(RelocTable::new(&fixups, inputs.free_va)),
+    })
 }
 
 /// `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE`: the loader may put the image anywhere.
@@ -514,7 +534,7 @@ fn is_relocatable(data: &[u8], ctx: &PeContext) -> bool {
 /// Tell the user that the image they get is tied to one address, and why. Nothing else
 /// does: the output looks like the input, and the difference only shows when the loader
 /// wants to put the image somewhere else.
-fn warn_pinned(ctx: &PeContext, reason: Pinned) {
+fn warn_pinned(ctx: &PeContext, reason: &Pinned) {
     let base = ctx.image_base;
     if ctx.is_dll {
         tracing::warn!(
@@ -586,10 +606,10 @@ fn update_pe_headers(
         );
     }
 
-    // An image the rewrite introduced absolute addresses into cannot be relocated any
+    // An image whose base relocations the rewrite could not keep right cannot be moved any
     // more: take the dynamic base away and leave the loader no relocations to apply, so
     // that it maps the image where the rewritten code expects it.
-    // See `relocations_survive_the_rewrite` for when that is not needed.
+    // See `relocations_survive_the_rewrite` for when that happens.
     if !keep_relocations {
         // Clear IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE.
         let dll_chars_off = dll_characteristics_offset(ctx);
@@ -1154,6 +1174,30 @@ fn patch_pe(
         current_va = unwind.end_va();
     }
 
+    // Can the image keep its base relocations? If not, `pinned` is the reason. If it can
+    // and they are no longer the ones it came with, `relocations` is the new table, which
+    // goes behind everything else in the section. `data` is still the unpatched image.
+    let (relocations, mut pinned) = match relocations_survive_the_rewrite(
+        ctx,
+        &RelocationInputs {
+            opts,
+            resolved_hooks,
+            data: &data,
+            trampolines: &trampolines,
+            trampoline_notes: &trampoline_notes,
+            init_code: &init_code,
+            persistent_window: persistent_addr.map(|va| (va, persistent_displaced_len)),
+            section_va: new_section_va,
+            free_va: current_va,
+        },
+    ) {
+        Ok(table) => (table, None),
+        Err(reason) => (None, Some(reason)),
+    };
+    if let Some(table) = &relocations {
+        current_va = table.end_va();
+    }
+
     // Compute total section size.
     let section_virtual_size = current_va - new_section_va;
     let section_raw_size = align_up(section_virtual_size, file_alignment);
@@ -1165,18 +1209,6 @@ fn patch_pe(
         resolved_hooks,
         persistent_addr,
     )?;
-
-    // Can the image keep its base relocations? If not, `pinned` is the reason.
-    let mut pinned = relocations_survive_the_rewrite(
-        ctx,
-        opts,
-        resolved_hooks,
-        &data,
-        &trampolines,
-        persistent_addr,
-        persistent_displaced_len,
-    )
-    .err();
 
     // Check we have room for a new section header.
     // The section header table follows the optional header. We need 40 bytes.
@@ -1296,7 +1328,7 @@ fn patch_pe(
 
     // Update PE headers. An image that could be loaded anywhere and no longer can is worth
     // a warning; one that was tied to its base before loses nothing.
-    let loses_its_relocations = pinned.filter(|_| is_relocatable(&data, ctx));
+    let was_relocatable = is_relocatable(&data, ctx);
     update_pe_headers(
         &mut data,
         ctx,
@@ -1314,8 +1346,14 @@ fn patch_pe(
         unwind.install(&mut data, ctx, new_section_va, new_section_raw_offset)?;
     }
 
-    if let Some(reason) = loses_its_relocations {
-        warn_pinned(ctx, reason);
+    // The same for the new base relocation table, unless the image lost its relocations
+    // after the table was laid out (no room for the section header: the space stays unused).
+    match (&pinned, &relocations) {
+        (Some(reason), _) if was_relocatable => warn_pinned(ctx, reason),
+        (None, Some(table)) => {
+            table.install(&mut data, ctx, new_section_va, new_section_raw_offset)?;
+        }
+        _ => {}
     }
 
     let segment_size = section_raw_size;

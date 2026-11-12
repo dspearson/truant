@@ -8,8 +8,9 @@
 //! patched jumps are all relative — so the relocations can stay exactly as they were.
 //!
 //! 32-bit images are a different matter: their trampolines address the coverage data by
-//! absolute address, and those addresses have no relocations, so the rewrite still pins
-//! them to their base (`tests/pe_e2e.rs` holds that behaviour).
+//! absolute address, and nearly every block starts with an instruction that holds a
+//! relocated address. Such an image, and a 64-bit one with a relocation in a patched
+//! window, gets a new relocation table; `tests/pe_relocations.rs` holds those tests.
 //!
 //! The tests skip when Wine or MinGW is missing.
 

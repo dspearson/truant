@@ -29,9 +29,17 @@
 //! code report the absolute words they write (a trampoline in its [`TrampolineNotes`]), for
 //! each of them to get an entry of its own.
 //!
-//! The entries of the rewritten image then go into a new table ([`RelocTable`], written by
-//! [`encode_table`]) in the section the rewrite adds, and the data directory is pointed at
-//! it. The table of the image cannot grow where it is; it stays in its section, unused.
+//! [`plan`] puts that together: the entries of the image, without those in patched windows,
+//! with those for the copies and with those for the added code. If that is no change at all
+//! (a 64-bit image without an address in a patched window, which is nearly all of them),
+//! the table of the image stays as it is. Otherwise the entries go into a new table
+//! ([`RelocTable`], written by [`encode_table`]) in the section the rewrite adds, and the
+//! data directory is pointed at it. The table of the image cannot grow where it is; it
+//! stays in its section, unused.
+//!
+//! What this module does not cover, and the patcher therefore still answers by tying the
+//! image to its preferred base: hook trampolines and shellcode, and the wrapper of
+//! persistent mode (an entry in the window that persistent mode patches is refused here).
 //!
 //! # How "exact" is decided
 //!
@@ -79,6 +87,12 @@ const REL_BASED_HIGHLOW: u16 = 3;
 const REL_BASED_DIR64: u16 = 10;
 /// Size of the `JMP rel32` back to the original code that ends a trampoline.
 const JUMP_BACK: usize = 5;
+/// Size of the `JMP rel32` that replaces the start of a block: at least that many bytes of
+/// a patched block are overwritten.
+const PATCH: usize = 5;
+/// `IMAGE_FILE_RELOCS_STRIPPED` in the file header: the image has no base relocations and
+/// can only be loaded at its preferred base.
+const RELOCS_STRIPPED: u16 = 0x0001;
 
 /// What a base relocation does to its word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -143,8 +157,11 @@ pub enum Refusal {
     Table(String),
     /// The entry for the word at `va` belongs to code the rewrite moves, and where it
     /// belongs in the moved code cannot be told exactly. `why` completes the sentence "the
-    /// base relocation at … lies in code that the rewrite moves into a trampoline, and …".
+    /// base relocation at … lies in code that the rewrite moves, and …".
     NotMoved { va: u64, why: &'static str },
+    /// What the rewrite is about to do does not add up. Not expected to happen; a wrong
+    /// table is not written on the strength of it.
+    Inconsistent(&'static str),
 }
 
 impl std::fmt::Display for Refusal {
@@ -155,10 +172,36 @@ impl std::fmt::Display for Refusal {
             }
             Refusal::NotMoved { va, why } => write!(
                 f,
-                "the base relocation at 0x{va:x} lies in code that the rewrite moves into a \
-                 trampoline, and {why}"
+                "the base relocation at 0x{va:x} lies in code that the rewrite moves, and {why}"
             ),
+            Refusal::Inconsistent(what) => {
+                write!(f, "no base relocation table can be written: {what}")
+            }
         }
+    }
+}
+
+/// Everything that stood in the way of a new table: the first [`Refusal`], and how many
+/// more there were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub first: Refusal,
+    pub others: usize,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.first)?;
+        match self.others {
+            0 => Ok(()),
+            others => write!(f, " ({others} more like it)"),
+        }
+    }
+}
+
+impl From<Refusal> for Refused {
+    fn from(first: Refusal) -> Self {
+        Refused { first, others: 0 }
     }
 }
 
@@ -573,6 +616,213 @@ impl RelocTable {
         data[entry + 4..entry + 8].copy_from_slice(&size.to_le_bytes());
         Ok(())
     }
+}
+
+/// What a coverage rewrite is about to do to an image, as far as its base relocations are
+/// concerned.
+#[derive(Debug, Clone, Copy)]
+pub struct Rewrite<'a> {
+    pub ctx: &'a PeContext,
+    /// The image before anything in it is patched.
+    pub data: &'a [u8],
+    /// The coverage trampolines, each with the block whose first instructions it takes.
+    pub trampolines: &'a [(&'a BasicBlock, Trampoline)],
+    /// What the generator said about each trampoline, in the same order.
+    pub notes: &'a [TrampolineNotes],
+    /// Where the init code is.
+    pub init_va: u64,
+    /// Offsets into the init code of the words that hold an absolute address.
+    pub init_absolute_words: &'a [usize],
+    /// A window whose instructions move into code this module knows nothing about (the
+    /// entry of persistent mode, which runs in a wrapper), as `(address, length)`.
+    pub opaque_window: Option<(u64, usize)>,
+    /// Where the section that the rewrite adds starts: the end of the image as it is.
+    pub section_va: u64,
+}
+
+/// What becomes of the base relocations of a rewritten image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// The table of the image is right for the rewritten image too: no entry lies in a
+    /// patched window and the added code needs none. Or the image has no entries and says
+    /// that its relocations were stripped: the loader never moves it.
+    Unchanged,
+    /// The rewritten image needs a new table with exactly these entries, which are in
+    /// address order.
+    Rebuilt(Vec<Fixup>),
+}
+
+/// Work out the base relocations of the rewritten image: the entries of the image, without
+/// those in patched windows, with those for the copies of the patched instructions
+/// ([`moved_fixups`]) and with one for each absolute word the added code holds.
+///
+/// Either every entry can be accounted for or the answer is [`Refused`]; there is no
+/// table that is right "mostly". All refusals are logged at debug level.
+pub fn plan(rewrite: &Rewrite<'_>) -> Result<Plan, Refused> {
+    let Rewrite { ctx, data, .. } = *rewrite;
+
+    let base = ctx.image_base;
+    let rva_of = |va: u64| va.checked_sub(base).and_then(|rva| u32::try_from(rva).ok());
+    let image_end = rva_of(rewrite.section_va).ok_or(Refusal::Inconsistent(
+        "the added section is not inside the address range of the image",
+    ))?;
+    let table = read_table(data, ctx, image_end).map_err(Refusal::Table)?;
+
+    // The loader never moves an image whose relocations were stripped: there is nothing
+    // to keep right in it, and the added code needs no entries either. (An image that says
+    // so and has entries all the same is treated like any other, so that its table is
+    // right whichever of the two a loader believes.)
+    let characteristics = (ctx.coff_header_offset as usize)
+        .checked_add(18)
+        .and_then(|at| data.get(at..at.checked_add(2)?));
+    let stripped =
+        characteristics.is_some_and(|c| u16::from_le_bytes([c[0], c[1]]) & RELOCS_STRIPPED != 0);
+    if stripped && table.is_empty() {
+        return Ok(Plan::Unchanged);
+    }
+
+    if rewrite.notes.len() != rewrite.trampolines.len() {
+        return Err(Refusal::Inconsistent("not every trampoline has its notes").into());
+    }
+    let bitness = if ctx.is_64bit { 64 } else { 32 };
+
+    // The entries whose words overlap the `len` bytes at `va`, as a range of the table.
+    let entries_in = |va: u64, len: usize| {
+        let start = va.saturating_sub(base);
+        let end = start.saturating_add(len as u64);
+        let first = table.partition_point(|fixup| fixup.end() <= start);
+        let count = table[first..]
+            .iter()
+            .take_while(|fixup| u64::from(fixup.rva) < end)
+            .count();
+        first..first + count
+    };
+    // The entry for an absolute word that a generator reported.
+    let own_word = |code_va: u64, offset: usize| {
+        code_va
+            .checked_add(offset as u64)
+            .and_then(rva_of)
+            .map(|rva| Fixup {
+                rva,
+                kind: FixupKind::HighLow,
+            })
+            .ok_or(Refusal::Inconsistent(
+                "an absolute word of the added code is not inside the image",
+            ))
+    };
+
+    let mut refused: Vec<Refusal> = Vec::new();
+    let mut gone = vec![false; table.len()];
+    let mut moved: Vec<Fixup> = Vec::new();
+    let mut own: Vec<Fixup> = Vec::new();
+
+    if let Some((va, len)) = rewrite.opaque_window {
+        refused.extend(
+            table[entries_in(va, len)]
+                .iter()
+                .map(|fixup| Refusal::NotMoved {
+                    va: base + u64::from(fixup.rva),
+                    why: "that code is the entry of persistent mode, which runs in a wrapper \
+                          this is not worked out for",
+                }),
+        );
+    }
+
+    for ((block, tramp), notes) in rewrite.trampolines.iter().zip(rewrite.notes) {
+        for &offset in &notes.absolute_words {
+            match own_word(tramp.va, offset) {
+                Ok(fixup) => own.push(fixup),
+                Err(refusal) => refused.push(refusal),
+            }
+        }
+
+        // The jump that replaces the window is at least five bytes long.
+        let range = entries_in(block.va, block.displaced_len.max(PATCH));
+        let in_window = &table[range.clone()];
+        let Some(first) = in_window.first() else {
+            continue;
+        };
+        // A window the file does not store is not patched (see `write_branch`).
+        let stored = usize::try_from(block.file_offset)
+            .ok()
+            .and_then(|at| at.checked_add(block.displaced_len.max(PATCH)))
+            .is_some_and(|end| end <= data.len());
+        let result = if !stored {
+            Err(Refusal::NotMoved {
+                va: base + u64::from(first.rva),
+                why: "the file does not store its block",
+            })
+        } else if block.displaced_bytes.len() != block.displaced_len {
+            Err(Refusal::Inconsistent(
+                "a block does not come with all of its bytes",
+            ))
+        } else if gone[range.clone()].contains(&true) {
+            Err(Refusal::Inconsistent(
+                "two patched windows share a relocation",
+            ))
+        } else {
+            moved_fixups(block, tramp, notes.displaced, in_window, base, bitness)
+        };
+        match result {
+            Ok(in_copy) => {
+                gone[range].fill(true);
+                moved.extend(in_copy);
+            }
+            Err(refusal) => refused.push(refusal),
+        }
+    }
+
+    for &offset in rewrite.init_absolute_words {
+        match own_word(rewrite.init_va, offset) {
+            Ok(fixup) => own.push(fixup),
+            Err(refusal) => refused.push(refusal),
+        }
+    }
+
+    if let Some(first) = refused.first().cloned() {
+        for refusal in &refused {
+            tracing::debug!("base relocations: {refusal}");
+        }
+        return Err(Refused {
+            first,
+            others: refused.len() - 1,
+        });
+    }
+    if moved.is_empty() && own.is_empty() {
+        return Ok(Plan::Unchanged);
+    }
+    if directory_entry(data, ctx).is_none() {
+        return Err(Refusal::Table(
+            "the image has no base relocation directory that could point at a table".into(),
+        )
+        .into());
+    }
+
+    let mut fixups: Vec<Fixup> = table
+        .iter()
+        .zip(&gone)
+        .filter(|&(_, &gone)| !gone)
+        .map(|(&fixup, _)| fixup)
+        .collect();
+    let kept = fixups.len();
+    fixups.extend_from_slice(&moved);
+    fixups.extend_from_slice(&own);
+    fixups.sort_unstable();
+    if fixups
+        .windows(2)
+        .any(|pair| pair[0].end() > u64::from(pair[1].rva))
+    {
+        return Err(
+            Refusal::Inconsistent("two entries of the new table change the same bytes").into(),
+        );
+    }
+    tracing::info!(
+        "base relocations: {kept} kept, {} moved into trampolines with their instructions, \
+         {} added for the addresses in the new code",
+        moved.len(),
+        own.len(),
+    );
+    Ok(Plan::Rebuilt(fixups))
 }
 
 #[cfg(test)]
@@ -1263,5 +1513,394 @@ mod tests {
         assert_eq!(data, before_without);
         put_u32(&mut data, dir - 5 * 8 - 4, 16);
         assert_eq!(data, before);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // The entries of a rewritten image
+    // -----------------------------------------------------------------------------------
+
+    /// RVA at which the rewrite of a test image adds its section: the end of the image.
+    const ADDED: u32 = 0x4000;
+    /// RVA of the init code in the tests.
+    const INIT: u32 = 0x4010;
+    /// `mov eax, [0x403000]`: a window with an address at offset 1.
+    const LOAD: [u8; 5] = [0xA1, 0x00, 0x30, 0x40, 0x00];
+
+    /// A block of five-byte window `bytes` at `rva` of the `.text` section of a test image.
+    fn block_in_text(base: u64, rva: u32, bytes: &[u8]) -> BasicBlock {
+        BasicBlock {
+            va: base + u64::from(rva),
+            file_offset: u64::from(rva - 0x1000 + 0x200),
+            displaced_len: bytes.len(),
+            displaced_bytes: bytes.to_vec(),
+            block_id: 7,
+        }
+    }
+
+    /// What a 32-bit generator says about a trampoline of [`trampoline`] with 46 bytes of
+    /// its own: three absolute words, and where the copy is.
+    fn notes32(copy: (usize, usize)) -> TrampolineNotes {
+        TrampolineNotes {
+            absolute_words: vec![3, 10, 20],
+            displaced: Some(copy),
+        }
+    }
+
+    /// The plan for a rewrite of `data` with these trampolines and nothing else.
+    fn plan_for(
+        data: &[u8],
+        ctx: &PeContext,
+        trampolines: &[(&BasicBlock, Trampoline)],
+        notes: &[TrampolineNotes],
+    ) -> Result<Plan, Refused> {
+        plan(&Rewrite {
+            ctx,
+            data,
+            trampolines,
+            notes,
+            init_va: ctx.image_base + u64::from(INIT),
+            init_absolute_words: &[],
+            opaque_window: None,
+            section_va: ctx.image_base + u64::from(ADDED),
+        })
+    }
+
+    #[test]
+    fn the_new_table_keeps_moves_and_adds_entries() {
+        // Entries: in the window, elsewhere in the code, and in another page.
+        let mut table = reloc_block(0x1000, &[(3, 0x011), (3, 0x100)]);
+        table.extend_from_slice(&reloc_block(0x2000, &[(3, 0x008), (0, 0)]));
+        let data = image(false, &table);
+        let ctx = PeContext::parse(&data).unwrap();
+        let block = block_at(BASE32, &LOAD);
+        let (tramp, copy) = trampoline(&block, BASE32, 46, 32);
+        let trampolines = [(&block, tramp)];
+        let notes = [notes32(copy)];
+
+        let rewrite = Rewrite {
+            ctx: &ctx,
+            data: &data,
+            trampolines: &trampolines,
+            notes: &notes,
+            init_va: BASE32 + u64::from(INIT),
+            init_absolute_words: &[13, 38],
+            opaque_window: None,
+            section_va: BASE32 + u64::from(ADDED),
+        };
+        assert_eq!(
+            plan(&rewrite),
+            Ok(Plan::Rebuilt(vec![
+                // Kept: the two entries outside the window.
+                high_low(0x1100),
+                high_low(0x2008),
+                // Added: the two words of the init code and the three of the trampoline.
+                high_low(INIT + 13),
+                high_low(INIT + 38),
+                high_low(TRAMPOLINE + 3),
+                high_low(TRAMPOLINE + 10),
+                high_low(TRAMPOLINE + 20),
+                // Moved: the entry of the window, to the copy behind the 46 bytes.
+                high_low(TRAMPOLINE + 46 + 1),
+            ]))
+        );
+
+        // An image without a table of its own (but with a place to point at one from)
+        // gets one for the added code.
+        let mut bare = image(false, &[]);
+        let bare_ctx = PeContext::parse(&bare).unwrap();
+        put_u32(&mut bare, directory_offset(false), 0);
+        assert_eq!(
+            plan_for(&bare, &bare_ctx, &trampolines, &notes),
+            Ok(Plan::Rebuilt(vec![
+                high_low(TRAMPOLINE + 3),
+                high_low(TRAMPOLINE + 10),
+                high_low(TRAMPOLINE + 20),
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_64_bit_image_keeps_its_table_unless_a_window_holds_an_entry() {
+        let data = image(true, &reloc_block(0x1000, &[(10, 0x013), (10, 0x100)]));
+        let ctx = PeContext::parse(&data).unwrap();
+
+        // push rbp ; mov rbp, rsp ; nop, and the entries are elsewhere: nothing changes.
+        let plain = block_in_text(BASE64, 0x1040, &[0x55, 0x48, 0x89, 0xE5, 0x90]);
+        let (tramp, _) = trampoline(&plain, BASE64, 37, 64);
+        let trampolines = [(&plain, tramp)];
+        let notes = [TrampolineNotes::default()];
+        assert_eq!(
+            plan_for(&data, &ctx, &trampolines, &notes),
+            Ok(Plan::Unchanged)
+        );
+
+        // push rbp ; movabs rax, 0x140003000, with the entry on the address: a new table,
+        // in which that entry is in the copy.
+        let window = [
+            0x55, 0x48, 0xB8, 0x00, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,
+        ];
+        let block = block_at(BASE64, &window);
+        let (tramp, _) = trampoline(&block, BASE64, 37, 64);
+        let trampolines = [(&block, tramp)];
+        assert_eq!(
+            plan_for(&data, &ctx, &trampolines, &notes),
+            Ok(Plan::Rebuilt(vec![
+                dir64(0x1100),
+                dir64(TRAMPOLINE + 37 + 3)
+            ]))
+        );
+    }
+
+    #[test]
+    fn an_image_the_loader_never_moves_is_left_alone() {
+        let block = block_at(BASE32, &LOAD);
+        let (tramp, copy) = trampoline(&block, BASE32, 46, 32);
+        let trampolines = [(&block, tramp)];
+        let notes = [notes32(copy)];
+
+        // IMAGE_FILE_RELOCS_STRIPPED and no entries: even the absolute words of the added
+        // code need nothing.
+        let mut fixed = image(false, &[]);
+        put_u16(&mut fixed, 0x56, 0x0003);
+        let ctx = PeContext::parse(&fixed).unwrap();
+        assert_eq!(
+            plan_for(&fixed, &ctx, &trampolines, &notes),
+            Ok(Plan::Unchanged)
+        );
+        // Without the flag, an image without entries says that it can be put anywhere as
+        // it is. The added code cannot, and gets its entries.
+        put_u16(&mut fixed, 0x56, 0x0002);
+        assert!(matches!(
+            plan_for(&fixed, &ctx, &trampolines, &notes),
+            Ok(Plan::Rebuilt(fixups)) if fixups.len() == 3
+        ));
+
+        // The flag on an image that has entries all the same: its table is kept right, for
+        // a loader that reads it.
+        let mut both = image(false, &reloc_block(0x1000, &[(3, 0x011), (3, 0x100)]));
+        put_u16(&mut both, 0x56, 0x0003);
+        let ctx = PeContext::parse(&both).unwrap();
+        assert!(matches!(
+            plan_for(&both, &ctx, &trampolines, &notes),
+            Ok(Plan::Rebuilt(fixups)) if fixups.len() == 5 && fixups[0] == high_low(0x1100)
+        ));
+    }
+
+    #[test]
+    fn an_entry_in_the_window_of_persistent_mode_is_refused() {
+        let data = image(true, &reloc_block(0x1000, &[(10, 0x013), (10, 0x100)]));
+        let ctx = PeContext::parse(&data).unwrap();
+        let with_window = |opaque_window| {
+            plan(&Rewrite {
+                ctx: &ctx,
+                data: &data,
+                trampolines: &[],
+                notes: &[],
+                init_va: BASE64 + u64::from(INIT),
+                init_absolute_words: &[],
+                opaque_window,
+                section_va: BASE64 + u64::from(ADDED),
+            })
+        };
+        let refused = with_window(Some((BASE64 + 0x1010, 11))).unwrap_err();
+        assert_eq!(refused.others, 0);
+        assert!(
+            matches!(refused.first, Refusal::NotMoved { va, why }
+                if va == BASE64 + 0x1013 && why.contains("persistent mode")),
+            "{refused:?}"
+        );
+        // The last byte of the entry is enough, and so is its first.
+        assert!(with_window(Some((BASE64 + 0x101A, 5))).is_err());
+        assert!(with_window(Some((BASE64 + 0x100E, 6))).is_err());
+        // A window next to the entry, on either side, is none of its business.
+        assert_eq!(with_window(Some((BASE64 + 0x101B, 5))), Ok(Plan::Unchanged));
+        assert_eq!(with_window(Some((BASE64 + 0x100E, 5))), Ok(Plan::Unchanged));
+        assert_eq!(with_window(None), Ok(Plan::Unchanged));
+    }
+
+    #[test]
+    fn every_refusal_is_counted_and_the_first_is_told() {
+        // Two windows, each with an entry that is not on an address: on the opcode of the
+        // first, and one byte into the address of the second (so that it ends behind it).
+        let table = reloc_block(0x1000, &[(3, 0x010), (3, 0x042)]);
+        let data = image(false, &table);
+        let ctx = PeContext::parse(&data).unwrap();
+        let first = block_at(BASE32, &[0xA1, 0x00, 0x30, 0x40, 0x00, 0x90, 0x90]);
+        let second = block_in_text(BASE32, 0x1040, &LOAD);
+        let (first_tramp, first_copy) = trampoline(&first, BASE32, 46, 32);
+        let (mut second_tramp, second_copy) = trampoline(&second, BASE32, 46, 32);
+        second_tramp.va += 0x100;
+        let trampolines = [(&first, first_tramp), (&second, second_tramp)];
+        let notes = [notes32(first_copy), notes32(second_copy)];
+
+        let refused = plan_for(&data, &ctx, &trampolines, &notes).unwrap_err();
+        assert_eq!(
+            refused,
+            Refused {
+                first: Refusal::NotMoved {
+                    va: BASE32 + 0x1010,
+                    why: "it is not on the address operand of one instruction",
+                },
+                others: 1,
+            }
+        );
+        let told = refused.to_string();
+        assert!(
+            told.starts_with("the base relocation at 0x401010 lies in code that the rewrite moves")
+                && told.ends_with("(1 more like it)"),
+            "{told}"
+        );
+
+        // A table that cannot be read stops everything, with what is wrong with it.
+        let unread = image(false, &reloc_block(0x1000, &[(4, 0x010), (0, 0x1234)]));
+        let refused = plan_for(&unread, &ctx, &trampolines, &notes).unwrap_err();
+        assert!(
+            matches!(&refused.first, Refusal::Table(what) if what.contains("type 4")),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .starts_with("its base relocation table cannot be rebuilt: "),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_window_that_will_not_be_patched_keeps_the_image_where_it_is() {
+        // The patcher leaves a block alone whose window the file does not hold to the end.
+        // Its entry must then stay where it is, which is not worked out: refused.
+        let data = image(false, &reloc_block(0x1000, &[(3, 0x011), (0, 0)]));
+        let ctx = PeContext::parse(&data).unwrap();
+        let mut block = block_at(BASE32, &LOAD);
+        let (tramp, copy) = trampoline(&block, BASE32, 46, 32);
+        block.file_offset = data.len() as u64 - 4;
+        let trampolines = [(&block, tramp)];
+        let notes = [notes32(copy)];
+        let refused = plan_for(&data, &ctx, &trampolines, &notes).unwrap_err();
+        assert!(
+            matches!(refused.first, Refusal::NotMoved { va, why }
+                if va == BASE32 + 0x1011 && why == "the file does not store its block"),
+            "{refused:?}"
+        );
+
+        // Without an entry in its window, such a block is no obstacle.
+        let elsewhere = image(false, &reloc_block(0x1000, &[(3, 0x100), (0, 0)]));
+        assert!(matches!(
+            plan_for(&elsewhere, &ctx, &trampolines, &notes),
+            Ok(Plan::Rebuilt(fixups)) if fixups.len() == 4
+        ));
+
+        // A window shorter than the jump that replaces it: the jump takes five bytes, so
+        // an entry behind the window's own bytes is hit too. `push eax ; nop`, then an
+        // address the block does not own.
+        let short = block_at(BASE32, &[0x50, 0x90]);
+        let (tramp, copy) = trampoline(&short, BASE32, 46, 32);
+        let trampolines = [(&short, tramp)];
+        let notes = [notes32(copy)];
+        let behind = image(false, &reloc_block(0x1000, &[(3, 0x013), (0, 0)]));
+        let refused = plan_for(&behind, &ctx, &trampolines, &notes).unwrap_err();
+        assert!(
+            matches!(refused.first, Refusal::NotMoved { va, .. } if va == BASE32 + 0x1013),
+            "{refused:?}"
+        );
+        let clear = image(false, &reloc_block(0x1000, &[(3, 0x015), (0, 0)]));
+        assert!(plan_for(&clear, &ctx, &trampolines, &notes).is_ok());
+    }
+
+    #[test]
+    fn what_does_not_add_up_is_refused() {
+        let data = image(false, &reloc_block(0x1000, &[(3, 0x011), (0, 0)]));
+        let ctx = PeContext::parse(&data).unwrap();
+        let block = block_at(BASE32, &LOAD);
+        let (tramp, copy) = trampoline(&block, BASE32, 46, 32);
+        let trampolines = [(&block, tramp)];
+        let inconsistent = |result: Result<Plan, Refused>| match result {
+            Err(Refused {
+                first: Refusal::Inconsistent(what),
+                ..
+            }) => what,
+            other => panic!("expected an inconsistency, got {other:?}"),
+        };
+
+        // A trampoline without its notes.
+        assert_eq!(
+            inconsistent(plan_for(&data, &ctx, &trampolines, &[])),
+            "not every trampoline has its notes"
+        );
+        // Two absolute words of the added code that overlap.
+        let overlapping = [TrampolineNotes {
+            absolute_words: vec![3, 5],
+            displaced: Some(copy),
+        }];
+        assert_eq!(
+            inconsistent(plan_for(&data, &ctx, &trampolines, &overlapping)),
+            "two entries of the new table change the same bytes"
+        );
+        // A block that does not come with the bytes it says it has.
+        let mut short = block_at(BASE32, &LOAD);
+        short.displaced_bytes.pop();
+        let (tramp, copy) = trampoline(&block, BASE32, 46, 32);
+        assert_eq!(
+            inconsistent(plan_for(&data, &ctx, &[(&short, tramp)], &[notes32(copy)])),
+            "a block does not come with all of its bytes"
+        );
+        // Two blocks that both claim the entry.
+        let (first, copy) = trampoline(&block, BASE32, 46, 32);
+        let (mut second, _) = trampoline(&block, BASE32, 46, 32);
+        second.va += 0x100;
+        assert_eq!(
+            inconsistent(plan_for(
+                &data,
+                &ctx,
+                &[(&block, first), (&block, second)],
+                &[notes32(copy), notes32(copy)]
+            )),
+            "two patched windows share a relocation"
+        );
+        // An added section that is not behind the image base, and added code that is not.
+        let (tramp, copy) = trampoline(&block, BASE32, 46, 32);
+        let trampolines = [(&block, tramp)];
+        let notes = [notes32(copy)];
+        let mut rewrite = Rewrite {
+            ctx: &ctx,
+            data: &data,
+            trampolines: &trampolines,
+            notes: &notes,
+            init_va: BASE32 - 0x100,
+            init_absolute_words: &[13],
+            opaque_window: None,
+            section_va: BASE32 + u64::from(ADDED),
+        };
+        assert_eq!(
+            inconsistent(plan(&rewrite)),
+            "an absolute word of the added code is not inside the image"
+        );
+        rewrite.section_va = BASE32 - 0x1000;
+        assert_eq!(
+            inconsistent(plan(&rewrite)),
+            "the added section is not inside the address range of the image"
+        );
+    }
+
+    #[test]
+    fn an_image_with_no_directory_to_point_from_gets_no_new_table() {
+        let mut data = image(false, &reloc_block(0x1000, &[(3, 0x100), (0, 0)]));
+        let ctx = PeContext::parse(&data).unwrap();
+        // Fewer than six data directories.
+        put_u32(&mut data, directory_offset(false) - 5 * 8 - 4, 5);
+        let block = block_at(BASE32, &LOAD);
+        let (tramp, copy) = trampoline(&block, BASE32, 46, 32);
+        let trampolines = [(&block, tramp)];
+        let refused = plan_for(&data, &ctx, &trampolines, &[notes32(copy)]).unwrap_err();
+        assert!(
+            matches!(&refused.first, Refusal::Table(what) if what.contains("no base relocation directory")),
+            "{refused:?}"
+        );
+        // If nothing has to be said, nothing is missing.
+        assert_eq!(
+            plan_for(&data, &ctx, &trampolines, &[TrampolineNotes::default()]),
+            Ok(Plan::Unchanged)
+        );
     }
 }
