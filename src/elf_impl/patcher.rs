@@ -970,14 +970,21 @@ pub fn patch(
         set_added_segment_align(&mut data, segment_align);
     }
 
-    // Strip BTI from GNU_PROPERTY notes on AArch64.
-    // Our instrumented trampolines lack BTI landing pads, so BTI enforcement
-    // would cause SIGILL on indirect branches into the new segment.
-    strip_bti_property(&mut data);
-
-    // Same idea for x86-64: drop the CET (IBT/SHSTK) markings, see `strip_x86_cet_property`.
-    if ctx.e_machine == goblin::elf::header::EM_X86_64 {
-        strip_x86_cet_property(&mut data);
+    // A file marked as compatible with branch tracking or shadow stacks is run with them
+    // switched on. The rewritten file is not compatible: see `FeatureMarks`.
+    let marks = match ctx.e_machine {
+        goblin::elf::header::EM_AARCH64 => Some((AARCH64_BTI_GCS, "BTI/GCS")),
+        goblin::elf::header::EM_X86_64 => Some((X86_CET, "IBT/SHSTK")),
+        _ => None,
+    };
+    if let Some((marks, names)) = marks {
+        let cleared = strip_feature_marks(&mut data, marks);
+        if cleared > 0 {
+            tracing::info!(
+                "cleared {names} from {cleared} GNU property note(s): the rewritten code does \
+                 not run under them"
+            );
+        }
     }
 
     // Only blocks whose site was actually patched count as instrumented.
@@ -1154,89 +1161,46 @@ fn set_added_segment_align(data: &mut [u8], align: u64) {
     }
 }
 
-/// Clear the BTI bit from any GNU_PROPERTY AArch64 feature note.
-///
-/// AArch64 binaries compiled with BTI have a GNU_PROPERTY_TYPE_0 note containing
-/// GNU_PROPERTY_AARCH64_FEATURE_1_AND (type 0xc0000000) with bit 0 = BTI.
-/// Our instrumentation trampolines lack BTI landing pads, so we clear this bit
-/// to prevent SIGILL on indirect branches into the instrumented segment.
-fn strip_bti_property(data: &mut [u8]) {
-    const NT_GNU_PROPERTY_TYPE_0: u32 = 5;
-    const AARCH64_FEATURE_1_AND: u32 = 0xc000_0000;
-    const AARCH64_FEATURE_1_BTI: u32 = 1;
-    let gnu_magic = b"GNU\0";
-
-    // Scan for GNU note headers: [namesz=4][descsz][type=5]["GNU\0"][desc...]
-    let mut pos = 0;
-    while pos + 16 + 4 <= data.len() {
-        let namesz = u32::from_le_bytes(data[pos..pos + 4].try_into().expect("slice is 4 bytes"));
-        let descsz =
-            u32::from_le_bytes(data[pos + 4..pos + 8].try_into().expect("slice is 4 bytes"));
-        let ntype = u32::from_le_bytes(
-            data[pos + 8..pos + 12]
-                .try_into()
-                .expect("slice is 4 bytes"),
-        );
-
-        if namesz == 4
-            && ntype == NT_GNU_PROPERTY_TYPE_0
-            && pos + 16 <= data.len()
-            && data[pos + 12..pos + 16] == *gnu_magic
-        {
-            // Parse properties within the desc (starting at pos+16, length descsz).
-            let desc_start = pos + 16;
-            let desc_end = desc_start + descsz as usize;
-            if desc_end > data.len() {
-                break;
-            }
-            let mut pp = desc_start;
-            while pp + 8 <= desc_end {
-                let pr_type =
-                    u32::from_le_bytes(data[pp..pp + 4].try_into().expect("slice is 4 bytes"));
-                let pr_datasz =
-                    u32::from_le_bytes(data[pp + 4..pp + 8].try_into().expect("slice is 4 bytes"));
-                if pr_type == AARCH64_FEATURE_1_AND && pr_datasz >= 4 && pp + 8 + 4 <= desc_end {
-                    let flags_off = pp + 8;
-                    let flags = u32::from_le_bytes(
-                        data[flags_off..flags_off + 4]
-                            .try_into()
-                            .expect("slice is 4 bytes"),
-                    );
-                    if flags & AARCH64_FEATURE_1_BTI != 0 {
-                        let new_flags = flags & !AARCH64_FEATURE_1_BTI;
-                        data[flags_off..flags_off + 4].copy_from_slice(&new_flags.to_le_bytes());
-                        tracing::info!(
-                            "stripped BTI from GNU_PROPERTY at offset 0x{:x} (flags 0x{:x} → 0x{:x})",
-                            flags_off,
-                            flags,
-                            new_flags
-                        );
-                        return;
-                    }
-                }
-                // Advance: 8 (header) + datasz, aligned to 8 bytes.
-                let prop_size = 8 + ((pr_datasz as usize + 7) & !7);
-                pp += prop_size;
-            }
-        }
-        pos += 4; // notes are 4-byte aligned
-    }
+/// A feature word in a GNU property note, and the bits in it that the rewritten file must
+/// not carry: each asks the loader for a control-flow protection the rewritten code cannot
+/// run under. Unmarking the file makes the loader leave the protection off.
+#[derive(Clone, Copy)]
+struct FeatureMarks {
+    /// The property type (`pr_type`).
+    property: u32,
+    /// The bits to clear in the property's first word.
+    bits: u32,
 }
 
-/// `GNU_PROPERTY_X86_FEATURE_1_AND` property type, and its IBT and SHSTK bits.
-const GNU_PROPERTY_X86_FEATURE_1_AND: u32 = 0xc000_0002;
-const X86_FEATURE_1_IBT: u32 = 1 << 0;
-const X86_FEATURE_1_SHSTK: u32 = 1 << 1;
-
-/// Clear the IBT and SHSTK bits in every `GNU_PROPERTY_X86_FEATURE_1_AND` property found
-/// in `notes` (the bytes of a note segment or section). Returns how many were changed.
+/// x86-64: IBT (bit 0) and SHSTK (bit 1) of `GNU_PROPERTY_X86_FEATURE_1_AND`.
 ///
-/// Trampolines return into original code by hand-built control flow (a displaced
-/// `call` becomes `call .L; add [rsp], delta; jmp target`, see `x86_reloc`), and patched
-/// entry points begin with a `jmp` rather than `endbr64`. A binary still marked as CET
-/// compatible would be run with shadow stacks or branch tracking switched on by the
-/// loader and fault on those. Unmarking it makes the loader leave them off.
-fn clear_x86_cet_bits(notes: &mut [u8]) -> usize {
+/// Trampolines return into original code by hand-built control flow (a displaced `call`
+/// becomes `call .L; add [rsp], delta; jmp target`, see `x86_reloc`), which a shadow stack
+/// rejects, and patched entry points begin with a `jmp` rather than `endbr64`, which branch
+/// tracking rejects.
+const X86_CET: FeatureMarks = FeatureMarks {
+    property: 0xc000_0002,
+    bits: 0b11,
+};
+
+/// AArch64: BTI (bit 0) and GCS (bit 2) of `GNU_PROPERTY_AARCH64_FEATURE_1_AND`.
+///
+/// * BTI: a patched instruction is a `b` to the trampoline. Where it replaces the `bti`
+///   landing pad of a function or of a jump-table target, an indirect branch arrives on an
+///   instruction that is no landing pad, which is fatal in a guarded page.
+/// * GCS (the guarded control stack, a shadow stack): a displaced `bl` or `blr` becomes
+///   "load the original return address into x30, then branch", and a return hook swaps the
+///   return address. Neither pushes the address the callee's `ret` is checked against.
+///
+/// PAC (bit 1) stays: it only records how the code was compiled, nothing is switched on for it.
+const AARCH64_BTI_GCS: FeatureMarks = FeatureMarks {
+    property: 0xc000_0000,
+    bits: 0b101,
+};
+
+/// Clear `marks` in every matching property found in `notes` (the bytes of a note segment
+/// or section). Returns how many properties were changed.
+fn clear_feature_bits(notes: &mut [u8], marks: FeatureMarks) -> usize {
     const NT_GNU_PROPERTY_TYPE_0: u32 = 5;
     let read_u32 =
         |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"));
@@ -1255,19 +1219,16 @@ fn clear_x86_cet_bits(notes: &mut [u8]) -> usize {
             while pp + 8 <= desc_end {
                 let pr_type = read_u32(notes, pp);
                 let pr_datasz = read_u32(notes, pp + 4) as usize;
-                if pr_type == GNU_PROPERTY_X86_FEATURE_1_AND
-                    && pr_datasz >= 4
-                    && pp + 12 <= desc_end
-                {
+                if pr_type == marks.property && pr_datasz >= 4 && pp + 12 <= desc_end {
                     let flags = read_u32(notes, pp + 8);
-                    let cleared = flags & !(X86_FEATURE_1_IBT | X86_FEATURE_1_SHSTK);
+                    let cleared = flags & !marks.bits;
                     if cleared != flags {
                         notes[pp + 8..pp + 12].copy_from_slice(&cleared.to_le_bytes());
                         changed += 1;
                     }
                 }
                 // Properties are padded to 8 bytes in ELF64 notes.
-                pp += 8 + ((pr_datasz + 7) & !7);
+                pp = pp.saturating_add(8 + (pr_datasz.saturating_add(7) & !7));
             }
             pos = desc_end.max(pos + 4);
         } else {
@@ -1277,8 +1238,10 @@ fn clear_x86_cet_bits(notes: &mut [u8]) -> usize {
     changed
 }
 
-/// Clear the CET bits from every GNU property note in an x86-64 ELF image.
-fn strip_x86_cet_property(data: &mut [u8]) {
+/// Clear `marks` from every GNU property note of an ELF image: the note segments, which is
+/// where the loader reads them, and the `.note.gnu.property` section. Returns how many
+/// properties were changed.
+fn strip_feature_marks(data: &mut [u8], marks: FeatureMarks) -> usize {
     const PT_GNU_PROPERTY: u32 = 0x6474_e553;
     let ranges: Vec<(usize, usize)> = match goblin::elf::Elf::parse(data) {
         Ok(elf) => {
@@ -1297,8 +1260,8 @@ fn strip_x86_cet_property(data: &mut [u8]) {
             ranges
         }
         Err(e) => {
-            tracing::warn!("could not re-parse ELF to clear CET property bits: {e}");
-            return;
+            tracing::warn!("could not re-parse ELF to clear its GNU property marks: {e}");
+            return 0;
         }
     };
 
@@ -1308,14 +1271,10 @@ fn strip_x86_cet_property(data: &mut [u8]) {
             continue;
         };
         if end <= data.len() {
-            cleared += clear_x86_cet_bits(&mut data[start..end]);
+            cleared += clear_feature_bits(&mut data[start..end], marks);
         }
     }
-    if cleared > 0 {
-        tracing::info!(
-            "cleared IBT/SHSTK from {cleared} GNU property note(s): trampolines are not CET-compatible"
-        );
-    }
+    cleared
 }
 
 /// Overwrite a PT_NOTE program header entry to become PT_LOAD (public for tests).
@@ -1449,17 +1408,16 @@ mod tests {
     #[test]
     fn clear_cet_bits_clears_ibt_and_shstk_only() {
         // IBT | SHSTK | another feature bit (0x10)
-        let mut note = gnu_property_note(&[(GNU_PROPERTY_X86_FEATURE_1_AND, 0x13)]);
-        assert_eq!(clear_x86_cet_bits(&mut note), 1);
+        let mut note = gnu_property_note(&[(X86_CET.property, 0x13)]);
+        assert_eq!(clear_feature_bits(&mut note, X86_CET), 1);
         assert_eq!(flags_at(&note, 0), 0x10);
     }
 
     #[test]
     fn clear_cet_bits_skips_other_properties_and_unmarked_notes() {
         // An unrelated property first (AArch64 feature word), then the x86 one.
-        let mut note =
-            gnu_property_note(&[(0xc000_0000, 0x1), (GNU_PROPERTY_X86_FEATURE_1_AND, 0x3)]);
-        assert_eq!(clear_x86_cet_bits(&mut note), 1);
+        let mut note = gnu_property_note(&[(0xc000_0000, 0x1), (X86_CET.property, 0x3)]);
+        assert_eq!(clear_feature_bits(&mut note, X86_CET), 1);
         assert_eq!(
             flags_at(&note, 0),
             0x1,
@@ -1468,16 +1426,93 @@ mod tests {
         assert_eq!(flags_at(&note, 1), 0);
 
         // Already unmarked: nothing to do.
-        assert_eq!(clear_x86_cet_bits(&mut note), 0);
+        assert_eq!(clear_feature_bits(&mut note, X86_CET), 0);
     }
 
     #[test]
     fn clear_cet_bits_tolerates_truncated_and_garbage_input() {
-        assert_eq!(clear_x86_cet_bits(&mut []), 0);
-        assert_eq!(clear_x86_cet_bits(&mut [0xff; 7]), 0);
+        assert_eq!(clear_feature_bits(&mut [], X86_CET), 0);
+        assert_eq!(clear_feature_bits(&mut [0xff; 7], X86_CET), 0);
         // A note whose descsz claims far more than the buffer holds.
-        let mut note = gnu_property_note(&[(GNU_PROPERTY_X86_FEATURE_1_AND, 0x3)]);
+        let mut note = gnu_property_note(&[(X86_CET.property, 0x3)]);
         note[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(clear_x86_cet_bits(&mut note), 1);
+        assert_eq!(clear_feature_bits(&mut note, X86_CET), 1);
+    }
+
+    #[test]
+    fn aarch64_marks_lose_bti_and_gcs_and_keep_pac() {
+        // BTI | PAC | GCS: what `-mbranch-protection=standard` marks a file with.
+        let mut note = gnu_property_note(&[(AARCH64_BTI_GCS.property, 0b111)]);
+        assert_eq!(clear_feature_bits(&mut note, AARCH64_BTI_GCS), 1);
+        assert_eq!(flags_at(&note, 0), 0b010, "PAC stays, BTI and GCS go");
+
+        // GCS alone (a file built with `-mbranch-protection=gcs`).
+        let mut note = gnu_property_note(&[(AARCH64_BTI_GCS.property, 0b100)]);
+        assert_eq!(clear_feature_bits(&mut note, AARCH64_BTI_GCS), 1);
+        assert_eq!(flags_at(&note, 0), 0);
+
+        // The x86 word has the same bit positions for other things: it is not touched.
+        let mut note = gnu_property_note(&[(X86_CET.property, 0b111)]);
+        assert_eq!(clear_feature_bits(&mut note, AARCH64_BTI_GCS), 0);
+        assert_eq!(flags_at(&note, 0), 0b111);
+    }
+
+    /// A minimal ELF64 file whose only content is a GNU property note, described by a
+    /// `PT_NOTE` and a `PT_GNU_PROPERTY` entry as a linker does. Returns the file and the
+    /// offset of the note.
+    fn elf_with_property_note(machine: u16, props: &[(u32, u32)]) -> (Vec<u8>, usize) {
+        let note = gnu_property_note(props);
+        let note_off = 64 + 2 * 56;
+        let mut elf = vec![0u8; note_off];
+        elf[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&machine.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        for (i, p_type) in [goblin::elf::program_header::PT_NOTE, 0x6474_e553]
+            .into_iter()
+            .enumerate()
+        {
+            let ph = 64 + i * 56;
+            elf[ph..ph + 4].copy_from_slice(&p_type.to_le_bytes());
+            elf[ph + 4..ph + 8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+            for field in [8, 16, 24] {
+                elf[ph + field..ph + field + 8].copy_from_slice(&(note_off as u64).to_le_bytes());
+            }
+            for field in [32, 40] {
+                elf[ph + field..ph + field + 8].copy_from_slice(&(note.len() as u64).to_le_bytes());
+            }
+            elf[ph + 48..ph + 56].copy_from_slice(&8u64.to_le_bytes());
+        }
+        elf.extend_from_slice(&note);
+        (elf, note_off)
+    }
+
+    #[test]
+    fn the_marks_are_found_through_the_program_headers() {
+        let (mut elf, note_off) = elf_with_property_note(
+            goblin::elf::header::EM_AARCH64,
+            &[(AARCH64_BTI_GCS.property, 0b111)],
+        );
+        // Both entries describe the same bytes: the property is changed once.
+        assert_eq!(strip_feature_marks(&mut elf, AARCH64_BTI_GCS), 1);
+        assert_eq!(flags_at(&elf[note_off..], 0), 0b010);
+        assert_eq!(strip_feature_marks(&mut elf, AARCH64_BTI_GCS), 0);
+    }
+
+    #[test]
+    fn bytes_that_look_like_a_note_outside_the_note_segments_are_left_alone() {
+        // The old AArch64 code searched the whole file for something shaped like a property
+        // note, code and data included.
+        let (mut elf, _) = elf_with_property_note(goblin::elf::header::EM_AARCH64, &[]);
+        let lookalike = gnu_property_note(&[(AARCH64_BTI_GCS.property, 0b001)]);
+        let at = elf.len();
+        elf.extend_from_slice(&lookalike);
+        assert_eq!(strip_feature_marks(&mut elf, AARCH64_BTI_GCS), 0);
+        assert_eq!(&elf[at..], &lookalike[..]);
     }
 }
