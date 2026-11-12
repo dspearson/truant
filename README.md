@@ -420,6 +420,11 @@ src/
   detect.rs                 Binary format and architecture detection
   patcher.rs                Shared PatchResult / InstrumentationOptions types
   disasm.rs                 ELF basic block detection, shared FNV block ID hash
+  elf_targets.rs            Where ELF code can be entered: unwind tables, pointers, jump tables
+  x86_blocks.rs             Basic block discovery shared by ELF, Mach-O and PE (x86 / x86-64)
+  x86_reloc.rs              Relocation of displaced x86 instructions into a trampoline
+  plan.rs                   Reconciliation of everything that overwrites original code
+  addr.rs                   Checked arithmetic for rel32 displacements and reach
   hooks.rs                  TOML config parsing, symbol resolution (all formats)
   hook_trampoline.rs        Hook trampoline codegen (x86_64 / PE32 / AArch64 dispatch)
   trampoline.rs             Coverage trampoline + init code (ELF x86_64)
@@ -444,6 +449,8 @@ src/
     mod.rs                  Module root
     patcher.rs              PE patching (.trcov section, PE32/PE64 init, persistent)
     code_builder.rs         CodeBuilder with label/fixup system for PE init codegen
+    reloc.rs                Base relocations of the rewritten image (new table in .trcov)
+    unwind.rs               Function table and unwind information for the coverage trampolines
     context.rs              PeBinaryContext wrapper
   pe_disasm.rs              PE basic block detection (32-bit + 64-bit)
 
@@ -479,7 +486,7 @@ src/
 
 ```sh
 cargo build              # debug build
-cargo test -- --test-threads=1   # everything; takes about six minutes
+cargo test -- --test-threads=1   # everything; ten to fifteen minutes
 cargo build --release    # optimised build
 ```
 
@@ -497,6 +504,14 @@ cargo build --release    # optimised build
 | `validate_e2e` | `--validate`: the time limit, and the shared-memory segment being removed after a normal exit, a crash and a timeout |
 | `heap_san_inline_e2e` | The inline heap sanitiser of static binaries |
 | `pe_e2e` | PE32/PE64 structural validation, headers, entry points, hooks, heap/sidecar sanitiser, auto-strip, DLL .reloc |
+| `pe_blocks`, `pe_switch`, `pe_coff_symbols`, `pe_hostile`, `pe_options` | PE block discovery, jump tables (RVA tables and tables inside `.text`), COFF symbols, hostile headers, options that are refused |
+| `pe_shm`, `pe_dll`, `pe_hooks`, `pe_import_hooks`, `pe_hook_layout`, `pe_hook_stack_pointer`, `pe_replace_callee_pops`, `pe_sanitiser`, `sanitiser_windows` | Mostly under Wine: coverage reaching the fuzzer's shared memory, DLL entry code, hooks (imports, the stack pointer a handler sees, `ret N`), the heap sanitiser DLL |
+| `pe_aslr`, `pe_relocations`, `pe_unwind` | Base relocations of a rewritten image (the new table, a load at another base under Wine, what is said when they are taken away), function table and unwind information for the coverage trampolines |
+| `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads), symbol resolution, vector state, the C header |
+| `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli` | The preload heap sanitiser and the sidecar sanitiser on Linux, and what the command line prints |
+| `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
+| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`): calls, data in the text, exclusive sequences, init code, persistent mode, hooks, clang-built programs |
+| `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
 
 Tests that need a tool that is not installed (g++, musl-gcc, MinGW, Wine, AFL++, a Rust compiler)
 print `SKIP` and pass. The AFL++ campaign that looks for a planted crash (about a minute) and the
