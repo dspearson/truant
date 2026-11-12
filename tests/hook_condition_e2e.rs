@@ -345,6 +345,7 @@ fn run_windows(bits32: bool) {
                 .arg(&output)
                 .args(args.iter().map(|a| format!("{a:x}")))
                 .env("WINEDEBUG", "-all")
+                .env("WINEDLLOVERRIDES", "winedbg.exe=d")
                 .output()
                 .expect("wine");
             let fired = fired_set(&String::from_utf8_lossy(&run.stdout));

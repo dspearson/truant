@@ -417,6 +417,7 @@ pub fn run_wine(binary: &Path) -> Option<(i32, String, String)> {
     let result = Command::new("wine64")
         .arg(binary)
         .env("WINEDEBUG", "-all")
+        .env("WINEDLLOVERRIDES", "winedbg.exe=d")
         .output();
     match result {
         Ok(output) => {

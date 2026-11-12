@@ -98,6 +98,7 @@ impl WindowsFixture {
             .current_dir(self.path())
             .stdin(Stdio::null())
             .env("WINEDEBUG", "-all")
+            .env("WINEDLLOVERRIDES", "winedbg.exe=d")
             .envs(env.iter().copied());
         run_command_with_limit(cmd, Duration::from_secs(180))
     }

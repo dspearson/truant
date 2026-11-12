@@ -468,6 +468,7 @@ impl Fixture {
             Some(_) => Command::new("wine64")
                 .arg(binary)
                 .env("WINEDEBUG", "-all")
+                .env("WINEDLLOVERRIDES", "winedbg.exe=d")
                 .output()
                 .expect("wine did not start"),
         };

@@ -94,6 +94,12 @@ pub fn run_wine_capture(exe: &Path, args: &[&str]) -> Outcome {
 }
 
 /// As [`run_wine_capture`] with extra environment variables and an explicit limit.
+///
+/// Wine's crash debugger is switched off (`winedbg.exe=d`): when a program crashes, Wine
+/// starts `winedbg --auto`, which inherits the pipes of the run and outlives the time limit
+/// (only `wine64` is killed), so a test of a crashing program hung for ten minutes and
+/// more instead of failing. Without the debugger the program just ends with its exception
+/// code.
 pub fn run_wine_with_limit(
     exe: &Path,
     args: &[&str],
@@ -101,7 +107,10 @@ pub fn run_wine_with_limit(
     limit: Duration,
 ) -> Outcome {
     let mut cmd = Command::new("wine64");
-    cmd.arg(exe).args(args).env("WINEDEBUG", "-all");
+    cmd.arg(exe)
+        .args(args)
+        .env("WINEDEBUG", "-all")
+        .env("WINEDLLOVERRIDES", "winedbg.exe=d");
     for (k, v) in envs {
         cmd.env(k, v);
     }

@@ -450,6 +450,7 @@ fn run_windows(bits32: bool) {
             .arg(output)
             .args(args)
             .env("WINEDEBUG", "-all")
+            .env("WINEDLLOVERRIDES", "winedbg.exe=d")
             .output()
             .expect("wine");
         assert!(
