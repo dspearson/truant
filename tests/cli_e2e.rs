@@ -231,3 +231,47 @@ fn the_help_text_says_what_instrument_modules_filters() {
     );
     assert!(!entry.contains("shared libraries"), "{entry}");
 }
+
+/// A return hook on AArch64 code is applied with a warning: on real hardware it failed on a
+/// few functions in a hundred for reasons that are not understood. Other hook modes say
+/// nothing of the kind.
+#[cfg(feature = "aarch64")]
+#[test]
+fn a_return_hook_on_aarch64_code_comes_with_a_warning() {
+    // A clang-built AArch64 program; `add3` is a small function that calls nothing.
+    let program = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/aarch64/prog_O2.elf"
+    );
+    let warning = truant::plan::AARCH64_RETURN_HOOK_WARNING;
+    for (mode, warned) in [("return", true), ("pre", false), ("post", false)] {
+        let dir = test_dir();
+        let hooks = write_hooks(
+            dir.path(),
+            "a64",
+            &format!(
+                "[[hook]]\ntarget = \"add3\"\nmode = \"{mode}\"\n\
+                 shellcode = [0xC0, 0x03, 0x5F, 0xD6]\n"
+            ),
+        );
+        let out = truant()
+            .arg(program)
+            .arg("-o")
+            .arg(dir.path().join("out"))
+            .arg("--no-coverage")
+            .arg("--hooks")
+            .arg(&hooks)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{mode}: {stderr}");
+        assert_eq!(
+            stderr.contains(warning),
+            warned,
+            "{mode} hook: unexpected log output:\n{stderr}"
+        );
+        if warned {
+            assert!(stderr.contains("WARN"), "{stderr}");
+        }
+    }
+}

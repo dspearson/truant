@@ -398,7 +398,8 @@ What is known not to work, or has not been run where it would have to run:
   functions of `ls` and on 8 of the 239 functions of `sort` (not counting the functions for which
   it is refused with an error). The
   cause has not been investigated. `pre` and `post` hooks went through the same sweep without a
-  failure. No return hook can be unwound through, on any architecture.
+  failure. Truant warns when it applies a return hook to AArch64 code. No return hook can be
+  unwound through, on any architecture.
 - **One library handler per 32-bit PE file.** In a 32-bit image only the first handler that lives
   in a hook library would be called through the right address, so a second one is refused.
   `shellcode` handlers are not limited, and neither are 64-bit images.

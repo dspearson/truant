@@ -232,8 +232,21 @@ pub fn check_aarch64_return_hooks(
             pc += 4;
         }
     }
+    if hooks.iter().any(|h| h.mode == HookMode::Return) {
+        tracing::warn!("{AARCH64_RETURN_HOOK_WARNING}");
+    }
     Ok(())
 }
+
+/// What a rewrite with a return hook on AArch64 code says, whatever the function.
+///
+/// The refusal above covers what is certain to go wrong. On an AArch64 machine a return hook
+/// with a handler that does nothing also ended the program with a fatal signal on a few
+/// functions in a hundred of two system programs (`ls`, `sort`) that it lets through, and why
+/// is not known. Until it is, the hook is applied and the user is told.
+pub const AARCH64_RETURN_HOOK_WARNING: &str = "return hooks on AArch64 are not reliable: on \
+    some functions the program ends with a fatal signal when the function returns (see \
+    \"Known limitations\" in the README). `pre` and `post` hooks are not affected";
 
 /// Refuse a return hook at the entry point of an ELF file.
 ///
