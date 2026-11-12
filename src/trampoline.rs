@@ -4,6 +4,23 @@ use anyhow::{Context, Result};
 
 use crate::disasm::BasicBlock;
 
+/// Size of the coverage map in bytes: block ids are 16 bits wide.
+pub const COVERAGE_MAP_SIZE: u32 = 1 << 16;
+
+/// What the forkserver writes to the status pipe when it starts.
+///
+/// The original afl-fuzz reads the four bytes and ignores what they are. AFL++ reads options
+/// from them. A forkserver that says nothing (four zero bytes, which is what truant used to
+/// write) leaves AFL++ without the size of the target's coverage map, and it then works with
+/// the largest map it supports, 8 MiB, which it clears, classifies and compares after every
+/// execution: a fast target was fuzzed at a third of the speed or less, and the fuzzer's own
+/// maps took a hundred times the memory.
+///
+/// The word is AFL++'s option word: `FS_OPT_ENABLED` (0x80000001), `FS_OPT_MAPSIZE`
+/// (0x40000000), and the map size minus one in bits 1 to 23. No other option is set, so the
+/// fuzzer sends nothing back and the rest of the protocol is the classic one.
+pub const FORKSERVER_HELLO: u32 = 0x8000_0001 | 0x4000_0000 | ((COVERAGE_MAP_SIZE - 1) << 1);
+
 /// Size of the base data area: 8 bytes for shm_ptr + 8 bytes for prev_loc (only 2 used but aligned).
 pub const DATA_SIZE: u64 = 16;
 
@@ -442,7 +459,7 @@ pub fn generate_init_code(
             .copy_from_slice(&rel.to_le_bytes());
 
         // Forkserver protocol:
-        // 1. write(FORKSRV_FD+1, hello, 4) — announce to parent
+        // 1. write(FORKSRV_FD+1, hello, 4) — announce to parent (see FORKSERVER_HELLO)
         // 2. Loop: read(FORKSRV_FD, &cmd, 4) — wait for GO
         //    [persistent] check child_stopped → SIGCONT instead of fork
         //    fork() — child runs, parent waits
@@ -454,8 +471,9 @@ pub fn generate_init_code(
         //
         // FORKSRV_FD = 198
 
-        // mov dword [rsp], 0 ; hello message (4 zero bytes)
-        code.extend_from_slice(&[0xC7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00]);
+        // mov dword [rsp], FORKSERVER_HELLO ; the greeting, which tells AFL++ the map size
+        code.extend_from_slice(&[0xC7, 0x04, 0x24]);
+        code.extend_from_slice(&FORKSERVER_HELLO.to_le_bytes());
 
         // SYS_write(199, &hello, 4)
         code.extend_from_slice(&[0xB8]); // mov eax, 1 (SYS_write)
@@ -1249,9 +1267,10 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
         // Allocate scratch space: sub rsp, 16
         code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x10]);
 
-        // Hello: write(199, &zero, 4)
-        // mov dword [rsp], 0
-        code.extend_from_slice(&[0xC7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00]);
+        // Hello: write(199, &FORKSERVER_HELLO, 4)
+        // mov dword [rsp], FORKSERVER_HELLO
+        code.extend_from_slice(&[0xC7, 0x04, 0x24]);
+        code.extend_from_slice(&FORKSERVER_HELLO.to_le_bytes());
         // SYS_write(199, [rsp], 4)
         code.extend_from_slice(&[0xB8]);
         code.extend_from_slice(&1u32.to_le_bytes()); // SYS_write

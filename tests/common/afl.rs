@@ -21,6 +21,23 @@ use super::{Outcome, run_command_with_limit};
 
 /// Size of afl-fuzz's default coverage map.
 pub const MAP_SIZE: usize = 65536;
+
+/// The map size a forkserver greeting announces, read the way AFL++ reads it
+/// (`FS_OPT_ENABLED`, `FS_OPT_MAPSIZE`, `FS_OPT_GET_MAPSIZE` of its `types.h`), or `None`
+/// when it announces none. A greeting with any other option set would make afl-fuzz send
+/// an answer that a plain forkserver does not expect, so that counts as `None` here too.
+pub fn announced_map_size(hello: u32) -> Option<usize> {
+    const FS_OPT_ENABLED: u32 = 0x8000_0001;
+    const FS_OPT_MAPSIZE: u32 = 0x4000_0000;
+    const SIZE_BITS: u32 = 0x00ff_fffe;
+    if hello & FS_OPT_ENABLED != FS_OPT_ENABLED || hello & FS_OPT_MAPSIZE == 0 {
+        return None;
+    }
+    if hello & !(FS_OPT_ENABLED | FS_OPT_MAPSIZE | SIZE_BITS) != 0 {
+        return None;
+    }
+    Some((((hello & SIZE_BITS) >> 1) + 1) as usize)
+}
 const FORKSRV_FD: RawFd = 198;
 /// How long to wait for the forkserver to answer before declaring it hung.
 const ANSWER_LIMIT: Duration = Duration::from_secs(10);
@@ -202,6 +219,14 @@ impl ForkServer {
         server
             .read_answer(&mut hello)
             .expect("the target did not say hello: no forkserver in the rewritten binary?");
+        // AFL++ takes the size of the coverage map from the greeting. Without it (four zero
+        // bytes) it assumes the largest map it supports, 8 MiB, and is several times slower.
+        assert_eq!(
+            announced_map_size(u32::from_le_bytes(hello)),
+            Some(MAP_SIZE),
+            "the forkserver's greeting {:#010x} does not announce the coverage map size",
+            u32::from_le_bytes(hello)
+        );
         server
     }
 

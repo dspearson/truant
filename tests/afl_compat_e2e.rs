@@ -179,6 +179,15 @@ fn afl_fuzz_accepts_the_binary_and_sees_stable_coverage() {
             "defer={defer}: stability {stability}%\n{}",
             run.log
         );
+        // The fuzzer works with a map of the size the forkserver announced. When it was told
+        // nothing, AFL++ 4.2 and later took 8 MiB (8388608), and every execution paid for it.
+        if run.stats.contains_key("total_edges") {
+            let map = run.number("total_edges");
+            assert_eq!(
+                map, 65536.0,
+                "defer={defer}: afl-fuzz uses a map of {map} bytes"
+            );
+        }
     }
 }
 

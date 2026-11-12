@@ -266,7 +266,10 @@ truant target_binary -o target_instrumented \
 
 The output carries the strings afl-fuzz searches for (`__AFL_SHM_ID`, and in persistent mode
 `##SIG_AFL_PERSISTENT##` and `##SIG_AFL_DEFER_FORKSRV##`), so it is accepted without
-`AFL_SKIP_BIN_CHECK=1`. `truant --validate` rewrites to a temporary file, runs it once (with no
+`AFL_SKIP_BIN_CHECK=1`. The forkserver of an ELF output tells AFL++ the size of the coverage map
+(64 KiB) when it starts; a forkserver that says nothing makes current AFL++ versions work with a
+map of 8 MiB, which costs a fast target most of its speed. afl-fuzz still prints "Old fork server
+model is used by the target": the greeting is the older of its two protocols, which is enough. `truant --validate` rewrites to a temporary file, runs it once (with no
 stdin) and reports the number of edges seen. The run fails if the binary dies from a signal or is
 still running after `--validate-timeout` seconds (default 30), in which case it is killed.
 
@@ -380,6 +383,9 @@ What is known not to work, or has not been run where it would have to run:
   (it attaches the coverage map, and it is where the forkserver and the persistent-mode loop live)
   has defects that were found by review and are not fixed, on arm64 in particular. Treat coverage,
   the forkserver and `--persistent-addr` on macOS as experimental until they have been run there.
+  The greeting that tells AFL++ the size of the coverage map (see
+  [Coverage instrumentation](#coverage-instrumentation)) was added for ELF only; the Mach-O
+  start-up code is as it was.
   Hooks without coverage (`--no-coverage`) add no start-up code; that combination on a file with
   chained fixups is tested for one kind of hook only.
 - **Mach-O has not been run on the real thing.** The Mach-O output is checked by decoding it

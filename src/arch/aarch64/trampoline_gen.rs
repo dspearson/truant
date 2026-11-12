@@ -730,7 +730,7 @@ fn emit_shm_init(a: &mut Asm, data_va: u64, epilogue: Label, path: Label) -> Res
 /// Emit the AFL forkserver loop in ARM64 assembly.
 ///
 /// Protocol:
-/// 1. Write 4-byte "hello" (0x00000000) to FORKSRV_FD+1 (fd=199). If that fails nobody is
+/// 1. Write the 4-byte "hello" (`FORKSERVER_HELLO`) to FORKSRV_FD+1 (fd=199). If that fails nobody is
 ///    listening: continue at `done` without a forkserver. [persistent] Otherwise set the
 ///    `active` flag: a fuzzer drives this process and every child forked from it.
 /// 2. Loop:
@@ -772,8 +772,10 @@ fn emit_forkserver(a: &mut Asm, persistent_data_va: Option<u64>, done: Label) ->
 
     // Hello. A negative result means the pipes do not exist: the program was started by
     // hand, run it without a forkserver.
+    // The greeting tells AFL++ how large the coverage map is (see `FORKSERVER_HELLO`).
     a.emit(asm::encode_movz(27, 0));
-    a.emit(asm::encode_str_sp_imm(27, 0));
+    a.mov32(9, crate::trampoline::FORKSERVER_HELLO);
+    a.emit(asm::encode_str_sp_imm(9, 0));
     write_word(a, 0);
     a.tbnz(0, 63, done);
 

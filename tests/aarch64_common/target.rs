@@ -198,10 +198,12 @@ impl Fuzzer {
             Outcome::WantsInput,
             "the forkserver should wait for a command"
         );
+        // AFL++'s option word: FS_OPT_ENABLED | FS_OPT_MAPSIZE | (65536 - 1) << 1. Four zero
+        // bytes, as before, made AFL++ assume a map of 8 MiB.
         assert_eq!(
             self.world.take_status_words(),
-            vec![0],
-            "the hello is one zero word"
+            vec![0xC001_FFFF],
+            "the hello is one word that announces the 64 KiB coverage map"
         );
     }
 
