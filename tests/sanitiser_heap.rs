@@ -538,6 +538,37 @@ fn the_page_size_comes_from_the_system() {
     }
 }
 
+const FORK_LOCK: &str = include_str!("fixtures/sanitiser_fork_lock.c");
+
+/// A fork while another thread is inside `free` must not leave the quarantine's lock held in
+/// the child. The handlers that take the lock around a fork were registered through a weak
+/// reference to `pthread_atfork`, which only resolves where libc.so exports a compatibility
+/// symbol of that name: on x86-64, not on AArch64. There the handlers were never registered
+/// and the child's next `free` never returned.
+#[test]
+fn a_fork_while_another_thread_frees_does_not_leave_the_child_stuck() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let bin = compile_bin_flags(dir.path(), "fork_lock", FORK_LOCK, &["-O0", "-pthread"]);
+    let lib = preload_lib(dir.path());
+    // A quarantine of four blocks: every free unmaps an old block while it holds the lock.
+    let got = run_preloaded_env(
+        &bin,
+        &lib,
+        &[],
+        &[("TRUANT_HEAP_SAN_QUARANTINE_ENTRIES", "4")],
+    );
+    assert_eq!(got.code, Some(0), "{}", got.describe());
+    let stdout = String::from_utf8_lossy(&got.stdout);
+    assert!(
+        stdout.contains("DONE 0"),
+        "a forked child never finished: {}",
+        got.describe()
+    );
+}
+
 /// Exit status of the no-guard program when the system does not let it install a seccomp
 /// filter.
 const NO_SECCOMP: i32 = 77;

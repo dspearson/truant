@@ -205,10 +205,27 @@ static void sidecar_atfork_child(void) {
     if (header) shmdt((const void *)header);
 }
 
-/* pthread_atfork is in libc proper only in recent glibc; a weak reference lets the library load
- * where it is in libpthread, which a program that does not use threads does not load. */
+/* Register fork handlers.
+ *
+ * glibc keeps pthread_atfork out of libc.so: it is a small function in libc_nonshared.a that
+ * passes the handlers to __register_atfork. A weak reference does not pull a member out of an
+ * archive, so a weak pthread_atfork is only found where libc.so still exports an old
+ * compatibility symbol of that name. x86-64 has one; AArch64 and every other port that is
+ * younger than glibc 2.3.2 have none, and there the handlers were silently never registered.
+ * __register_atfork is exported by every glibc since 2.3.2. Other C libraries (musl) export
+ * pthread_atfork itself, which is what the second weak reference is for. */
+extern int __register_atfork(void (*)(void), void (*)(void), void (*)(void), void *)
+    __attribute__((weak));
 extern int pthread_atfork(void (*)(void), void (*)(void), void (*)(void))
     __attribute__((weak));
+extern void *__dso_handle __attribute__((weak, visibility("hidden")));
+
+static void at_fork(void (*prepare)(void), void (*parent)(void), void (*child)(void)) {
+    if (__register_atfork)
+        __register_atfork(prepare, parent, child, &__dso_handle ? __dso_handle : NULL);
+    else if (pthread_atfork)
+        pthread_atfork(prepare, parent, child);
+}
 
 __attribute__((constructor))
 static void sidecar_init(void) {
@@ -229,8 +246,7 @@ static void sidecar_init(void) {
     /* Record our PID so sidecar thread can detect re-fork */
     __atomic_store_n(&g_header->target_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
 
-    if (pthread_atfork)
-        pthread_atfork(NULL, NULL, sidecar_atfork_child);
+    at_fork(NULL, NULL, sidecar_atfork_child);
 }
 
 void *malloc(size_t size) {

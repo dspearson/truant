@@ -312,8 +312,28 @@ static int parse_amount(const char *s, size_t *out) {
 /* A fork must not leave the lock held by a thread that no longer exists in the child. */
 static void q_atfork_prepare(void) { q_lock_acquire(); }
 static void q_atfork_after(void) { q_lock_release(); }
+
+/* Register fork handlers.
+ *
+ * glibc keeps pthread_atfork out of libc.so: it is a small function in libc_nonshared.a that
+ * passes the handlers to __register_atfork. A weak reference does not pull a member out of an
+ * archive, so a weak pthread_atfork is only found where libc.so still exports an old
+ * compatibility symbol of that name. x86-64 has one; AArch64 and every other port that is
+ * younger than glibc 2.3.2 have none, and there the handlers were silently never registered.
+ * __register_atfork is exported by every glibc since 2.3.2. Other C libraries (musl) export
+ * pthread_atfork itself, which is what the second weak reference is for. */
+extern int __register_atfork(void (*)(void), void (*)(void), void (*)(void), void *)
+    __attribute__((weak));
 extern int pthread_atfork(void (*)(void), void (*)(void), void (*)(void))
     __attribute__((weak));
+extern void *__dso_handle __attribute__((weak, visibility("hidden")));
+
+static void at_fork(void (*prepare)(void), void (*parent)(void), void (*child)(void)) {
+    if (__register_atfork)
+        __register_atfork(prepare, parent, child, &__dso_handle ? __dso_handle : NULL);
+    else if (pthread_atfork)
+        pthread_atfork(prepare, parent, child);
+}
 
 __attribute__((constructor))
 static void heap_san_init(void) {
@@ -326,8 +346,7 @@ static void heap_san_init(void) {
     if (parse_amount(getenv("TRUANT_HEAP_SAN_QUARANTINE_BYTES"), &v))
         q_max_bytes = v;
     q_lock_release();
-    if (pthread_atfork)
-        pthread_atfork(q_atfork_prepare, q_atfork_after, q_atfork_after);
+    at_fork(q_atfork_prepare, q_atfork_after, q_atfork_after);
 }
 
 /* Make every access to the block fault from now on, and keep it for a while. */
