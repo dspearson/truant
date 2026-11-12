@@ -309,6 +309,7 @@ pub fn find_basic_blocks_macho(
         .iter()
         .map(|s| (s.va, s.va.saturating_add(s.size)))
         .chain(hints.data_regions.iter().copied())
+        .chain(tables.in_text.iter().copied())
         .collect();
 
     let allowed = match instrument_modules {

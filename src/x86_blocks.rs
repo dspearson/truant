@@ -256,6 +256,9 @@ pub struct JumpTables {
     pub targets: BTreeSet<u64>,
     /// Addresses of indirect `jmp` instructions for which no table was found.
     pub unresolved: Vec<u64>,
+    /// The tables that lie in the text itself, as `[start, end)` of the entries that were
+    /// read. The sweep took those bytes for instructions; they must never be patched.
+    pub in_text: Vec<(u64, u64)>,
 }
 
 /// How a candidate jump table is laid out.
@@ -265,6 +268,16 @@ enum Table {
     Relative(u64),
     /// Absolute addresses of `size` bytes each (4 or 8).
     Absolute(u64, usize),
+}
+
+impl Table {
+    /// Where the table starts and how large one entry is.
+    fn layout(self) -> (u64, u64) {
+        match self {
+            Table::Relative(base) => (base, 4),
+            Table::Absolute(base, size) => (base, size as u64),
+        }
+    }
 }
 
 /// Find jump tables behind indirect `jmp` instructions and read their targets.
@@ -315,6 +328,11 @@ pub fn resolve_jump_tables(sweep: &Sweep, text: &TextRegion, image: &dyn ImageVi
         for table in candidates {
             let entries = read_table(table, text, image, sweep);
             if !entries.is_empty() {
+                let (base, entry_size) = table.layout();
+                if text.contains(base) {
+                    let end = base.saturating_add(entries.len() as u64 * entry_size);
+                    out.in_text.push((base, end));
+                }
                 out.targets.extend(entries);
                 resolved = true;
             }
@@ -524,6 +542,18 @@ pub fn emit_blocks(
         }
         if total < PATCH_LEN {
             continue; // too short for a JMP rel32; inherent to the scheme, not reported
+        }
+
+        // A window that starts in code and runs on into embedded data (a jump table behind
+        // a short last instruction) would overwrite the data.
+        let window_end = start + total as u64;
+        if input
+            .excluded
+            .iter()
+            .any(|&(from, to)| start < to && from < window_end)
+        {
+            skipped.push((start, SkipReason::DataInText));
+            continue;
         }
 
         // Another entry point strictly inside the window would land in the middle of the patch.
@@ -737,6 +767,89 @@ mod tests {
         let r = region(&code);
         assert!(code_pointer_targets(&swept.instructions, &r, false).is_empty());
         assert!(code_pointer_targets(&swept.instructions, &r, true).contains(&0x1010));
+    }
+
+    /// A table of absolute addresses that lies in the text, behind the code that uses it
+    /// (the way 32-bit MSVC code keeps its jump tables), is reported with its extent: the
+    /// sweep took those bytes for instructions and nothing must patch them.
+    #[test]
+    fn an_absolute_table_in_the_text_is_reported_with_its_extent() {
+        // jmp dword ptr [eax*4 + table]; two cases; the table; the padding behind it.
+        let table = TEXT_VA + 7 + 6 + 6;
+        let mut code = vec![0xFF, 0x24, 0x85];
+        code.extend_from_slice(&(table as u32).to_le_bytes());
+        let case0 = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0x90, 0x90, 0x90, 0x90, 0x90, 0xC3]);
+        let case1 = case0 + 6;
+        code.extend_from_slice(&[0x90, 0x90, 0x90, 0x90, 0x90, 0xC3]);
+        assert_eq!(TEXT_VA + code.len() as u64, table);
+        code.extend_from_slice(&(case0 as u32).to_le_bytes());
+        code.extend_from_slice(&(case1 as u32).to_le_bytes());
+        code.extend_from_slice(&[0xCC; 8]);
+
+        let image = FlatImage {
+            base: TEXT_VA,
+            bytes: code.clone(),
+        };
+        let swept = sweep(&code, TEXT_VA, 32, &no_seeds());
+        let jt = resolve_jump_tables(&swept, &region(&code), &image);
+        assert!(jt.unresolved.is_empty());
+        assert_eq!(
+            jt.targets.iter().copied().collect::<Vec<_>>(),
+            vec![case0, case1]
+        );
+        assert_eq!(jt.in_text, vec![(table, table + 8)]);
+
+        // A table outside the text is not listed.
+        let outside = FlatImage {
+            base: 0x2000,
+            bytes: [case0.to_le_bytes(), case1.to_le_bytes(), [0; 8]].concat(),
+        };
+        let mut elsewhere = vec![0xFF, 0x24, 0xC5];
+        elsewhere.extend_from_slice(&0x2000u32.to_le_bytes());
+        elsewhere.extend_from_slice(&code[7..19]);
+        let swept = sweep(&elsewhere, TEXT_VA, 64, &no_seeds());
+        let jt = resolve_jump_tables(&swept, &region(&elsewhere), &outside);
+        assert_eq!(jt.targets.len(), 2);
+        assert!(jt.in_text.is_empty());
+    }
+
+    /// The window of a block is made of whole instructions until five bytes are covered, so
+    /// it can reach bytes that are known to be data although the block starts in front of
+    /// them (a relocated word that no instruction owns, in a stretch that was decoded as
+    /// code). A window that touches an excluded range is no block, wherever it starts.
+    #[test]
+    fn a_window_that_runs_into_excluded_data_is_not_a_block() {
+        // Eight one-byte nops and a ret; the bytes at +3 and +4 are declared data.
+        let code = [0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3];
+        let data = (TEXT_VA + 3, TEXT_VA + 5);
+        let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+        let r = region(&code);
+        let emit_with = |excluded: &[(u64, u64)]| {
+            let input = EmitInput {
+                text: &r,
+                code: &code,
+                bitness: 64,
+                excluded,
+                tainted: &[],
+                keep: None,
+            };
+            emit_blocks(&input, &swept, &swept.leaders())
+        };
+
+        // Without the range the block at the start takes the first five bytes.
+        let unprotected = emit_with(&[]);
+        let first = unprotected.blocks.iter().find(|b| b.va == TEXT_VA).unwrap();
+        assert_eq!(first.displaced_len, 5);
+
+        let protected = emit_with(&[data]);
+        assert!(protected.blocks.is_empty(), "{:x?}", protected.blocks);
+        assert!(
+            protected
+                .skipped
+                .iter()
+                .any(|&(va, why)| va == TEXT_VA && matches!(why, SkipReason::DataInText))
+        );
     }
 
     fn emit(code: &[u8], extra: &[u64], tainted: &[(u64, u64)]) -> DisassemblyResult {

@@ -305,6 +305,55 @@ fn back_in_step(sweep: &Sweep, code: &[u8], text: &TextRegion, bitness: u32, res
     text.end()
 }
 
+/// The words in the text that the loader relocates although no instruction has them as its
+/// address operand: pointers stored among the code, such as a jump table that the table
+/// patterns did not recognise. The base relocations say where every absolute address in the
+/// image is, so this is knowledge, not a guess; an image without relocations gives none.
+fn relocated_data_words(
+    ctx: &PeContext,
+    data: &[u8],
+    sweep: &Sweep,
+    code: &[u8],
+    text: &TextRegion,
+    bitness: u32,
+) -> Vec<(u64, u64)> {
+    let word = if ctx.is_64bit { 8 } else { 4 };
+    let insns = &sweep.instructions;
+    let mut out = Vec::new();
+    for at in crate::pe::base_relocation_targets(data, ctx) {
+        if !text.contains(at) {
+            continue;
+        }
+        // The instruction the sweep has over this address, if any.
+        let idx = insns.partition_point(|i| i.ip() <= at);
+        let is_operand = idx.checked_sub(1).map(|i| &insns[i]).is_some_and(|instr| {
+            let offset = (instr.ip() - text.va) as usize;
+            let Some(bytes) = code.get(offset..offset + instr.len()) else {
+                return false;
+            };
+            let mut decoder = Decoder::with_ip(bitness, bytes, instr.ip(), DecoderOptions::NONE);
+            let again = decoder.decode();
+            let fields = decoder.get_constant_offsets(&again);
+            let field_at = |present: bool, field_offset: usize, size: usize| {
+                present && size == word && instr.ip() + field_offset as u64 == at
+            };
+            field_at(
+                fields.has_displacement(),
+                fields.displacement_offset(),
+                fields.displacement_size(),
+            ) || field_at(
+                fields.has_immediate(),
+                fields.immediate_offset(),
+                fields.immediate_size(),
+            )
+        });
+        if !is_operand {
+            out.push((at, at + word as u64));
+        }
+    }
+    out
+}
+
 /// Detect basic blocks in the .text section of a PE binary.
 ///
 /// `instrument_modules` is not used for PE: every block is a candidate.
@@ -381,13 +430,25 @@ pub fn find_basic_blocks_pe(
 
     // Data embedded in .text must never be patched: what the symbols call data, and from a
     // jump table in the text to the function that follows it (the compiler puts all tables
-    // of a function, and the padding, between the two).
+    // of a function, and the padding, between the two). That holds for the tables of
+    // addresses that 32-bit MSVC code keeps behind its functions as it does for tables of
+    // RVAs: the address of such a table is an operand of the code that uses it, so the
+    // pointer scan made it a block start, and the block was patched like any other.
     let mut excluded: Vec<(u64, u64)> = ctx
         .text_data_ranges
         .iter()
         .map(|&(start, size)| (start, start.saturating_add(size)))
         .collect();
-    for &table in &rva_tables.in_text {
+    excluded.extend(relocated_data_words(
+        ctx, data, &swept, code, &region, bitness,
+    ));
+    let tables_in_text: BTreeSet<u64> = rva_tables
+        .in_text
+        .iter()
+        .copied()
+        .chain(tables.in_text.iter().map(|&(start, _)| start))
+        .collect();
+    for &table in &tables_in_text {
         let next_function = function_starts
             .range(table + 1..)
             .next()

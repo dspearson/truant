@@ -37,7 +37,7 @@ impl std::fmt::Display for SkipReason {
             Self::NoFileMapping => write!(f, "VA has no file offset mapping"),
             Self::PltOrStub => write!(f, "PLT/stub entry"),
             Self::MidInstruction => write!(f, "target is mid-instruction"),
-            Self::DataInText => write!(f, "data symbol in .text section"),
+            Self::DataInText => write!(f, "data in the text section"),
             Self::CallInWindow => write!(f, "call that cannot be relocated in displaced region"),
             Self::UnresolvedIndirectJump => {
                 write!(f, "function has an indirect jump with unknown targets")
@@ -194,10 +194,12 @@ pub fn find_basic_blocks(
     let mut leaders = entries.clone();
     leaders.extend(swept.boundaries.iter().copied());
 
+    // The PLT is not application code, and a jump table in the text is not code at all.
     let excluded: Vec<(u64, u64)> = ctx
         .plt_ranges
         .iter()
         .map(|p| (p.va, p.va.saturating_add(p.size)))
+        .chain(tables.in_text.iter().copied())
         .collect();
 
     let allowed = match instrument_modules {

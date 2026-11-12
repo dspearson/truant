@@ -158,6 +158,128 @@ fn pe64_rva_jump_table_in_the_text_is_not_patched() {
     );
 }
 
+/// Build `pe_abs_switch.c` for 32-bit Windows, stripped, with base relocations.
+fn build_abs_switch(dir: &Path) -> PathBuf {
+    let src = std::fs::read_to_string(common::fixture("pe_abs_switch.c")).expect("fixture");
+    common::compile_pe_with(
+        dir,
+        "abs_switch32",
+        &src,
+        32,
+        &["-O2", "-s", "-Wl,--dynamicbase"],
+    )
+    .expect("MinGW compile failed")
+}
+
+/// 32-bit MSVC code keeps the jump tables of a function in .text behind it. The address of
+/// such a table is an operand of the code that uses it, so the scan for pointers into the
+/// code made the table a block start, and the block was patched like any other: the first
+/// entries became a `jmp` into the trampolines. A real MSVC-built program (the `t32.exe`
+/// launcher of Python's distlib) died with a page fault at the first `switch` it ran.
+///
+/// The fixture has two such switches: one whose table address is in the jump instruction
+/// (with a table of byte-sized indices behind the table of addresses), and one that takes
+/// the table address from a register, where only the base relocations of the entries say
+/// that these words are addresses.
+#[test]
+fn pe32_jump_tables_in_the_text_are_not_patched() {
+    if !common::mingw32_available() {
+        eprintln!("SKIP: i686-w64-mingw32-gcc is not installed");
+        return;
+    }
+    let td = common::test_dir();
+    let input = build_abs_switch(td.path());
+    let output = td.path().join("abs_cov.exe");
+    let result = common::rewrite_coverage(&input, &output);
+    assert!(result.blocks_instrumented > 100);
+
+    let before = std::fs::read(&input).unwrap();
+    let after = std::fs::read(&output).unwrap();
+    let ctx = PeContext::parse(&before).unwrap();
+    let text = ctx.text.offset as usize..(ctx.text.offset + ctx.text.size) as usize;
+    let text_va = ctx.text.va..ctx.text.va + ctx.text.size;
+
+    // The index table of `abs_switch` is a unique byte pattern; the five addresses of its
+    // jump table are right in front of it.
+    let index = [0u8, 1, 2, 3, 4, 4, 3, 2, 1, 0, 0, 2, 4, 1, 3, 2];
+    let hits: Vec<usize> = before
+        .windows(index.len())
+        .enumerate()
+        .filter(|(_, w)| *w == index)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(hits.len(), 1, "the index table should occur once: {hits:?}");
+    let tables = hits[0] - 20..hits[0] + index.len();
+    assert!(text.contains(&tables.start) && text.contains(&(tables.end - 1)));
+    for entry in before[tables.start..hits[0]].chunks(4) {
+        let target = u64::from(u32::from_le_bytes(entry.try_into().unwrap()));
+        assert!(
+            text_va.contains(&target),
+            "{target:#x} is not a code address"
+        );
+    }
+    assert_eq!(
+        before[tables.clone()],
+        after[tables.clone()],
+        "the rewrite changed the jump table or the index table of abs_switch"
+    );
+
+    // The table of `abs_switch_reg`: four relocated words in the text, one after the other,
+    // that no instruction has as an operand. They are the only such run in the program.
+    let relocated: std::collections::BTreeSet<u64> =
+        truant::pe::base_relocation_targets(&before, &ctx)
+            .into_iter()
+            .filter(|va| text_va.contains(va))
+            .collect();
+    assert!(!relocated.is_empty(), "the fixture has no base relocations");
+    let runs: Vec<u64> = relocated
+        .iter()
+        .copied()
+        .filter(|&va| (1..4).all(|k| relocated.contains(&(va + 4 * k))))
+        .filter(|&va| !relocated.contains(&(va - 4)))
+        .collect();
+    let abs_table_va = ctx.text.va + (tables.start as u64 - ctx.text.offset);
+    let reg_tables: Vec<u64> = runs.into_iter().filter(|&va| va != abs_table_va).collect();
+    assert_eq!(
+        reg_tables.len(),
+        1,
+        "the table of abs_switch_reg: {reg_tables:x?}"
+    );
+    let at = va_to_file_offset_pe(reg_tables[0], &ctx).unwrap();
+    assert_eq!(
+        before[at..at + 16],
+        after[at..at + 16],
+        "the rewrite changed the jump table of abs_switch_reg"
+    );
+}
+
+#[test]
+fn pe32_switches_with_jump_tables_in_the_text_survive_the_rewrite() {
+    if !common::require_wine_pe(true) {
+        return;
+    }
+    let td = common::test_dir();
+    let input = build_abs_switch(td.path());
+    let output = td.path().join("abs_cov.exe");
+    let result = common::rewrite_coverage(&input, &output);
+    assert!(result.blocks_instrumented > 100);
+
+    let want = common::run_wine_capture(&input, &[]);
+    let got = common::run_wine_capture(&output, &[]);
+    assert!(
+        String::from_utf8_lossy(&want.stdout).contains("checksum="),
+        "the original printed no checksum: {}",
+        want.describe()
+    );
+    assert_eq!(
+        (want.code, &want.stdout),
+        (got.code, &got.stdout),
+        "\n--- original: {}\n--- rewritten: {}",
+        want.describe(),
+        got.describe()
+    );
+}
+
 /// Rewrite the fixture with coverage and check that it prints and returns what the original
 /// does.
 fn behaves_like_the_original(fixture: &str, bits: u32) {
