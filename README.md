@@ -372,12 +372,15 @@ What is known not to work, or has not been run where it would have to run:
 - **Vector state around handler calls.** On x86-64 the handler call saves and restores the vector
   registers with `xsave` (SSE, AVX and AVX-512 state, sized from CPUID). The AVX-512 part and the
   fallback for processors without `xsave` have not been run on such a processor.
-- **A rewritten PE file can lose ASLR.** A 32-bit image always does: the code added to it
-  contains absolute addresses, so its relocations are removed and it is loaded at its preferred
-  base only. A 64-bit image keeps its relocations when only coverage is added; with hooks or
-  `--heap-san`, or when an instruction that the rewrite moves carries a base relocation, it is
-  fixed to its preferred base too. An executable does not mind. A DLL that is fixed to an address
-  which is already taken in the process cannot be loaded.
+- **A rewritten PE file can lose ASLR.** With coverage only, an image keeps its base relocations:
+  a 64-bit image usually keeps the table it has; a 32-bit image, and a 64-bit one in which a moved
+  instruction carries a relocation, gets a new table in `.trcov` (the old `.reloc` section stays,
+  unused). With hooks the image is fixed to its preferred base, and so is an image whose
+  relocation table cannot be read or carried over exactly, or whose header has room for `.trcov`
+  only in place of `.reloc`. The rewrite then prints a warning that names the base and the reason,
+  and marks the file as having no relocations. An executable does not mind. A DLL that is fixed to
+  an address which is already taken in the process is refused by the loader. The relocated images
+  were run under Wine only; a 32-bit program (as opposed to a DLL) was never run at another base.
 - **Windows unwind information is partial.** In a 64-bit image that has a function table, the
   coverage trampolines get function table entries of their own (for the displaced instructions,
   for the first block of a function, and for most of the trampoline's own save code), and the
