@@ -308,6 +308,15 @@ Things to know:
 - An ELF without a spare program header entry has its program header table moved into the new
   segment. Such a binary needs Linux 5.18 or later to run (earlier kernels pass the loader a wrong
   address for the table); truant warns when it does this.
+- The rewritten ELF file is no longer marked as compatible with the control-flow protections
+  that its code can no longer run under: IBT and the shadow stack on x86-64, BTI and GCS on
+  AArch64. The loader then leaves them off for the program. (A patched landing pad is a plain
+  jump, and a displaced call does not push the return address a shadow stack expects.) The PAC
+  mark of an AArch64 file stays; return addresses are still signed and checked.
+- The added code must be within reach of the code it patches: 2 GiB on x86-64, and 128 MiB on
+  AArch64, where a patch is a single `b` instruction. A program with more `.bss` or data than that
+  between its code and the end of the image is refused with an explanation (on AArch64 a program
+  whose code is only partly out of reach is rewritten, and the blocks that are too far are skipped).
 - Some basic blocks are skipped on purpose: a block whose patched bytes would contain a `call` that
   is not the last instruction of the window, and, in a function with an indirect jump whose targets
   cannot be worked out, any block whose first instruction is shorter than the 5-byte jump (a patch
@@ -373,13 +382,23 @@ What is known not to work, or has not been run where it would have to run:
   the forkserver and `--persistent-addr` on macOS as experimental until they have been run there.
   Hooks without coverage (`--no-coverage`) add no start-up code; that combination on a file with
   chained fixups is tested for one kind of hook only.
-- **Mach-O and AArch64 have not been run on the real thing.** The Mach-O output is checked by
-  decoding it and against synthetic files; the AArch64 code is additionally run in an interpreter
-  with a toy kernel (hand-written cases and clang-built programs, see
-  `tests/aarch64_real_programs.rs`). Nothing was run on macOS or on AArch64 hardware while this
-  was written: the CI jobs on `macos-latest` and `ubuntu-24.04-arm` are the first real runs.
-- **Return hooks on AArch64 support one activation at a time**, and no return hook can be unwound
-  through (see [Hook modes](#hook-modes)).
+- **Mach-O has not been run on the real thing.** The Mach-O output is checked by decoding it
+  and against synthetic files. Nothing was run on macOS while this was written: the CI job on
+  `macos-latest` is the first real run.
+- **AArch64 Linux has been run on one machine** (Debian sid, a processor that enforces BTI and has
+  pointer authentication, 4 KiB pages). The whole test suite passes there. Of the system's own
+  programs, 179 were rewritten with coverage and compared with the originals, 45 of them doing
+  real work (interpreters running scripts, compressors, `git`, `openssl`); rewritten copies of
+  libc, libstdc++, libgcc, libm, libcrypto, libz, liblzma and libbz2 ran underneath their
+  programs; AFL++ accepted the output and saw stable coverage. Not run: kernels with 16 or 64 KiB
+  pages, a processor with GCS, and the AFL++ campaign that looks for a planted crash.
+- **Return hooks on AArch64 are not reliable.** A return hook supports one activation at a time
+  (see [Hook modes](#hook-modes)). On the machine above, a return hook with a handler that does
+  nothing ended the program with a fatal signal (SIGILL, in one case SIGSEGV) on 6 of the 322
+  functions of `ls` and on 8 of the 239 functions of `sort` (not counting the functions for which
+  it is refused with an error). The
+  cause has not been investigated. `pre` and `post` hooks went through the same sweep without a
+  failure. No return hook can be unwound through, on any architecture.
 - **One library handler per 32-bit PE file.** In a 32-bit image only the first handler that lives
   in a hook library would be called through the right address, so a second one is refused.
   `shellcode` handlers are not limited, and neither are 64-bit images.
@@ -524,8 +543,13 @@ cargo build --release    # optimised build
 | `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads), symbol resolution, vector state, the C header |
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli` | The preload heap sanitiser and the sidecar sanitiser on Linux, and what the command line prints |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
-| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`): calls, data in the text, exclusive sequences, init code, persistent mode, hooks, clang-built programs |
+| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive sequences, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
+
+The suites that compile a program, rewrite it and run it do so on x86-64 and on AArch64 Linux.
+The hook suites whose handlers are x86 machine code (`hook_align_e2e`, `hook_condition_e2e`,
+`hook_config_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`), `patch_plan_e2e`
+and the inline heap sanitiser are x86-64 only.
 
 Tests that need a tool that is not installed (g++, musl-gcc, MinGW, Wine, AFL++, a Rust compiler)
 print `SKIP` and pass. The AFL++ campaign that looks for a planted crash (about a minute) and the
