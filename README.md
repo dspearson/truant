@@ -286,6 +286,8 @@ How persistent mode behaves:
   the function runs once and the program carries on as normal.
 - `--no-defer` puts the forkserver at the entry point instead of at the persistent address, and
   `--no-forkserver` leaves it out (persistent mode then cannot loop, so the function simply runs once).
+  `--persistent-count` and `--no-defer` mean nothing without `--persistent-addr` and are refused
+  without it (as `--validate-timeout` is without `--validate`).
 - When the fuzzer closes the control pipe the forkserver exits (and kills a child that is parked
   between iterations); it does not run the program itself.
 

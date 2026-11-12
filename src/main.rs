@@ -86,6 +86,7 @@ fn main() -> Result<()> {
                 .value_name("SECONDS")
                 .value_parser(clap::value_parser!(u64).range(1..=86_400))
                 .default_value("30")
+                .requires("validate")
                 .help(
                     "With --validate: kill the rewritten binary if it is still running after this \
                      many seconds (the validation then fails)",
@@ -114,13 +115,18 @@ fn main() -> Result<()> {
                 .long("persistent-count")
                 .value_parser(clap::value_parser!(u32).range(1..))
                 .default_value("1000")
-                .help("Iterations per forkserver child in persistent mode (1 to 4294967295)"),
+                .requires("persistent_addr")
+                .help("With --persistent-addr: iterations per forkserver child (1 to 4294967295)"),
         )
         .arg(
             Arg::new("no_defer")
                 .long("no-defer")
                 .action(ArgAction::SetTrue)
-                .help("Place forkserver at e_entry instead of persistent-addr"),
+                .requires("persistent_addr")
+                .help(
+                    "With --persistent-addr: place the forkserver at the entry point instead of \
+                     at the persistent address",
+                ),
         )
         .arg(
             Arg::new("instrument_modules")

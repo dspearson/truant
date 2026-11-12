@@ -275,3 +275,32 @@ fn a_return_hook_on_aarch64_code_comes_with_a_warning() {
         }
     }
 }
+
+/// Options that only mean something next to another one were accepted without it and did
+/// nothing: `--persistent-count 10000` without `--persistent-addr` gave an ordinary
+/// forkserver binary, and nothing said that persistent mode was not on.
+#[test]
+fn an_option_that_needs_another_one_is_refused_without_it() {
+    let dir = test_dir();
+    let out_path = dir.path().join("out");
+    for (args, needs) in [
+        (&["--persistent-count", "5000"][..], "--persistent-addr"),
+        (&["--no-defer"][..], "--persistent-addr"),
+        (&["--validate-timeout", "5"][..], "--validate"),
+    ] {
+        let out = truant()
+            .arg("/usr/bin/true")
+            .arg("-o")
+            .arg(&out_path)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} was accepted:\n{stderr}");
+        assert!(
+            stderr.contains(needs),
+            "{args:?} should ask for {needs}:\n{stderr}"
+        );
+        assert!(!out_path.exists(), "{args:?}: nothing may be written");
+    }
+}
