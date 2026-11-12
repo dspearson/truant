@@ -8,6 +8,8 @@ mod common;
 
 use common::*;
 
+// x86-64 assembly.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const HOOK_CALL_WINDOW: &str = include_str!("fixtures/hook_call_window.s");
 
 fn dir_entries(dir: &std::path::Path) -> Vec<String> {
@@ -64,7 +66,10 @@ fn a_hook_that_cannot_be_applied_is_an_error_not_a_warning() {
 
 /// An input whose patched image fails validation: the rewrite is refused and a previous
 /// output is neither replaced nor accompanied by temporary files.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn an_invalid_rewritten_image_is_not_written() {
     let dir = test_dir();
@@ -81,7 +86,10 @@ fn an_invalid_rewritten_image_is_not_written() {
 }
 
 /// The counts in the result describe what was patched.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn reported_block_counts_match_the_patched_sites() {
     if !require_tools(&["gcc"]) {

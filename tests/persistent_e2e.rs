@@ -1,7 +1,10 @@
 //! Persistent mode and the forkserver, driven the way afl-fuzz drives them (see
 //! `common::afl`), and run by hand the way a user checks a build.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 mod common;
 

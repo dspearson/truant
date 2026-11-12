@@ -14,7 +14,10 @@ const PROGRAM: &str = "#include <stdio.h>\n\
     int main(int argc, char **argv) { printf(\"phdr test %d\\n\", argc); return 7; }\n";
 
 /// How the rewrite found room for its extra program header entry.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Placement {
     /// A spare entry was reused: same table, same entry count.
@@ -25,7 +28,10 @@ enum Placement {
     Moved,
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn placement(before: &[u8], after: &[u8]) -> Placement {
     if phoff(before) != phoff(after) {
         assert_eq!(
@@ -52,7 +58,10 @@ fn placement(before: &[u8], after: &[u8]) -> Placement {
 ///
 /// A moved table needs Linux 5.18 or later: older kernels derive `AT_PHDR` from the first
 /// `PT_LOAD` and would hand the program a table that is not there.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn check(name: &str, edit: fn(&[u8]) -> Vec<u8>, expected: Placement) {
     for link in [["-pie"].as_slice(), &["-no-pie"], &["-static"]] {
         let dir = test_dir();
@@ -91,7 +100,10 @@ fn make_executable(path: &std::path::Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn a_spare_null_entry_is_reused() {
     if !require_tools(&["gcc"]) {
@@ -100,7 +112,10 @@ fn a_spare_null_entry_is_reused() {
     check("notes->null", notes_to_null, Placement::Spare);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn an_entry_is_appended_only_into_provably_unused_space() {
     if !require_tools(&["gcc"]) {
@@ -110,14 +125,20 @@ fn an_entry_is_appended_only_into_provably_unused_space() {
 }
 
 /// The running kernel as (major, minor), from `/proc/sys/kernel/osrelease`.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn kernel_version() -> Option<(u32, u32)> {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
     let mut parts = release.trim().split(['.', '-']);
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn the_table_moves_when_there_is_no_room() {
     if !require_tools(&["gcc"]) {
@@ -132,7 +153,10 @@ fn the_table_moves_when_there_is_no_room() {
     check("notes->unknown", notes_to_unknown, Placement::Moved);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn relocatable_objects_and_core_files_are_rejected() {
     if !require_tools(&["gcc"]) {

@@ -4,7 +4,11 @@
 //! connection, a lock) kept `--validate` waiting for ever, and the shared-memory segment
 //! holding the bitmap was only removed on the paths that reached the end of the function.
 
-#![cfg(all(feature = "coverage", target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    feature = "coverage",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 mod common;
 

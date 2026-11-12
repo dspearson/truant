@@ -1,7 +1,10 @@
 //! The forkserver that the rewrite puts at the entry point, driven the way afl-fuzz drives
 //! it (see `common::afl`).
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 mod common;
 

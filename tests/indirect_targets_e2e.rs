@@ -7,6 +7,17 @@
 //! find them some other way. The fixtures are compiled at several optimisation levels,
 //! with and without PIE, and with `endbr64` markers switched off, since those markers
 //! happen to protect many case labels on CET-enabled toolchains.
+//!
+//! On AArch64 a patch is one instruction, so a label cannot end up inside one. What can go
+//! wrong there is different: every case label is a block of its own, a single instruction
+//! long, that the jump table enters directly, and with branch protection it starts with a
+//! `bti j` landing pad that the patch replaces. The same fixtures run there, built with
+//! and without branch protection.
+
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 mod common;
 
@@ -15,13 +26,23 @@ use common::*;
 const SWITCH_SRC: &str = include_str!("fixtures/jump_table_switch.c");
 const GOTO_SRC: &str = include_str!("fixtures/computed_goto.c");
 
+/// The two settings of the machine's control-flow protection: landing pads at indirect
+/// branch targets switched off and on.
+#[cfg(target_arch = "x86_64")]
+const PROTECTION: [&str; 2] = ["-fcf-protection=none", "-fcf-protection=full"];
+#[cfg(target_arch = "aarch64")]
+const PROTECTION: [&str; 2] = ["-mbranch-protection=none", "-mbranch-protection=standard"];
+
 /// Compile `src` with each flag combination, rewrite it with coverage, and require the
 /// rewritten program to behave exactly like the original.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn check_matrix(name: &str, src: &str) {
     for opt in ["-O0", "-O1", "-O2", "-O3", "-Os"] {
         for pie in ["-no-pie", "-pie"] {
-            for cf in ["-fcf-protection=none", "-fcf-protection=full"] {
+            for cf in PROTECTION {
                 let dir = test_dir();
                 let original = compile_bin_flags(dir.path(), name, src, &[opt, pie, cf]);
                 let rewritten = dir.path().join(format!("{name}.cov"));
@@ -36,7 +57,10 @@ fn check_matrix(name: &str, src: &str) {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn switch_jump_table_labels_are_not_clobbered() {
     if !require_tools(&["gcc"]) {
@@ -45,7 +69,10 @@ fn switch_jump_table_labels_are_not_clobbered() {
     check_matrix("jump_table_switch", SWITCH_SRC);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn computed_goto_labels_are_not_clobbered() {
     if !require_tools(&["gcc"]) {
@@ -54,6 +81,7 @@ fn computed_goto_labels_are_not_clobbered() {
     check_matrix("computed_goto", GOTO_SRC);
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const MODULES_ASM: &str = include_str!("fixtures/instrument_modules.s");
 
 /// `--instrument-modules` selects which blocks are emitted; it must not change which code

@@ -2,7 +2,10 @@
 //! /proc/self/environ, reading it in 8 KiB chunks. The variable can be anywhere in it,
 //! including across the boundary between two reads, and the id must still be found.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 mod common;
 

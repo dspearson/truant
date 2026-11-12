@@ -18,7 +18,10 @@ fn memory_config(output: &Path) -> truant::RewriteConfig {
     coverage_config(Path::new("/nonexistent/input"), output)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn the_image_is_what_the_file_rewrite_writes_and_nothing_is_written() {
     if !require_tools(&["gcc"]) {
@@ -75,7 +78,10 @@ fn make_executable(path: &Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn options_that_need_a_file_are_refused_instead_of_dropped() {
     if !require_tools(&["gcc"]) {
@@ -653,7 +659,10 @@ fn a_text_section_that_leaves_the_file_is_refused_not_sliced() {
 /// then took its offset relative to `.text`, which comes after the PLT: an underflow. It must
 /// be refused with a reason. (The fuzzer found it with a section header that put a PLT-like
 /// section at address 0; fuzz/regressions/elf/persistent_address_below_text.bin.)
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn a_persistent_address_in_the_plt_is_refused() {
     if !require_tools(&["gcc"]) {

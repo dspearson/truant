@@ -1331,18 +1331,14 @@ mod tests {
         panic!("{:?} stayed busy", cmd.get_program());
     }
 
-    /// Mark a file executable (the rewrite does this itself for the output it writes).
-    #[cfg(unix)]
+    /// Mark a file executable (the rewrite does this itself for the output it writes). Used by
+    /// the tests that assemble an output file by hand, which are x86-64 Linux only.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn set_executable(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let mut perms = std::fs::metadata(path)?.permissions();
         perms.set_mode(perms.mode() | 0o111);
         std::fs::set_permissions(path, perms)?;
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    fn set_executable(_path: &Path) -> Result<()> {
         Ok(())
     }
 
@@ -1500,7 +1496,10 @@ mod tests {
         assert_eq!(dir_listing(td.path()), vec!["out".to_string()]);
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn test_rewrite_dry_run() {
         let td = tempfile::tempdir().expect("failed to create temp dir");
@@ -1732,7 +1731,10 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn test_rewrite_actual() {
         let td = tempfile::tempdir().expect("failed to create temp dir");
@@ -1784,7 +1786,10 @@ mod tests {
     // Shared object (.so) rewrite integration tests
     // ===================================================================
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn test_rewrite_shared_object() {
         // Compile a simple .so with a single exported function.
@@ -1925,6 +1930,13 @@ mod tests {
     // Heap sanitiser integration tests
     // ===================================================================
 
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", feature = "coverage")
+        )
+    ))]
     const HEAP_SAN_TARGET_SRC: &str = r#"
 #include <stdlib.h>
 #include <string.h>
@@ -1979,6 +1991,13 @@ int main(int argc, char **argv) {
         }
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", feature = "coverage")
+        )
+    ))]
     fn compile_heap_san_target(dir: &std::path::Path, suffix: &str, static_link: bool) -> PathBuf {
         let src = dir.join(format!("{}.c", suffix));
         let bin = dir.join(suffix);
@@ -2001,6 +2020,13 @@ int main(int argc, char **argv) {
         bin
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", feature = "coverage")
+        )
+    ))]
     fn rewrite_with_heap_san(input: &Path, output: &Path) -> RewriteResult {
         let config = RewriteConfig {
             input: input.to_path_buf(),
@@ -2021,6 +2047,13 @@ int main(int argc, char **argv) {
         rewrite(&config).expect("rewrite with heap san failed")
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", feature = "coverage")
+        )
+    ))]
     /// Helper: run a heap-san test binary, using LD_PRELOAD if a preload lib was generated.
     fn run_heap_san_binary(
         output: &Path,
@@ -2139,7 +2172,10 @@ int main(int argc, char **argv) {
 
     // --- Dynamic binary tests: LD_PRELOAD preload library ---
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     #[cfg(feature = "coverage")]
     fn test_heap_san_dynamic_clean() {
@@ -2165,7 +2201,10 @@ int main(int argc, char **argv) {
         );
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     #[cfg(feature = "coverage")]
     fn test_heap_san_dynamic_overflow() {
@@ -2190,7 +2229,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     #[cfg(feature = "coverage")]
     fn test_heap_san_dynamic_use_after_free() {
@@ -2243,7 +2285,10 @@ int main(int argc, char **argv) {
 }
 "#;
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn test_rewrite_persistent_produces_valid_binary() {
         let td = tempfile::tempdir().expect("failed to create temp dir");
@@ -2354,7 +2399,10 @@ int main(int argc, char **argv) {
         // end-to-end testing is done via `truant fuzz --forkserver --persistent`.
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn test_rewrite_persistent_deferred() {
         let td = tempfile::tempdir().expect("failed to create temp dir");

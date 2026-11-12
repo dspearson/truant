@@ -1288,8 +1288,9 @@ fn strip_feature_marks(data: &mut [u8], marks: FeatureMarks) -> usize {
     cleared
 }
 
-/// Overwrite a PT_NOTE program header entry to become PT_LOAD (public for tests).
-#[cfg(test)]
+/// Overwrite a PT_NOTE program header entry to become PT_LOAD (for the tests in `lib.rs` that
+/// assemble an x86-64 output file by hand).
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn patch_phdr_note_to_load_test(
     data: &mut [u8],
     phdr_offset: u64,

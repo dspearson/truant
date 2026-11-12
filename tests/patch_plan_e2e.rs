@@ -4,16 +4,22 @@
 //! code. They used to be computed independently, so a coverage patch could land inside a
 //! hook's window, a hook could cut through a loop head, and the rewrite still reported
 //! success. These tests rewrite small assembly programs where that happens.
+//!
+//! The programs are x86-64 assembly, so all but the configuration test run on x86-64 only.
 
 mod common;
 
 use common::*;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const HOOK_VS_COVERAGE: &str = include_str!("fixtures/hook_vs_coverage.s");
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const HOOK_LOOP_HEAD: &str = include_str!("fixtures/hook_loop_head.s");
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const NOOP_HOOK: &str = "mode = \"pre\"\nshellcode = [0xC3]\n";
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn hook_toml(targets: &[&str]) -> String {
     targets
         .iter()
@@ -21,6 +27,7 @@ fn hook_toml(targets: &[&str]) -> String {
         .collect()
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn asm(dir: &std::path::Path, name: &str, src: &str) -> std::path::PathBuf {
     compile_bin_flags(dir, name, src, &["-x", "assembler"])
 }

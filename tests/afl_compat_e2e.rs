@@ -1,7 +1,10 @@
 //! A rewritten binary has to be recognised and driven by the real AFL++ tools, not only by
 //! the stand-in in `common::afl`. The tests that need AFL++ skip when it is not installed.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 mod common;
 

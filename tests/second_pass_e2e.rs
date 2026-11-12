@@ -7,7 +7,10 @@
 //! crashed at its first use of `pthread_mutex_lock`; a static PIE hung. The rewrite now
 //! recognises its own output and refuses.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 mod common;
 

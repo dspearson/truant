@@ -10,7 +10,10 @@ fn truant() -> Command {
     Command::new(env!("CARGO_BIN_EXE_truant"))
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn info_describes_a_binary() {
     let out = truant().args(["/usr/bin/true", "--info"]).output().unwrap();
@@ -21,7 +24,12 @@ fn info_describes_a_binary() {
     );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("Format:       ELF"), "{text}");
-    assert!(text.contains("Architecture: x86_64"), "{text}");
+    let architecture = if cfg!(target_arch = "aarch64") {
+        "Architecture: AArch64"
+    } else {
+        "Architecture: x86_64"
+    };
+    assert!(text.contains(architecture), "{text}");
     assert!(text.contains("/usr/bin/true"), "{text}");
 }
 
@@ -63,7 +71,10 @@ fn info_on_something_that_is_not_a_binary_fails_with_a_message() {
 
 /// Log lines go to stderr. They used to carry ANSI escape sequences even when stderr was a
 /// pipe or a file, which is what scripts and CI logs see.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn log_lines_are_plain_text_when_stderr_is_not_a_terminal() {
     for no_color in [None, Some("1")] {
@@ -92,7 +103,10 @@ fn log_lines_are_plain_text_when_stderr_is_not_a_terminal() {
 /// `--dry-run --hooks` resolves the hooks and prints where each one lands. It used to stop
 /// before looking at the hook file at all, so a dry run "passed" with a file full of
 /// mistakes and told the user nothing about the hooks.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn a_dry_run_with_hooks_prints_the_plan_and_checks_the_hooks() {
     let dir = test_dir();
