@@ -91,6 +91,43 @@ fn heap_san_on_a_dynamic_library_is_refused() {
     }
 }
 
+/// `--sidecar-san` on a dynamic library was taken for the case of a static program: a
+/// warning that the option "requires a dynamically linked binary", no sanitiser library,
+/// and a rewrite that reported success.
+#[test]
+fn sidecar_san_on_a_dynamic_library_is_refused() {
+    let built = MachoBuilder::dylib_x86_64()
+        .text_bytes(&x86_64_text())
+        .build();
+    let dir = test_dir();
+    let (input, output) = (dir.path().join("in.dylib"), dir.path().join("out.dylib"));
+    std::fs::write(&input, &built.bytes).unwrap();
+
+    // The same file is fine without the option.
+    let config: RewriteConfig = coverage_config(&input, &output);
+    rewrite(&config).unwrap_or_else(|e| panic!("plain rewrite failed: {e:#}"));
+    std::fs::remove_file(&output).unwrap();
+
+    let mut config: RewriteConfig = coverage_config(&input, &output);
+    config.sidecar_san = true;
+    let err = format!(
+        "{:#}",
+        rewrite(&config).expect_err("--sidecar-san on a dylib must be refused")
+    );
+    assert!(
+        err.contains("--sidecar-san")
+            && err.contains("shared library")
+            && err.contains("executable that loads it"),
+        "{err}"
+    );
+    assert!(!output.exists(), "a refused rewrite left an output");
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left.len(), 1, "files were left behind: {left:?}");
+}
+
 /// Run the truant binary with `tools` in front of PATH (a stand-in `codesign` lives
 /// there), retrying while the freshly written script is still "text file busy".
 #[cfg(all(unix, feature = "aarch64"))]

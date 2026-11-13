@@ -150,3 +150,52 @@ fn heap_san_on_a_static_program_without_an_allocator_is_refused() {
         &["--heap-san", "malloc and free were not found"],
     );
 }
+
+const PROGRAM: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+int main(void)
+{
+    char *p = malloc(16);
+    if (!p)
+        return 3;
+    p[0] = 'o';
+    printf("%ck\n", p[0]);
+    free(p);
+    return 0;
+}
+"#;
+
+/// The sidecar sanitiser is a preload library: the dynamic loader puts it in front of the C
+/// library. For a statically linked program a warning said that this cannot work, and the
+/// program was written without a sanitiser, with exit status 0.
+#[test]
+fn sidecar_san_on_a_static_program_is_refused() {
+    let dir = test_dir();
+    let program = compile_bin_flags(dir.path(), "static", PROGRAM, &["-static"]);
+    assert_eq!(run_stdout(&program), "ok\n", "the program itself");
+    assert_refused(
+        dir.path(),
+        &program,
+        "--sidecar-san",
+        &["--sidecar-san", "dynamically linked program"],
+    );
+}
+
+/// A shared library was taken for a static program (it has no interpreter either), and the
+/// warning said that the sidecar sanitiser "requires a dynamically linked binary".
+#[test]
+fn sidecar_san_on_a_shared_library_is_refused() {
+    let dir = test_dir();
+    let library = compile_bin_flags(dir.path(), "library", LIBRARY, &["-shared", "-fPIC"]);
+    assert_refused(
+        dir.path(),
+        &library,
+        "--sidecar-san",
+        &[
+            "--sidecar-san",
+            "shared library",
+            "executable that loads it",
+        ],
+    );
+}

@@ -730,6 +730,30 @@ fn rewrite_impl(
         ));
     }
 
+    // The sidecar sanitiser is a library of its own, which the dynamic loader puts in front
+    // of the C library when a program starts. A library is not started, and a statically
+    // linked program has no loader. Writing either without the sanitiser, with a warning,
+    // hands back a file that looks sanitised and is not.
+    if config.sidecar_san && ctx.is_shared_object() {
+        return Err(TruantError::InvalidConfig(
+            "--sidecar-san is not supported for a shared library: the sanitiser is a library \
+             of its own that is loaded when a program starts (LD_PRELOAD, \
+             DYLD_INSERT_LIBRARIES). Rewrite the library without --sidecar-san and use \
+             --sidecar-san on the executable that loads it: the sanitiser covers every \
+             library in the process"
+                .into(),
+        ));
+    }
+    if config.sidecar_san && !ctx.is_dynamic() {
+        return Err(TruantError::InvalidConfig(
+            "--sidecar-san needs a dynamically linked program: the sanitiser is a library \
+             that the dynamic loader puts in front of the C library (LD_PRELOAD), and a \
+             statically linked program has no dynamic loader. --heap-san works on a \
+             statically linked x86-64 program"
+                .into(),
+        ));
+    }
+
     // For dynamically linked binaries, GOT patching only intercepts calls through
     // the main binary's PLT. Shared libraries (Qt, glibc, etc.) resolve allocator
     // symbols through their own PLT, bypassing our wrappers entirely. This causes
@@ -1087,16 +1111,12 @@ fn rewrite_impl(
 
     // Generate sidecar sanitiser companion library.
     #[cfg(feature = "coverage")]
-    let sidecar_san_lib_path = if config.sidecar_san && ctx.is_dynamic() {
+    let sidecar_san_lib_path = if config.sidecar_san {
+        // (What the sanitiser cannot be loaded into was refused before anything was written.)
         let is_macho = binary_format == BinaryFormat::MachO;
         let so_path = sidecar_preload::generate_sidecar_preload_lib(&config.output, is_macho)
             .context("failed to generate sidecar sanitiser preload library")?;
         Some(so_path)
-    } else if config.sidecar_san && !ctx.is_dynamic() {
-        tracing::warn!(
-            "sidecar-san requires a dynamically linked binary (static binaries not supported)"
-        );
-        None
     } else {
         None
     };
