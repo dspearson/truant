@@ -232,6 +232,29 @@ fn the_help_text_says_what_instrument_modules_filters() {
     assert!(!entry.contains("shared libraries"), "{entry}");
 }
 
+/// The help text of `--heap-san` said "GOT/PLT patching". No file is sanitised that way: a
+/// dynamically linked program gets a preload library, a static one wrappers around its
+/// allocator.
+#[test]
+fn the_help_text_says_what_the_sanitisers_are() {
+    let out = truant().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let entry = |option: &str| {
+        let at = text.find(option).expect("the option is listed");
+        let entry = text[at..].split("\n\n").next().unwrap_or("");
+        entry.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let heap = entry("--heap-san");
+    assert!(
+        heap.contains("preload library") && heap.contains("statically linked"),
+        "{heap}"
+    );
+    assert!(!heap.contains("GOT"), "{heap}");
+    let sidecar = entry("--sidecar-san");
+    assert!(sidecar.contains("dynamically linked"), "{sidecar}");
+}
+
 /// A return hook on AArch64 code is applied with a warning: on real hardware it failed on a
 /// few functions in a hundred for reasons that are not understood. Other hook modes say
 /// nothing of the kind.

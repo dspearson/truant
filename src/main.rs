@@ -96,19 +96,29 @@ fn main() -> Result<()> {
             Arg::new("heap_san")
                 .long("heap-san")
                 .action(ArgAction::SetTrue)
-                .help("Enable guard-page heap sanitiser (GOT/PLT patching)"),
+                .help(
+                    "Guard-page heap sanitiser: a preload library for a dynamically linked \
+                     program (a companion DLL for a PE file), wrappers around the allocator of \
+                     a statically linked x86-64 ELF program",
+                ),
         )
         .arg(
             Arg::new("sidecar_san")
                 .long("sidecar-san")
                 .action(ArgAction::SetTrue)
-                .help("Generate sidecar LD_PRELOAD sanitiser library"),
+                .help(
+                    "Sidecar sanitiser: a preload library that logs allocator and memory \
+                     operations (dynamically linked ELF and Mach-O programs)",
+                ),
         )
         .arg(
             Arg::new("persistent_addr")
                 .long("persistent-addr")
                 .value_parser(parse_hex_u64)
-                .help("Hex address for persistent mode loop (e.g. 0x401000)"),
+                .help(
+                    "Hex address of the function to run in a loop under a fuzzer: its first \
+                     instruction, in the program itself and not in a library (e.g. 0x401000)",
+                ),
         )
         .arg(
             Arg::new("persistent_count")
