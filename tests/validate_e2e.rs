@@ -237,3 +237,36 @@ fn the_command_line_reports_a_timeout_and_accepts_a_limit() {
         "{out:?}"
     );
 }
+
+/// A shared library cannot be run. `--validate` started the rewritten library all the same
+/// and reported what came of that: "binary exited with signal 11 (may indicate crash on
+/// trivial input)".
+#[test]
+fn validating_a_shared_library_says_that_a_library_cannot_be_run() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let library = compile_bin_flags(
+        dir.path(),
+        "library",
+        "int twice(int n) { return n > 0 ? 2 * n : 0; }\n",
+        &["-shared", "-fPIC"],
+    );
+    let before = std::fs::read_dir(dir.path()).unwrap().count();
+
+    let out = truant().arg(&library).arg("--validate").output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr.contains("--validate") && stderr.contains("is a shared library"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("signal"), "the library was run: {stderr}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before);
+
+    // The library interface says the same.
+    let err = truant::validate(&validating_config(&library, dir.path()))
+        .expect_err("a library cannot be validated");
+    assert!(err.to_string().contains("is a shared library"), "{err}");
+}

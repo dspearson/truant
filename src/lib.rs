@@ -304,6 +304,24 @@ pub fn validate_with_timeout(
     config: &RewriteConfig,
     timeout: std::time::Duration,
 ) -> Result<ValidateResult> {
+    // Validation runs the rewritten file as a program. An ELF shared library is not one: it
+    // was started all the same, and the failure read "binary exited with signal 11 (may
+    // indicate crash on trivial input)". (A Mach-O library is loaded by a small program on
+    // macOS, see below.)
+    let is_elf_library = std::fs::read(&config.input).is_ok_and(|data| {
+        matches!(detect_format(&data), Ok(BinaryFormat::Elf))
+            && elf::ElfContext::parse(&data).is_ok_and(|ctx| ctx.is_shared_object)
+    });
+    if is_elf_library {
+        anyhow::bail!(
+            "--validate runs the rewritten file as a program, and {} is a shared library. \
+             Rewrite it without --validate and look at it in a program that loads it: \
+             `AFL_NO_FORKSRV=1 afl-showmap -o map -- <program>` shows the coverage the \
+             library reports",
+            config.input.display()
+        );
+    }
+
     // Use secure temp files to avoid predictable paths and symlink races.
     let tmp_dir = tempfile::tempdir().context("failed to create temp directory for validation")?;
     let tmp_output = tmp_dir.path().join("output");

@@ -271,7 +271,10 @@ The output carries the strings afl-fuzz searches for (`__AFL_SHM_ID`, and in per
 map of 8 MiB, which costs a fast target most of its speed. afl-fuzz still prints "Old fork server
 model is used by the target": the greeting is the older of its two protocols, which is enough. `truant --validate` rewrites to a temporary file, runs it once (with no
 stdin) and reports the number of edges seen. The run fails if the binary dies from a signal or is
-still running after `--validate-timeout` seconds (default 30), in which case it is killed.
+still running after `--validate-timeout` seconds (default 30), in which case it is killed. A
+shared library cannot be run, so `--validate` refuses one: look at a rewritten library in a
+program that loads it (`AFL_NO_FORKSRV=1 afl-showmap -o map -- <program>` shows the coverage the
+library reports, also under a program that was not rewritten).
 
 How persistent mode behaves:
 
