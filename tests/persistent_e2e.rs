@@ -273,6 +273,37 @@ fn contradictory_persistent_settings_are_refused() {
     );
 }
 
+/// The persistent loop and the forkserver belong to the program that runs, and a library is
+/// loaded into it. A shared library was rewritten without either, and the result said
+/// "persistent mode: addr=... (deferred forkserver)".
+#[test]
+fn a_persistent_address_in_a_shared_library_is_refused() {
+    let dir = test_dir();
+    let library = compile_bin_flags(dir.path(), "library", TARGET, &["-O1", "-shared", "-fPIC"]);
+    let addr = find_symbol_va(&library, "fuzz_one").expect("symbol fuzz_one");
+    let rewritten = dir.path().join("library.rewritten");
+
+    // The library itself can be rewritten.
+    truant::rewrite(&coverage_config(&library, &rewritten)).expect("plain rewrite");
+    std::fs::remove_file(&rewritten).unwrap();
+
+    for dry_run in [false, true] {
+        let mut config = coverage_config(&library, &rewritten);
+        config.persistent_addr = Some(addr);
+        config.dry_run = dry_run;
+        let err = truant::rewrite(&config)
+            .expect_err("a persistent address in a library must be refused")
+            .to_string();
+        assert!(
+            err.contains("not supported for a shared library")
+                && err.contains("--persistent-addr")
+                && err.contains("program that loads it"),
+            "dry_run={dry_run}: {err}"
+        );
+        assert!(!rewritten.exists(), "dry_run={dry_run}: an output was left");
+    }
+}
+
 #[test]
 fn the_command_line_rejects_counts_that_do_not_fit() {
     // 4294967296 used to wrap to 0 on its way into the u32 field.

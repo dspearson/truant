@@ -723,6 +723,25 @@ fn rewrite_impl(
         }
     };
 
+    // The persistent loop and the forkserver are part of the program that runs; a library is
+    // loaded into it. An ELF shared library used to be rewritten without either, and the
+    // result said that persistent mode was on.
+    if let Some(addr) = config.persistent_addr
+        && ctx.is_shared_object()
+    {
+        let library = match binary_format {
+            BinaryFormat::Pe => "a DLL",
+            BinaryFormat::MachO => "a Mach-O dynamic library",
+            _ => "a shared library",
+        };
+        return Err(TruantError::InvalidConfig(format!(
+            "persistent mode is not supported for {library} (--persistent-addr 0x{addr:x}): the \
+             loop and the forkserver run in the program that loads it. Rewrite that program \
+             with --persistent-addr, with the address of a function of its own (the one that \
+             calls into the library, for one)"
+        )));
+    }
+
     // Mutual exclusivity check
     if config.heap_san && config.sidecar_san {
         return Err(TruantError::InvalidConfig(

@@ -290,6 +290,12 @@ How persistent mode behaves:
   without it (as `--validate-timeout` is without `--validate`).
 - When the fuzzer closes the control pipe the forkserver exits (and kills a child that is parked
   between iterations); it does not run the program itself.
+- A shared library (ELF or Mach-O, or a DLL) gets coverage but neither a forkserver nor a
+  persistent loop: both run in the program that loads the library, so `--persistent-addr` on a
+  library is refused. Rewrite the program as well (its forkserver serves the library's coverage
+  too), or let afl-fuzz start an unrewritten program without a forkserver
+  (`AFL_NO_FORKSRV=1 AFL_SKIP_BIN_CHECK=1`; it looks for its marker in the program, not in the
+  library). Both ways were run with afl-fuzz on an ELF program and its library.
 
 To instrument part of a program only, name the functions:
 
