@@ -389,7 +389,7 @@ What to expect:
   the hook code and the persistent-mode wrapper in addition save their registers right below
   the stack pointer, over the frame pointer the caller keeps there.
 - `--heap-san` and `--sidecar-san` have nothing to work on: a Go program does not allocate
-  with `malloc`.
+  with `malloc`. `--heap-san` on a statically linked Go program is refused for that reason.
 
 ### Heap sanitiser
 
@@ -413,9 +413,12 @@ quarantine of at most 4096 blocks and 64 MiB (`TRUANT_HEAP_SAN_QUARANTINE_ENTRIE
 oldest are unmapped. Truant prints the command line to run the result with; the paths in it are
 absolute.
 
-Not supported, and refused with an explanation: `--heap-san` on a statically linked AArch64 ELF and
-on a shared library, ELF or Mach-O (use it on the executable that loads the library: the sanitiser
-covers every library in the process), and `--sidecar-san` on a PE file.
+Not supported, and refused with an explanation: `--heap-san` on a statically linked AArch64 ELF, on
+a shared library, ELF or Mach-O (use it on the executable that loads the library: the sanitiser
+covers every library in the process), and on a statically linked program in which `malloc` and
+`free` are not found; and `--sidecar-san` on a PE file. In a static program the sanitiser is put
+around the program's own allocator, which is found by its symbols, and in a stripped program by
+traces that not every C library leaves: rewrite a static program before it is stripped.
 
 ## Platform support
 

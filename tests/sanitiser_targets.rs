@@ -101,3 +101,52 @@ fn heap_san_on_a_shared_library_is_refused() {
         );
     }
 }
+
+/// A program with no C library in it: nothing allocates, and nothing is called malloc.
+#[cfg(target_arch = "x86_64")]
+const NO_ALLOCATOR: &str = r#"
+static long system_call(long number, long a, long b, long c)
+{
+    long result;
+    __asm__ volatile("syscall"
+                     : "=a"(result)
+                     : "a"(number), "D"(a), "S"(b), "d"(c)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+void _start(void)
+{
+    system_call(1, 1, (long)"ok\n", 3);
+    system_call(60, 0, 0, 0);
+    for (;;) {
+    }
+}
+"#;
+
+/// `--heap-san` on a static program puts wrappers around the program's own malloc and
+/// free (the wrappers are x86-64 code). When the two were not found, in a stripped program
+/// whose C library leaves no trace of them or in a program that has no C library, a
+/// warning said so and the program was written without a sanitiser, with exit status 0.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn heap_san_on_a_static_program_without_an_allocator_is_refused() {
+    let dir = test_dir();
+    let program = compile_bin_flags(
+        dir.path(),
+        "bare",
+        NO_ALLOCATOR,
+        &[
+            "-static",
+            "-nostdlib",
+            "-ffreestanding",
+            "-fno-stack-protector",
+        ],
+    );
+    assert_eq!(run_stdout(&program), "ok\n", "the program itself");
+    assert_refused(
+        dir.path(),
+        &program,
+        "--heap-san",
+        &["--heap-san", "malloc and free were not found"],
+    );
+}

@@ -652,6 +652,29 @@ pub fn find_allocator_symbols(ctx: &ElfContext, data: &[u8]) -> AllocatorSymbols
     syms
 }
 
+/// The allocator of a statically linked program, for the heap sanitiser that is written into
+/// it. `malloc` and `free` are what the sanitiser cannot do without: when they are not found
+/// there is nothing to put it around, and the error says what was looked for.
+pub fn allocator_for_heap_san(ctx: &ElfContext, data: &[u8]) -> Result<AllocatorSymbols> {
+    let found = find_allocator_symbols(ctx, data);
+    if found.get("malloc").is_some() && found.get("free").is_some() {
+        return Ok(found);
+    }
+    let names: Vec<&str> = found.entries.keys().copied().collect();
+    let found = if names.is_empty() {
+        "none of the allocator functions".to_string()
+    } else {
+        format!("only {}", names.join(", "))
+    };
+    bail!(
+        "--heap-san: malloc and free were not found in this statically linked program (found \
+         {found}). The sanitiser is put around the allocator of a static program, which is \
+         found by its symbols, and in a stripped program by traces that not every C library \
+         leaves. Rewrite the program before it is stripped; a program that does not allocate \
+         with malloc (a Go program, for one) cannot be covered by --heap-san"
+    )
+}
+
 /// Convert a virtual address to a file offset using PT_LOAD segment mappings.
 fn va_to_file_offset(loads: &[&goblin::elf::ProgramHeader], va: u64) -> Option<u64> {
     for ph in loads {

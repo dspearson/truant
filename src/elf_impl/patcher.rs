@@ -280,28 +280,22 @@ pub fn patch(
     // --- Heap sanitiser wrappers (optional) ---
     let mut heap_san_intercepted = 0;
     let heap_san_code = if enable_heap_san {
-        let alloc_syms = crate::elf::find_allocator_symbols(ctx, &data);
-        if alloc_syms.get("malloc").is_some() && alloc_syms.get("free").is_some() {
-            // Align current_va to 16 for wrapper placement.
-            current_va = align_up(current_va, 16);
-            let hsw = trampoline::generate_heap_san_wrappers(current_va);
-            current_va += hsw.total_size;
-            tracing::info!(
-                "heap san: {} allocator functions found, wrappers at 0x{:x}",
-                alloc_syms.count(),
-                *hsw.wrappers
-                    .values()
-                    .min()
-                    .expect("wrappers map should not be empty"),
-            );
-            Some((alloc_syms, hsw))
-        } else {
-            tracing::warn!(
-                "heap san: malloc/free not found (found {} allocator symbols), skipping",
-                alloc_syms.count(),
-            );
-            None
-        }
+        // Without malloc and free there is nothing to wrap, and a program that was asked to
+        // be sanitised is not written without its sanitiser.
+        let alloc_syms = crate::elf::allocator_for_heap_san(ctx, &data)?;
+        // Align current_va to 16 for wrapper placement.
+        current_va = align_up(current_va, 16);
+        let hsw = trampoline::generate_heap_san_wrappers(current_va);
+        current_va += hsw.total_size;
+        tracing::info!(
+            "heap san: {} allocator functions found, wrappers at 0x{:x}",
+            alloc_syms.count(),
+            *hsw.wrappers
+                .values()
+                .min()
+                .expect("wrappers map should not be empty"),
+        );
+        Some((alloc_syms, hsw))
     } else {
         None
     };
