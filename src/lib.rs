@@ -51,6 +51,18 @@ pub use arch::{AArch64Disassembler, AArch64TrampolineGenerator};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+/// What a rewrite that applies hooks to a Go program logs as a warning.
+///
+/// Measured on x86-64 with a handler that does nothing: a `pre` or a `post` hook on a
+/// recursive function ended the program with a fatal error of the Go runtime as soon as
+/// the stack of the goroutine had to grow, and a `return` hook as soon as the runtime
+/// walked that stack. Hooks on a function that is only called near the top of a stack
+/// worked.
+pub const GO_HOOK_WARNING: &str = "hooks in a Go program are not reliable: the hook code runs \
+    on the stack of a goroutine before the hooked function has checked that there is room \
+    on it, and a return hook leaves a return address on that stack which the Go runtime does \
+    not know (see \"Go programs\" in the README)";
+
 /// Configuration for the rewrite operation.
 #[derive(Debug, Clone)]
 pub struct RewriteConfig {
@@ -767,6 +779,9 @@ fn rewrite_impl(
     let go_program = detect::is_go_program(&data);
     if go_program {
         tracing::info!("Go program: instructions that can fault on a nil pointer are not moved");
+        if config.hooks.is_some() {
+            tracing::warn!("{GO_HOOK_WARNING}");
+        }
     }
 
     // Create architecture-specific trampoline generator

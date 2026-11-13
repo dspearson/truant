@@ -276,6 +276,56 @@ fn a_return_hook_on_aarch64_code_comes_with_a_warning() {
     }
 }
 
+/// Hooks in a Go program come with a warning: the hook code needs more stack than a
+/// goroutine is sure to have left when a function is entered, and a return hook confuses
+/// the Go runtime's stack walks. A file is a Go program when it carries the build
+/// information marker of the Go linker, which is all this test gives it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn hooks_in_a_go_program_come_with_a_warning() {
+    let source = |marker: &str| {
+        format!(
+            "#include <stdio.h>\n\
+             __attribute__((used)) static const char build_info[] = \"{marker}\";\n\
+             __attribute__((noinline)) int twice(int x) {{ return 2 * x; }}\n\
+             int main(void) {{ printf(\"%d\\n\", twice(21)); return 0; }}\n"
+        )
+    };
+    for (marker, warned) in [("\\377 Go buildinf:", true), ("no such thing", false)] {
+        let dir = test_dir();
+        let program = compile_bin(dir.path(), "marked", &source(marker));
+        let hooks = write_hooks(
+            dir.path(),
+            "go",
+            "[[hook]]\ntarget = \"twice\"\nmode = \"pre\"\nshellcode = [0xC3]\n",
+        );
+        let out = truant()
+            .arg(&program)
+            .arg("-o")
+            .arg(dir.path().join("out"))
+            .arg("--hooks")
+            .arg(&hooks)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{marker}: {stderr}");
+        assert_eq!(
+            stderr.contains(truant::GO_HOOK_WARNING),
+            warned,
+            "{marker}: unexpected log output:\n{stderr}"
+        );
+        // Without hooks there is nothing to warn about.
+        let out = truant()
+            .arg(&program)
+            .arg("-o")
+            .arg(dir.path().join("out2"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(truant::GO_HOOK_WARNING));
+    }
+}
+
 /// Options that only mean something next to another one were accepted without it and did
 /// nothing: `--persistent-count 10000` without `--persistent-addr` gave an ordinary
 /// forkserver binary, and nothing said that persistent mode was not on.
