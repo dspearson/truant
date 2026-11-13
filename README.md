@@ -414,8 +414,8 @@ oldest are unmapped. Truant prints the command line to run the result with; the 
 absolute.
 
 Not supported, and refused with an explanation: `--heap-san` on a statically linked AArch64 ELF and
-on a Mach-O dynamic library (use it on the executable that loads the library), and `--sidecar-san`
-on a PE file.
+on a shared library, ELF or Mach-O (use it on the executable that loads the library: the sanitiser
+covers every library in the process), and `--sidecar-san` on a PE file.
 
 ## Platform support
 

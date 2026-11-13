@@ -1,0 +1,103 @@
+//! What a sanitiser option is refused for.
+//!
+//! A sanitiser that is asked for and left out, or put where it cannot work, gives a fuzzing
+//! run that reports no memory errors because nothing looks for them. So a file an option
+//! cannot be applied to is refused, with what to do instead, and nothing is written.
+
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use common::*;
+
+/// A library that hands memory to its caller and frees memory for it.
+const LIBRARY: &str = r#"
+#include <stdlib.h>
+#include <string.h>
+char *copy_of(const char *s)
+{
+    char *p = malloc(strlen(s) + 1);
+    if (p)
+        strcpy(p, s);
+    return p;
+}
+void done_with(char *p)
+{
+    free(p);
+}
+"#;
+
+fn truant(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_truant"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("truant should start")
+}
+
+/// The file names in `dir`, sorted.
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `input` is rewritten without `option`, and refused with it: with a message that has all
+/// of `words` in it, a failure status, and no file written. A dry run says the same.
+fn assert_refused(dir: &Path, input: &Path, option: &str, words: &[&str]) {
+    let before = files_in(dir);
+    let output = dir.join("out");
+    let (input, output) = (input.to_str().unwrap(), output.to_str().unwrap());
+
+    let plain = truant(&[input, "-o", output]);
+    assert!(
+        plain.status.success(),
+        "the file itself can be rewritten: {}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    std::fs::remove_file(output).unwrap();
+
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let mut args = vec![input, "-o", output, option];
+        args.extend_from_slice(extra);
+        let refused = truant(&args);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            !refused.status.success(),
+            "{args:?} must fail, and said: {stderr}"
+        );
+        for word in words {
+            assert!(
+                stderr.contains(word),
+                "{args:?}: no `{word}` in the message: {stderr}"
+            );
+        }
+        assert_eq!(files_in(dir), before, "{args:?} left files behind");
+    }
+}
+
+/// The allocator wrappers of `--heap-san` were written into a shared library like into a
+/// static program, and its calls of malloc and free sent to them. With lazy binding that
+/// gave the library an allocator of its own, and a program that frees what the library
+/// allocated died of it (`free(): invalid size`); with immediate binding the loader bound
+/// the calls to the C library again, and "2 allocator functions intercepted" was all there
+/// was of the sanitiser.
+#[test]
+fn heap_san_on_a_shared_library_is_refused() {
+    let dir = test_dir();
+    for (name, flags) in [("lazy", "-Wl,-z,lazy"), ("now", "-Wl,-z,now")] {
+        let library = compile_bin_flags(dir.path(), name, LIBRARY, &["-shared", "-fPIC", flags]);
+        assert_refused(
+            dir.path(),
+            &library,
+            "--heap-san",
+            &["--heap-san", "shared library", "executable that loads it"],
+        );
+    }
+}
