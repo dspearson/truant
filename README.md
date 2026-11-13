@@ -326,6 +326,70 @@ Things to know:
   is not the last instruction of the window, and, in a function with an indirect jump whose targets
   cannot be worked out, any block whose first instruction is shorter than the 5-byte jump (a patch
   that covers several instructions could swallow a jump target). The skipped count is reported.
+- Only what a file names as a function is instrumented, where the file names its functions. An
+  ELF file says where its functions are through its unwind tables (`.eh_frame`, which a stripped
+  file keeps) and through its function symbols. When these cover at least half of the text, what
+  lies between them is left alone: padding, hand-written assembly that has neither unwind
+  information nor a symbol, and data. Assembly sources keep constant tables and strings in the
+  text, their bytes decode as instructions, and a rewrite that takes them for code overwrites
+  them (in the libcrypto of one distribution that hit SHA-256 and SHA-512 round constants on
+  AArch64 and the strings of `RC4_options()` on x86-64). A file that names less than half of its
+  text (a stripped program that was built without unwind tables, a stripped Go program) leaves no
+  choice but to go by its bytes: there, data in the text that decodes as code can still be
+  patched. On AArch64 a word that an instruction loads as a literal is never patched, and in a
+  file that names little a block that runs into a word that is no instruction is not either. In
+  an arm64 Mach-O file the data-in-code table says where the jump tables are. The rule is not
+  applied to PE files, which have no table that names every function; data in their text is
+  recognised from symbols, relocations and jump tables.
+- The coverage code runs on the stack of the program: at every block it uses 152 bytes below the
+  stack pointer on x86-64 (it steps over the 128 bytes of the red zone first) and 32 bytes on
+  AArch64 (96 in a Go program, see below).
+- The previous-location value that turns blocks into edges is one variable for the whole process.
+  Threads that run at the same time mix their edges, so a program with several busy threads
+  gives a coverage map that changes from run to run.
+
+### Go programs
+
+A program built by the Go toolchain is recognised by the build information that its linker puts
+into every file, and gets two things a C program does not need:
+
+- An instruction that can fault on a nil pointer stays where it is. The Go runtime turns such a
+  fault into a panic that the program may recover from, and it has to find the faulting
+  instruction in the tables of the program to do so. The patch of a block goes to the first place
+  in the block where it moves no such instruction, and a block without such a place is not
+  instrumented (3 to 7% of the blocks in the programs measured). A block that panics before its
+  patch is reached is not counted for that execution.
+- On AArch64 the coverage code steps over 64 bytes below the stack pointer before it saves its
+  registers. Go code keeps live data there (the saved frame pointer of every function), which C
+  code on Linux never does.
+
+What was run: programs with goroutines, forced garbage collection, growing stacks and recovered
+panics, as ELF files on x86-64 and on AArch64 hardware (with symbols, stripped, PIE and
+unoptimised), and as Windows programs for amd64 and 386 under Wine. Go programs in Mach-O files
+get the same treatment and were not run.
+
+What to expect:
+
+- The Go runtime runs threads of its own from the start, so the coverage map of a Go program is
+  not stable (see the note on threads above). With afl-fuzz on a small JSON reader, about 4% of
+  the edges of one execution differed in the next with the same input, afl-fuzz reported a
+  stability of 1 to 3%, and the queue filled with inputs that differed by such edges only.
+  `GOMAXPROCS=1` did not change that. With `--persistent-addr` at `main.main` the stability was
+  81% in the one run made: the forkserver then forks after the runtime has started, and the
+  child has only the thread that forked. The same is the reason for caution: a Go runtime that
+  has lost its other threads is not something Go promises to work, and it was only seen to work
+  on that one small program.
+- Hooks are not reliable in a Go program, and truant warns when it applies one. The hook code
+  runs on the stack of the goroutine before the hooked function has checked that there is room
+  on it, and it needs more than Go guarantees at that point. Measured on x86-64 with a handler
+  that does nothing: a `pre` or `post` hook on a recursive function ended the program with a
+  fatal error of the Go runtime as soon as the stack had to grow, and a `return` hook as soon as
+  the runtime walked the stack (the return address it finds there is not in the program's
+  tables). Hooks on a function that is only called near the top of a stack worked. On AArch64
+  the hook code and the persistent-mode wrapper in addition save their registers right below
+  the stack pointer, over the frame pointer the caller keeps there.
+- `--heap-san` and `--sidecar-san` have nothing to work on: a Go program does not allocate
+  with `malloc`.
 
 ### Heap sanitiser
 
@@ -400,6 +464,11 @@ What is known not to work, or has not been run where it would have to run:
   libc, libstdc++, libgcc, libm, libcrypto, libz, liblzma and libbz2 ran underneath their
   programs; AFL++ accepted the output and saw stable coverage. Not run: kernels with 16 or 64 KiB
   pages, a processor with GCS, and the AFL++ campaign that looks for a planted crash.
+- **Hooks in Go programs are not reliable**, and the coverage map of a Go program is noisy: see
+  [Go programs](#go-programs).
+- **Data in the text of a file that names few functions** (no unwind tables, no symbols) can be
+  patched as code where it decodes as code: see "Things to know" under
+  [Coverage instrumentation](#coverage-instrumentation).
 - **Return hooks on AArch64 are not reliable.** A return hook supports one activation at a time
   (see [Hook modes](#hook-modes)). On the machine above, a return hook with a handler that does
   nothing ended the program with a fatal signal (SIGILL, in one case SIGSEGV) on 6 of the 322
@@ -552,7 +621,8 @@ cargo build --release    # optimised build
 | `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads), symbol resolution, vector state, the C header |
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli` | The preload heap sanitiser and the sidecar sanitiser on Linux, and what the command line prints |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
-| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive sequences, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch |
+| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive sequences, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs |
+| `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
 
 The suites that compile a program, rewrite it and run it do so on x86-64 and on AArch64 Linux.
@@ -560,8 +630,8 @@ The hook suites whose handlers are x86 machine code (`hook_align_e2e`, `hook_con
 `hook_config_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`), `patch_plan_e2e`
 and the inline heap sanitiser are x86-64 only.
 
-Tests that need a tool that is not installed (g++, musl-gcc, MinGW, Wine, AFL++, a Rust compiler)
-print `SKIP` and pass. The AFL++ campaign that looks for a planted crash (about a minute) and the
+Tests that need a tool that is not installed (g++, musl-gcc, MinGW, Wine, AFL++, a Rust compiler,
+the Go toolchain) print `SKIP` and pass. The AFL++ campaign that looks for a planted crash (about a minute) and the
 Wine runtime tests are `#[ignore]`d: run them with `cargo test -- --ignored`.
 
 ### Fuzzing truant itself
