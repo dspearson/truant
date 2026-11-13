@@ -180,6 +180,17 @@ fn literal_load(word: u32, va: u64) -> Option<(u64, u64)> {
     Some((va.wrapping_add_signed(offset), size))
 }
 
+/// True if `word` is a load or store through a register that can hold anything, so that
+/// it faults on a nil pointer. The stack pointer always holds an address, and in the code
+/// of a Go program so do the frame pointer (x29) and the register of the running
+/// goroutine (x28). A literal load reads at a fixed distance from itself.
+fn may_fault(word: u32) -> bool {
+    // Loads and stores have bit 27 set and bit 25 clear; the base register is Rn.
+    word & 0x0A00_0000 == 0x0800_0000
+        && literal_load_class(word).is_none()
+        && !matches!((word >> 5) & 31, 28 | 29 | 31)
+}
+
 /// Load register (literal), `opc 011 V 00 imm19 Rt`: Some(opc, V).
 fn literal_load_class(word: u32) -> Option<(u32, bool)> {
     (word & 0x3B00_0000 == 0x1800_0000).then_some((word >> 30, word & 0x0400_0000 != 0))
@@ -427,6 +438,12 @@ impl Disassembler for AArch64Disassembler {
         };
         let is_not_code_word = |va: u64| judge_by_words && not_code.binary_search(&va).is_ok();
 
+        // The Go runtime turns a fault on a nil pointer into a panic the program can recover
+        // from, and for that it looks up the address of the faulting instruction. In a Go
+        // program such an instruction is therefore not moved: the patch goes to the first
+        // instruction of the block that cannot fault that way.
+        let faults_in_place = crate::detect::is_go_program(binary_data);
+
         for &block_va in &block_starts {
             if forbidden.contains(&block_va) {
                 continue;
@@ -445,50 +462,79 @@ impl Disassembler for AArch64Disassembler {
                 skipped.push((block_va, SkipReason::Undecodable));
                 continue;
             }
-            let relative_offset = (block_va - text_va) as usize;
-            let file_offset = text_offset + relative_offset;
-
             // Need at least 4 bytes for one AArch64 instruction.
-            if file_offset + 4 > binary_data.len() {
+            if text_offset + (block_va - text_va) as usize + 4 > binary_data.len() {
                 continue;
             }
 
-            // Check if block starts with ADRP followed by a dependent instruction
-            // (ADD, LDR, STR). If so, displace both (8 bytes) to keep the pair
-            // together — ADRP computes a page address that the next instruction
-            // consumes, so they must be relocated as a unit. The second word has to be
-            // code of the same text: an ADRP at the end of a stretch of code is displaced
-            // alone, the data behind it stays where it is.
-            let raw = u32::from_le_bytes(
-                binary_data[file_offset..file_offset + 4]
-                    .try_into()
-                    .unwrap_or([0; 4]),
-            );
-            let is_adrp = (raw & 0x9F00_0000) == 0x9000_0000;
-            let next_va = block_va.saturating_add(4);
-            let displaced_len = if is_adrp
-                && file_offset + 8 <= binary_data.len()
-                && next_va.saturating_add(4) <= text_end
-                && !block_starts.contains(&next_va)
-                && !is_data(next_va)
-                && !literals.contains(&next_va)
-                && !is_not_code_word(next_va)
-            {
-                // Verify the next instruction isn't a block start (which would
-                // mean something branches to it independently).
-                8
-            } else {
-                4
+            // What is displaced when the patch goes to `va`, in bytes, and whether any of
+            // it can fault on a nil pointer. An ADRP is displaced together with the
+            // instruction after it (8 bytes): it computes a page address that the next
+            // instruction consumes, so the two are relocated as a unit. The second word
+            // has to be code of the same text: an ADRP at the end of a stretch of code is
+            // displaced alone, the data behind it stays where it is. It must not be a block
+            // start either (something branches to it independently).
+            let window = |va: u64| -> (usize, bool) {
+                let raw = word_at(va).unwrap_or(0);
+                let next_va = va.saturating_add(4);
+                let is_adrp = (raw & 0x9F00_0000) == 0x9000_0000;
+                if is_adrp
+                    && next_va.saturating_add(4) <= text_end
+                    && !block_starts.contains(&next_va)
+                    && !is_data(next_va)
+                    && !literals.contains(&next_va)
+                    && !is_not_code_word(next_va)
+                    && let Some(next) = word_at(next_va)
+                {
+                    // What is read through the page address the ADRP computed is a
+                    // variable of the program: no nil pointer there.
+                    let through_page = (next >> 5) & 31 == raw & 31;
+                    (8, may_fault(next) && !through_page)
+                } else {
+                    (4, may_fault(raw))
+                }
             };
 
+            // The patch goes to the start of the block; where faults have to stay in
+            // place, to the first instruction further in that cannot fault. Everything in
+            // a block before its last instruction runs on to the next one.
+            let block_end = block_starts
+                .range(block_va + 1..)
+                .next()
+                .copied()
+                .unwrap_or(text_end)
+                .min(text_end);
+            let mut patch_va = block_va;
+            let displaced_len = loop {
+                let (len, faults) = window(patch_va);
+                if !(faults_in_place && faults) {
+                    break Some(len);
+                }
+                patch_va += 4;
+                if patch_va >= block_end
+                    || forbidden.contains(&patch_va)
+                    || is_data(patch_va)
+                    || literals.contains(&patch_va)
+                    || is_not_code_word(patch_va)
+                    || exclusive.overlaps(patch_va, patch_va.saturating_add(1))
+                {
+                    break None;
+                }
+            };
+            let Some(displaced_len) = displaced_len else {
+                skipped.push((block_va, SkipReason::FaultInWindow));
+                continue;
+            };
+
+            let file_offset = text_offset + (patch_va - text_va) as usize;
             let displaced_bytes = binary_data[file_offset..file_offset + displaced_len].to_vec();
 
             blocks.push(BasicBlock {
-                va: block_va,
+                va: patch_va,
                 file_offset: file_offset as u64,
                 displaced_len,
                 displaced_bytes,
-                block_id: fnv_hash_u16(block_va),
+                block_id: fnv_hash_u16(patch_va),
             });
         }
 
@@ -640,6 +686,34 @@ mod tests {
         assert_eq!(literal_load(0xD800_0100, 0x1000), None);
         assert_eq!(literal_load(0xF940_0041, 0x1000), None);
         assert_eq!(literal_load(0xD503_201F, 0x1000), None);
+    }
+
+    #[test]
+    fn loads_and_stores_through_a_general_register_can_fault() {
+        for (word, what) in [
+            (0xF940_0420u32, "ldr x0, [x1, #8]"),
+            (0xF900_0040, "str x0, [x2]"),
+            (0xA900_0480, "stp x0, x1, [x4]"),
+            (0x3840_1420, "ldrb w0, [x1], #1"),
+            (0xF863_6820, "ldr x0, [x1, x3]"),
+            (0xC85F_7C20, "ldxr x0, [x1]"),
+            (0x4C40_7020, "ld1 {v0.16b}, [x1]"),
+        ] {
+            assert!(may_fault(word), "{what}");
+        }
+        for (word, what) in [
+            (0xF940_0B90u32, "ldr x16, [x28, #16]"),
+            (0xF940_07E0, "ldr x0, [sp, #8]"),
+            (0xF85F_83FD, "ldur x29, [sp, #-8]"),
+            (0xA941_07A0, "ldp x0, x1, [x29, #16]"),
+            (0x5800_0101, "ldr x1, <literal>"),
+            (0x9100_0400, "add x0, x0, #1"),
+            (0xD65F_03C0, "ret"),
+            (0x9000_0002, "adrp x2, <page>"),
+            (0xD63F_0020, "blr x1"),
+        ] {
+            assert!(!may_fault(word), "{what}");
+        }
     }
 
     #[test]

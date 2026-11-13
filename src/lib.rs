@@ -762,6 +762,13 @@ fn rewrite_impl(
         ));
     }
 
+    // The Go runtime looks up the address of an instruction that faults on a nil pointer,
+    // so the block builders leave such instructions where they are in a Go program.
+    let go_program = detect::is_go_program(&data);
+    if go_program {
+        tracing::info!("Go program: instructions that can fault on a nil pointer are not moved");
+    }
+
     // Create architecture-specific trampoline generator
     let tramp_gen: Box<dyn traits::TrampolineGenerator> = match ctx.architecture() {
         CpuArchitecture::X86 | CpuArchitecture::X86_64 => {
@@ -772,7 +779,7 @@ fn rewrite_impl(
             {
                 // The code of a Go program keeps data below its stack pointer, where the
                 // coverage code would otherwise save its registers.
-                if detect::is_go_program(&data) {
+                if go_program {
                     tracing::info!(
                         "Go program: the coverage code leaves the {} bytes below the stack \
                          pointer alone",

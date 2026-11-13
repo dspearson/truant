@@ -469,6 +469,10 @@ pub fn find_basic_blocks_pe(
     }
     let is_excluded = |va: u64| excluded.iter().any(|&(start, end)| va >= start && va < end);
 
+    // The Go runtime turns a fault on a nil pointer into a panic the program can recover
+    // from, and for that it looks up the address of the faulting instruction.
+    let faults_in_place = crate::detect::is_go_program(data);
+
     let mut result = x86_blocks::emit_blocks(
         &EmitInput {
             text: &region,
@@ -477,6 +481,7 @@ pub fn find_basic_blocks_pe(
             excluded: &excluded,
             tainted: &tainted,
             keep: None,
+            faults_in_place,
         },
         &swept,
         &leaders,

@@ -496,6 +496,107 @@ pub struct EmitInput<'a> {
     /// If set, only blocks starting where this returns true are emitted. It filters
     /// the output only; safety decisions use every leader.
     pub keep: Option<&'a dyn Fn(u64) -> bool>,
+    /// The program looks up the address of an instruction that faults (a Go program does,
+    /// to turn a nil pointer into a panic), so no instruction that can fault on a bad
+    /// pointer may be moved. The patch is then put further into the block where needed.
+    pub faults_in_place: bool,
+}
+
+/// True if `instr` reads or writes memory at an address taken from a general register, so
+/// that it faults when the register holds no valid pointer. The stack and frame pointers
+/// always do, and so does R14 in the code of a Go program (the running goroutine).
+fn may_fault(instr: &Instruction) -> bool {
+    if matches!(instr.mnemonic(), Mnemonic::Lea | Mnemonic::Nop) {
+        return false;
+    }
+    let always_valid = |r: Register| {
+        matches!(
+            r,
+            Register::None
+                | Register::RSP
+                | Register::ESP
+                | Register::RBP
+                | Register::EBP
+                | Register::RIP
+                | Register::EIP
+                | Register::R14
+        )
+    };
+    (0..instr.op_count()).any(|i| match instr.op_kind(i) {
+        OpKind::Memory => {
+            !always_valid(instr.memory_base()) || instr.memory_index() != Register::None
+        }
+        // The operands of the string instructions.
+        OpKind::MemorySegSI
+        | OpKind::MemorySegESI
+        | OpKind::MemorySegRSI
+        | OpKind::MemorySegDI
+        | OpKind::MemorySegEDI
+        | OpKind::MemorySegRDI
+        | OpKind::MemoryESDI
+        | OpKind::MemoryESEDI
+        | OpKind::MemoryESRDI => true,
+        _ => false,
+    })
+}
+
+/// The patch window that starts at instruction `at`: whole instructions covering at least
+/// five bytes, none of them at or after `block_end`. Returns its length in bytes, or why
+/// there is none (`None` for a window that is merely too short: that is inherent to the
+/// scheme and not reported).
+fn window_at(
+    input: &EmitInput<'_>,
+    insns: &[Instruction],
+    leaders: &BTreeSet<u64>,
+    at: usize,
+    block_end: u64,
+) -> Result<usize, Option<SkipReason>> {
+    let start = insns[at].ip();
+    let mut total = 0usize;
+    let mut idx = at;
+    while idx < insns.len() && insns[idx].ip() < block_end {
+        total += insns[idx].len();
+        idx += 1;
+        if total >= PATCH_LEN {
+            break;
+        }
+    }
+    if total < PATCH_LEN {
+        return Err(None);
+    }
+
+    // A window that starts in code and runs on into embedded data (a jump table behind
+    // a short last instruction) would overwrite the data.
+    let window_end = start + total as u64;
+    if input
+        .excluded
+        .iter()
+        .any(|&(from, to)| start < to && from < window_end)
+    {
+        return Err(Some(SkipReason::DataInText));
+    }
+
+    // Another entry point strictly inside the window would land in the middle of the patch.
+    if leaders.range(start + 1..window_end).next().is_some() {
+        return Err(Some(SkipReason::InteriorTarget));
+    }
+
+    // Inside a function with an unresolved indirect jump a hidden branch target may
+    // exist anywhere; a single-instruction window has no interior to hit.
+    if in_ranges(start, input.tainted) && insns[at].len() < PATCH_LEN {
+        return Err(Some(SkipReason::UnresolvedIndirectJump));
+    }
+
+    let offset = (start - input.text.va) as usize;
+    if classify_window(&input.code[offset..offset + total], input.bitness) == CallShape::Unsupported
+    {
+        return Err(Some(SkipReason::CallInWindow));
+    }
+
+    if input.faults_in_place && insns[at..idx].iter().any(may_fault) {
+        return Err(Some(SkipReason::FaultInWindow));
+    }
+    Ok(total)
 }
 
 /// Turn a sweep and a complete leader set into patchable blocks.
@@ -531,55 +632,37 @@ pub fn emit_blocks(
             .next()
             .copied()
             .unwrap_or_else(|| text.end());
-        let mut total = 0usize;
-        let mut idx = first;
-        while idx < insns.len() && insns[idx].ip() < block_end {
-            total += insns[idx].len();
-            idx += 1;
-            if total >= PATCH_LEN {
-                break;
+
+        // The patch goes to the start of the block. Where faults have to stay in place it
+        // may go further in: to the first instruction from which a window is free of them,
+        // as long as everything before that instruction falls through to it.
+        let mut at = first;
+        let mut refusal = None;
+        let placed = loop {
+            match window_at(input, insns, leaders, at, block_end) {
+                Ok(total) => break Some((at, total)),
+                Err(why) => {
+                    if at == first {
+                        refusal = why;
+                    }
+                    let next = at + 1;
+                    if !input.faults_in_place
+                        || insns[at].flow_control() != FlowControl::Next
+                        || next >= insns.len()
+                        || insns[next].ip() >= block_end
+                    {
+                        break None;
+                    }
+                    at = next;
+                }
             }
-        }
-        if total < PATCH_LEN {
-            continue; // too short for a JMP rel32; inherent to the scheme, not reported
-        }
-
-        // A window that starts in code and runs on into embedded data (a jump table behind
-        // a short last instruction) would overwrite the data.
-        let window_end = start + total as u64;
-        if input
-            .excluded
-            .iter()
-            .any(|&(from, to)| start < to && from < window_end)
-        {
-            skipped.push((start, SkipReason::DataInText));
+        };
+        let Some((at, total)) = placed else {
+            if let Some(reason) = refusal {
+                skipped.push((start, reason));
+            }
             continue;
-        }
-
-        // Another entry point strictly inside the window would land in the middle of the patch.
-        if leaders
-            .range(start + 1..=start + total as u64 - 1)
-            .next()
-            .is_some()
-        {
-            skipped.push((start, SkipReason::InteriorTarget));
-            continue;
-        }
-
-        // Inside a function with an unresolved indirect jump a hidden branch target may
-        // exist anywhere; a single-instruction window has no interior to hit.
-        if in_ranges(start, input.tainted) && insns[first].len() < PATCH_LEN {
-            skipped.push((start, SkipReason::UnresolvedIndirectJump));
-            continue;
-        }
-
-        let offset = (start - text.va) as usize;
-        let displaced = input.code[offset..offset + total].to_vec();
-
-        if classify_window(&displaced, input.bitness) == CallShape::Unsupported {
-            skipped.push((start, SkipReason::CallInWindow));
-            continue;
-        }
+        };
 
         if let Some(keep) = input.keep
             && !keep(start)
@@ -587,12 +670,14 @@ pub fn emit_blocks(
             continue;
         }
 
+        let va = insns[at].ip();
+        let offset = (va - text.va) as usize;
         blocks.push(BasicBlock {
-            va: start,
+            va,
             file_offset: (text.file_offset + offset) as u64,
             displaced_len: total,
-            displaced_bytes: displaced,
-            block_id: fnv_hash_u16(start),
+            displaced_bytes: input.code[offset..offset + total].to_vec(),
+            block_id: fnv_hash_u16(va),
         });
     }
 
@@ -833,6 +918,7 @@ mod tests {
                 excluded,
                 tainted: &[],
                 keep: None,
+                faults_in_place: false,
             };
             emit_blocks(&input, &swept, &swept.leaders())
         };
@@ -853,6 +939,20 @@ mod tests {
     }
 
     fn emit(code: &[u8], extra: &[u64], tainted: &[(u64, u64)]) -> DisassemblyResult {
+        emit_with(code, extra, tainted, false)
+    }
+
+    /// The blocks of a Go program: faults stay in place.
+    fn emit_go(code: &[u8]) -> DisassemblyResult {
+        emit_with(code, &[], &[], true)
+    }
+
+    fn emit_with(
+        code: &[u8],
+        extra: &[u64],
+        tainted: &[(u64, u64)],
+        faults_in_place: bool,
+    ) -> DisassemblyResult {
         let seeds: BTreeSet<u64> = extra.iter().copied().collect();
         let swept = sweep(code, TEXT_VA, 64, &seeds);
         let r = region(code);
@@ -863,8 +963,124 @@ mod tests {
             excluded: &[],
             tainted,
             keep: None,
+            faults_in_place,
         };
         emit_blocks(&input, &swept, &swept.leaders())
+    }
+
+    const MOV_RCX_AT_RAX_8: [u8; 4] = [0x48, 0x8B, 0x48, 0x08]; // mov rcx, [rax+8]
+    const TEST_RCX_RCX: [u8; 3] = [0x48, 0x85, 0xC9];
+    const JE_NEXT: [u8; 2] = [0x74, 0x00];
+    const RET: u8 = 0xC3;
+
+    #[test]
+    fn the_patch_moves_behind_an_instruction_that_can_fault() {
+        //   0x1000  mov rcx, [rax+8]     faults when rax is nil
+        //   0x1004  test rcx, rcx
+        //   0x1007  je 0x1009
+        //   0x1009  ret
+        let mut code = Vec::new();
+        code.extend_from_slice(&MOV_RCX_AT_RAX_8);
+        code.extend_from_slice(&TEST_RCX_RCX);
+        code.extend_from_slice(&JE_NEXT);
+        code.push(RET);
+
+        // As a rule the window is the start of the block: the load and the test.
+        let plain = emit(&code, &[], &[]);
+        assert_eq!(plain.blocks[0].va, TEXT_VA);
+        assert_eq!(plain.blocks[0].displaced_len, 7);
+
+        // In a Go program the load stays, and the test and the branch are moved.
+        let go = emit_go(&code);
+        assert_eq!(go.blocks.len(), 1, "{:?}", go.blocks);
+        let block = &go.blocks[0];
+        assert_eq!(block.va, TEXT_VA + 4);
+        assert_eq!(block.displaced_len, 5);
+        assert_eq!(block.displaced_bytes, code[4..9]);
+        assert_eq!(block.file_offset, 4);
+        assert_eq!(block.block_id, fnv_hash_u16(TEXT_VA + 4));
+    }
+
+    #[test]
+    fn a_block_with_no_place_free_of_faults_is_not_patched() {
+        //   0x1000  mov rcx, [rax+8]; ret
+        let mut code = MOV_RCX_AT_RAX_8.to_vec();
+        code.push(RET);
+        assert_eq!(emit(&code, &[], &[]).blocks.len(), 1);
+
+        let go = emit_go(&code);
+        assert!(go.blocks.is_empty(), "{:?}", go.blocks);
+        assert!(
+            go.skipped
+                .iter()
+                .any(|&(va, why)| va == TEXT_VA && matches!(why, SkipReason::FaultInWindow)),
+            "the reason is on record"
+        );
+    }
+
+    #[test]
+    fn memory_that_is_always_there_does_not_hold_the_patch_back() {
+        let cases: [(&str, &[u8]); 5] = [
+            // The stack check at the start of every Go function: cmp rsp, [r14+0x10]; jbe.
+            (
+                "through r14, the running goroutine",
+                &[0x49, 0x3B, 0x66, 0x10, 0x0F, 0x86, 0, 0, 0, 0],
+            ),
+            ("through rsp", &[0x48, 0x8B, 0x4C, 0x24, 0x08, RET]),
+            ("through rbp", &[0x48, 0x8B, 0x4D, 0x08, 0x90, RET]),
+            ("relative to rip", &[0x48, 0x8B, 0x0D, 0x10, 0, 0, 0, RET]),
+            // lea computes an address and reads nothing.
+            ("lea", &[0x48, 0x8D, 0x48, 0x08, 0x90, RET]),
+        ];
+        for (what, code) in cases {
+            let go = emit_go(code);
+            assert_eq!(
+                go.blocks.first().map(|b| b.va),
+                Some(TEXT_VA),
+                "{what}: {:?}",
+                go.skipped
+            );
+        }
+    }
+
+    #[test]
+    fn a_string_instruction_and_an_indexed_access_can_fault() {
+        // rep movsb; mov eax, 1; ret
+        let go = emit_go(&[0xF3, 0xA4, 0xB8, 1, 0, 0, 0, RET]);
+        assert_eq!(go.blocks[0].va, TEXT_VA + 2);
+        // mov rcx, [rsp+rax*8]; mov eax, 1; ret: the index can be anything.
+        let go = emit_go(&[0x48, 0x8B, 0x0C, 0xC4, 0xB8, 1, 0, 0, 0, RET]);
+        assert_eq!(go.blocks[0].va, TEXT_VA + 4);
+    }
+
+    #[test]
+    fn the_patch_does_not_move_behind_a_branch() {
+        //   0x1000  mov rcx, [rax]       faults when rax is nil
+        //   0x1003  call 0x1010          a window of its own
+        //   0x1008  ret
+        let mut code = vec![0x48, 0x8B, 0x08, 0xE8, 8, 0, 0, 0, RET];
+        code.resize(0x10, 0x90);
+        code.push(RET);
+        let go = emit_go(&code);
+        let first = go
+            .blocks
+            .iter()
+            .find(|b| b.va < TEXT_VA + 8)
+            .expect("a block");
+        assert_eq!((first.va, first.displaced_len), (TEXT_VA + 3, 5));
+
+        //   0x1000  mov rcx, [rax]
+        //   0x1003  jmp 0x1005           too short for a patch, and nothing behind it
+        //   0x1005  nop (x5); ret        belongs to this block
+        let mut code = vec![0x48, 0x8B, 0x08, 0xEB, 0x00];
+        code.extend_from_slice(&[0x90; 5]);
+        code.push(RET);
+        let go = emit_go(&code);
+        assert!(
+            go.blocks.iter().all(|b| b.va >= TEXT_VA + 5),
+            "{:?}",
+            go.blocks
+        );
     }
 
     #[test]
@@ -938,6 +1154,7 @@ mod tests {
             excluded: &[],
             tainted: &[],
             keep: Some(&keep),
+            faults_in_place: false,
         };
         let out = emit_blocks(&input, &swept, &swept.leaders());
         assert_eq!(out.blocks.len(), 1);

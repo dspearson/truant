@@ -25,6 +25,9 @@ pub enum SkipReason {
     UnresolvedIndirectJump,
     /// A run of bytes that does not decode as code; decoding resumed after it.
     Undecodable,
+    /// The program has to find the address of an instruction that faults (a Go program),
+    /// and every possible place for the patch holds an instruction that can.
+    FaultInWindow,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -43,6 +46,9 @@ impl std::fmt::Display for SkipReason {
                 write!(f, "function has an indirect jump with unknown targets")
             }
             Self::Undecodable => write!(f, "undecodable bytes in the text"),
+            Self::FaultInWindow => {
+                write!(f, "instruction that can fault and must stay where it is")
+            }
         }
     }
 }
@@ -217,6 +223,10 @@ pub fn find_basic_blocks(
             .is_none_or(|ranges| ranges.iter().any(|&(s, e)| va >= s && va < e))
     };
 
+    // The Go runtime turns a fault on a nil pointer into a panic the program can recover
+    // from, and for that it looks up the address of the faulting instruction.
+    let faults_in_place = crate::detect::is_go_program(data);
+
     let mut result = x86_blocks::emit_blocks(
         &x86_blocks::EmitInput {
             text: &region,
@@ -225,6 +235,7 @@ pub fn find_basic_blocks(
             excluded: &excluded,
             tainted: &tainted,
             keep: allowed.is_some().then_some(&keep),
+            faults_in_place,
         },
         &swept,
         &leaders,
