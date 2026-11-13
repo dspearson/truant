@@ -123,7 +123,9 @@ impl Pe {
                 .read(directory.0, directory.1 as usize)
                 .expect("the function table is in the file");
             pe.table = bytes
-                .chunks_exact(12)
+                .as_chunks::<12>()
+                .0
+                .iter()
                 .map(|b| Entry {
                     begin: u32_at(b, 0),
                     end: u32_at(b, 4),
@@ -190,7 +192,9 @@ impl Pe {
         let slots: Vec<u16> = self
             .read(rva + 4, count * 2)
             .ok_or_else(|| bad("codes not in the file"))?
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .collect();
         let mut codes = Vec::new();

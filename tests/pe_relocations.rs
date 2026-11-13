@@ -253,7 +253,9 @@ fn relocations(data: &[u8]) -> Vec<Entry> {
         assert!(last_page < Some(page), "block at {at}: pages out of order");
         last_page = Some(page);
         let slots: Vec<u16> = table[at + 8..at + size]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|slot| u16::from_le_bytes([slot[0], slot[1]]))
             .collect();
         assert!(!slots.is_empty(), "block at {at}: no entries");

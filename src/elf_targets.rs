@@ -123,10 +123,8 @@ pub fn collect(
                     hints.stats.symbols += 1;
                 }
             }
-            STT_NOTYPE => {
-                if add_seed(&mut hints, sym.st_value) {
-                    hints.stats.symbols += 1;
-                }
+            STT_NOTYPE if add_seed(&mut hints, sym.st_value) => {
+                hints.stats.symbols += 1;
             }
             _ => {}
         }
@@ -174,8 +172,8 @@ pub fn collect(
             let Some(bytes) = section_bytes(data, load.offset, load.filesz) else {
                 continue;
             };
-            for word in bytes.chunks_exact(8) {
-                let v = u64::from_le_bytes(word.try_into().expect("8 bytes"));
+            for word in bytes.as_chunks::<8>().0 {
+                let v = u64::from_le_bytes(*word);
                 if add_seed(&mut hints, v) {
                     hints.stats.data_pointers += 1;
                 }

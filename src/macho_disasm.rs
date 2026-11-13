@@ -160,7 +160,9 @@ pub(crate) fn data_in_code(ctx: &MachOContext, data: &[u8], text: &TextRegion) -
         return Vec::new();
     };
     // data_in_code_entry { offset: u32 (from the start of __TEXT), length: u16, kind: u16 }
-    blob.chunks_exact(8)
+    blob.as_chunks::<8>()
+        .0
+        .iter()
         .filter_map(|entry| {
             let offset = u64::from(u32::from_le_bytes(entry[0..4].try_into().expect("4 bytes")));
             let length = u64::from(u16::from_le_bytes(entry[4..6].try_into().expect("2 bytes")));
@@ -230,8 +232,8 @@ fn collect_hints(ctx: &MachOContext, data: &[u8], text: &TextRegion) -> MachoHin
         let Some(bytes) = file_range(data, seg.fileoff, seg.filesize) else {
             continue;
         };
-        for word in bytes.chunks_exact(8) {
-            let value = u64::from_le_bytes(word.try_into().expect("8 bytes"));
+        for word in bytes.as_chunks::<8>().0 {
+            let value = u64::from_le_bytes(*word);
             let mut found = add_seed(&mut hints, value);
             if chained {
                 let target = value & CHAINED_TARGET_MASK;

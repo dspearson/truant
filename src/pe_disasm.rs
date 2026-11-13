@@ -685,14 +685,12 @@ fn reachable_returns(
                     work.push((instr.near_branch_target(), false));
                 }
             }
-            FlowControl::Return => {
-                if instr.mnemonic() == Mnemonic::Ret {
-                    pops.insert(if instr.op_count() == 1 {
-                        instr.immediate16()
-                    } else {
-                        0
-                    });
-                }
+            FlowControl::Return if instr.mnemonic() == Mnemonic::Ret => {
+                pops.insert(if instr.op_count() == 1 {
+                    instr.immediate16()
+                } else {
+                    0
+                });
             }
             // An indirect jump, an interrupt or an undefined instruction ends the path.
             _ => {}

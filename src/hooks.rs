@@ -682,8 +682,10 @@ fn aarch64_plt_stubs(bytes: &[u8], va: u64) -> Vec<(u64, u64)> {
     const BTI_JC: u32 = 0xD503_24DF;
 
     let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     let mut stubs = Vec::new();
     for i in 0..words.len().saturating_sub(1) {

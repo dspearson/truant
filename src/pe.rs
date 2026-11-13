@@ -914,8 +914,11 @@ pub fn base_relocation_targets(data: &[u8], ctx: &PeContext) -> Vec<u64> {
             break;
         }
         let page_va = ctx.image_base.saturating_add(u64::from(page_rva));
-        for entry in data[off + BLOCK_HEADER..off + block_size].chunks_exact(2) {
-            let entry = u16::from_le_bytes([entry[0], entry[1]]);
+        for entry in data[off + BLOCK_HEADER..off + block_size]
+            .as_chunks::<2>()
+            .0
+        {
+            let entry = u16::from_le_bytes(*entry);
             // Type 0 (IMAGE_REL_BASED_ABSOLUTE) is padding and fixes up nothing.
             if entry >> 12 == 0 {
                 continue;

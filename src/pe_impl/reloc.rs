@@ -269,8 +269,8 @@ pub fn read_table(data: &[u8], ctx: &PeContext, image_end_rva: u32) -> Result<Ve
                 rest.len()
             ));
         }
-        for slot in rest[BLOCK_HEADER..size].chunks_exact(2) {
-            let slot = u16::from_le_bytes([slot[0], slot[1]]);
+        for slot in rest[BLOCK_HEADER..size].as_chunks::<2>().0 {
+            let slot = u16::from_le_bytes(*slot);
             let rva = page
                 .checked_add(u32::from(slot & 0x0FFF))
                 .ok_or_else(|| format!("an entry of the block for page 0x{page:x} wraps around"))?;
@@ -1372,8 +1372,10 @@ mod tests {
                 "block size {size}"
             );
             let slots = rest[BLOCK_HEADER..size]
-                .chunks_exact(2)
-                .map(|slot| u16::from_le_bytes([slot[0], slot[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|slot| u16::from_le_bytes(*slot))
                 .collect();
             blocks.push((le_u32(rest), slots));
             rest = &rest[size..];

@@ -419,9 +419,9 @@ pub fn decode(bytes: &[u8], base: u64) -> Vec<Insn> {
         .build()
         .expect("capstone");
     let mut out = Vec::new();
-    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let addr = base + (i as u64) * 4;
-        let word = u32::from_le_bytes(chunk.try_into().unwrap());
+        let word = u32::from_le_bytes(*chunk);
         let one = cs.disasm_count(chunk, addr, 1).expect("disassembly");
         match one.iter().next() {
             Some(insn) => out.push(Insn {

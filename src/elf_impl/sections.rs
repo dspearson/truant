@@ -194,7 +194,7 @@ fn build_tables(data: &[u8], segment: Span, moved_dynamic: Option<Span>) -> Opti
     let mut new_headers: Vec<[u8; SHDR_SIZE]> = Vec::new();
     match moved_dynamic {
         Some(dynamic) => {
-            for entry in headers.chunks_exact_mut(SHDR_SIZE) {
+            for entry in headers.as_chunks_mut::<SHDR_SIZE>().0 {
                 if read_u32(entry, SH_TYPE) == Some(SHT_DYNAMIC) {
                     write_u64(entry, SH_ADDR, dynamic.va);
                     write_u64(entry, SH_OFFSET, dynamic.file_offset);

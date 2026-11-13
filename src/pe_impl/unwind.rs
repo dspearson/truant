@@ -279,8 +279,10 @@ fn read_function_table(
         .read(rva, size)
         .ok_or_else(|| format!("its {size} bytes at RVA 0x{rva:x} are not stored in the file"))?;
     let mut entries: Vec<RuntimeFunction> = bytes
-        .chunks_exact(RUNTIME_FUNCTION_SIZE)
-        .map(RuntimeFunction::parse)
+        .as_chunks::<RUNTIME_FUNCTION_SIZE>()
+        .0
+        .iter()
+        .map(|entry| RuntimeFunction::parse(entry))
         .collect();
     while entries
         .last()
@@ -369,8 +371,10 @@ fn read_unwind_info(image: &Image<'_>, rva: u32) -> Result<UnwindInfo, String> {
     let codes_rva = rva.checked_add(4).ok_or_else(missing)?;
     let raw = image.read(codes_rva, count * 2).ok_or_else(missing)?;
     let slots: Vec<u16> = raw
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
         .collect();
 
     let mut codes = Vec::new();
@@ -2129,8 +2133,10 @@ mod tests {
         fn table(&self) -> Vec<RuntimeFunction> {
             let unwind = self.unwind.as_ref().expect("unwind data");
             unwind.bytes[..unwind.table_size as usize]
-                .chunks_exact(RUNTIME_FUNCTION_SIZE)
-                .map(RuntimeFunction::parse)
+                .as_chunks::<RUNTIME_FUNCTION_SIZE>()
+                .0
+                .iter()
+                .map(|entry| RuntimeFunction::parse(entry))
                 .collect()
         }
 

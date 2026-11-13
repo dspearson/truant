@@ -493,9 +493,7 @@ fn interpreter_selects_compares_and_carries() {
         let cpu = &mut w.procs[0].m.cpu;
         cpu.x[1] = a;
         cpu.x[2] = b;
-        for r in 23..=25 {
-            cpu.x[r] = OLD;
-        }
+        cpu.x[23..=25].fill(OLD);
         let ev = w.procs[0].m.run(100);
         assert!(matches!(ev, Event::Svc { .. }), "{ev:?}");
         let x = w.procs[0].m.cpu.x;
