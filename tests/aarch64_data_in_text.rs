@@ -293,3 +293,94 @@ fn zero_words_in_the_middle_of_a_function_still_count() {
     assert!(untouched(&out, &elf, TEXT_VA, 0x10), "f was modified");
     assert!(patched(&out, TEXT_VA + 0x10), "g is instrumented");
 }
+
+/// `b target` located at `at`.
+fn b(at: u64, target: u64) -> u32 {
+    0x1400_0000 | (((target.wrapping_sub(at) / 4) as u32) & 0x03FF_FFFF)
+}
+
+/// Two functions with a table of constants between them:
+///
+/// ```text
+/// f:      0x401000  nop (x7); ret                      0x20 bytes
+/// table:  0x401020  b <somewhere>; movz; add; movz     every word a valid instruction
+/// g:      0x401030  nop (x7); ret                      0x20 bytes
+/// ```
+fn table_between_functions(symbols: &[Sym]) -> Vec<u8> {
+    let mut w = vec![NOP; 7];
+    w.push(RET);
+    w.extend([
+        b(TEXT_VA + 0x20, TEXT_VA + 0x34),
+        MOVZ_X0_1,
+        ADD_X0_X0_X1,
+        MOVZ_X0_1,
+    ]);
+    w.extend([NOP; 7]);
+    w.push(RET);
+    build_elf(&words(&w), TEXT_VA, symbols)
+}
+
+#[test]
+fn what_lies_between_the_functions_a_file_names_is_not_patched() {
+    // A stripped library still says where its functions are (here symbols stand in for the
+    // unwind tables). The table is in none of them. Its first word follows a `ret`, its
+    // second a word that decodes as a branch: both were block starts, and both were
+    // overwritten, as nothing about them looks wrong.
+    let elf = table_between_functions(&[
+        Sym::func("f", TEXT_VA, 0x20),
+        Sym::func("g", TEXT_VA + 0x30, 0x20),
+    ]);
+    let out = rewritten(&elf);
+    assert!(
+        untouched(&out, &elf, TEXT_VA + 0x20, 0x10),
+        "the table was overwritten: {:x?}",
+        &out[TEXT_OFF + 0x20..TEXT_OFF + 0x30]
+    );
+    assert!(patched(&out, TEXT_VA), "f is instrumented");
+    assert!(patched(&out, TEXT_VA + 0x30), "g is instrumented");
+}
+
+#[test]
+fn a_file_that_names_few_functions_is_judged_by_its_words() {
+    // Without symbols (and without unwind tables) there is no saying what a function is,
+    // and what looks like code is taken for code, as before: the table of valid
+    // instructions is patched. That is the limit of what such a file allows.
+    let elf = table_between_functions(&[]);
+    let out = rewritten(&elf);
+    assert!(patched(&out, TEXT_VA), "the code before the table");
+    assert!(
+        !untouched(&out, &elf, TEXT_VA + 0x20, 8),
+        "the first two words of the table are block starts like any other"
+    );
+}
+
+#[test]
+fn a_block_that_runs_into_a_word_that_is_no_instruction_is_not_code() {
+    // The same without symbols, and with a table as tables are: some of its words decode,
+    // some do not. The word behind the one that looks like a branch starts a block, and
+    // that block runs into a word that is no instruction before it ends. It is left alone
+    // (it was patched).
+    //
+    //   0x401000  nop; ret
+    //   0x401008  b <somewhere>; movz; <not code>; movz
+    //   0x401018  nop; ret
+    let text = words(&[
+        NOP,
+        RET,
+        b(TEXT_VA + 8, TEXT_VA + 0x18),
+        MOVZ_X0_1,
+        NOT_CODE,
+        MOVZ_X0_1,
+        NOP,
+        RET,
+    ]);
+    let elf = build_elf(&text, TEXT_VA, &[]);
+    let out = rewritten(&elf);
+    assert!(
+        untouched(&out, &elf, TEXT_VA + 0xc, 0xc),
+        "the table was overwritten: {:x?}",
+        &out[TEXT_OFF + 8..TEXT_OFF + 0x18]
+    );
+    assert!(patched(&out, TEXT_VA), "the code before it");
+    assert!(patched(&out, TEXT_VA + 0x18), "the code behind it");
+}

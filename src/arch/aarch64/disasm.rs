@@ -45,6 +45,11 @@ impl Ranges {
         Ranges(merged)
     }
 
+    /// The number of addresses in the ranges.
+    fn total(&self) -> u64 {
+        self.0.iter().map(|&(start, end)| end - start).sum()
+    }
+
     /// True if any range intersects `[start, end)`.
     fn overlaps(&self, start: u64, end: u64) -> bool {
         // The first range that ends after `start`.
@@ -107,40 +112,6 @@ fn data_ranges(mapping: &[(u64, bool)], text_end: u64) -> Ranges {
         ranges.push((start, text_end));
     }
     Ranges::new(ranges)
-}
-
-/// Where the ELF's function symbols say each function is, inside `[text_va, text_end)`: the
-/// size of the symbol, or when it has none, the distance to the next function.
-fn elf_function_extents(file: &[u8], text_va: u64, text_end: u64) -> Vec<(u64, u64)> {
-    let Ok(elf) = goblin::elf::Elf::parse(file) else {
-        return Vec::new();
-    };
-    let mut funcs: Vec<(u64, u64)> = elf
-        .syms
-        .iter()
-        .chain(elf.dynsyms.iter())
-        .filter(|s| {
-            s.st_type() == goblin::elf::sym::STT_FUNC
-                && s.st_value >= text_va
-                && s.st_value < text_end
-        })
-        .map(|s| (s.st_value, s.st_size))
-        .collect();
-    funcs.sort_unstable();
-    let starts: Vec<u64> = funcs.iter().map(|f| f.0).collect();
-    funcs
-        .iter()
-        .map(|&(start, size)| {
-            let end = if size > 0 {
-                start.saturating_add(size)
-            } else {
-                // The next function that starts after this one.
-                let next = starts.partition_point(|&s| s <= start);
-                starts.get(next).copied().unwrap_or(text_end)
-            };
-            (start, end.min(text_end))
-        })
-        .collect()
 }
 
 /// How many instructions at most may lie between a load-exclusive and its store-exclusive
@@ -430,10 +401,26 @@ impl Disassembler for AArch64Disassembler {
             let bytes = text_bytes.get(off..off.checked_add(4)?)?;
             Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         };
+        // Where the functions of such a file are, as far as the file says: its function
+        // symbols, and its unwind tables, which a stripped file keeps.
+        let named_functions = if judge_by_words {
+            crate::elf_targets::named_function_ranges(binary_data, text_va, text_end)
+        } else {
+            Vec::new()
+        };
+        let known_functions = Ranges::new(named_functions.clone());
+        // A file that names at least half of its text as functions says where its code is.
+        // What lies between its functions is padding, hand-written code without unwind
+        // information, or data (the constant tables of a crypto library), and nothing
+        // tells the three apart: it is left alone. A file that says little (no unwind
+        // tables and few symbols: a stripped Go program, a program built without unwind
+        // tables) leaves no choice but to go by the words.
+        let functions_are_known = judge_by_words && known_functions.total() >= text_size as u64 / 2;
         let suspect_functions = if judge_by_words && !not_code.is_empty() {
             Ranges::new(
-                elf_function_extents(binary_data, text_va, text_end)
-                    .into_iter()
+                named_functions
+                    .iter()
+                    .copied()
                     .filter(|&(start, end)| {
                         // Zero words at the end of a function are padding, not a pool: the
                         // Go linker counts the gap up to the next function into the size
@@ -483,6 +470,31 @@ impl Disassembler for AArch64Disassembler {
                 continue;
             }
 
+            let block_end = block_starts
+                .range(block_va + 1..)
+                .next()
+                .copied()
+                .unwrap_or(text_end)
+                .min(text_end);
+
+            // Outside every function the file names. In a file that names its functions
+            // that is no place for a patch. In one that does not, the block is taken for
+            // code only if every word of it is an instruction: a table of constants mostly
+            // has a word that is none before the next word that looks like a branch.
+            if judge_by_words && !known_functions.overlaps(block_va, block_va.saturating_add(1)) {
+                if functions_are_known {
+                    skipped.push((block_va, SkipReason::OutsideFunctions));
+                    continue;
+                }
+                if (block_va..block_end)
+                    .step_by(4)
+                    .any(|va| is_not_code_word(va) || literals.contains(&va))
+                {
+                    skipped.push((block_va, SkipReason::Undecodable));
+                    continue;
+                }
+            }
+
             // What is displaced when the patch goes to `va`, in bytes, and whether any of
             // it can fault on a nil pointer. An ADRP is displaced together with the
             // instruction after it (8 bytes): it computes a page address that the next
@@ -514,12 +526,6 @@ impl Disassembler for AArch64Disassembler {
             // The patch goes to the start of the block; where faults have to stay in
             // place, to the first instruction further in that cannot fault. Everything in
             // a block before its last instruction runs on to the next one.
-            let block_end = block_starts
-                .range(block_va + 1..)
-                .next()
-                .copied()
-                .unwrap_or(text_end)
-                .min(text_end);
             let mut patch_va = block_va;
             let displaced_len = loop {
                 let (len, faults) = window(patch_va);

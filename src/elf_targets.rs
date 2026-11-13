@@ -81,6 +81,9 @@ pub struct ElfHints {
     pub seeds: BTreeSet<u64>,
     /// Known function entry points, for sizing tainted functions.
     pub function_starts: BTreeSet<u64>,
+    /// The ranges of the text that the file names as functions (see
+    /// [`named_function_ranges`]).
+    pub function_ranges: Vec<(u64, u64)>,
     pub stats: HintStats,
 }
 
@@ -130,26 +133,19 @@ pub fn collect(
     }
 
     // Function starts and landing pads from the unwind tables.
-    if let Some(sh) = elf
-        .section_headers
-        .iter()
-        .find(|s| elf.shdr_strtab.get_at(s.sh_name) == Some(".eh_frame"))
-        && let Some(sec) = section_bytes(data, sh.sh_offset, sh.sh_size)
-    {
-        let mut unwind = UnwindInfo::default();
-        parse_eh_frame(sec, sh.sh_addr, image, &mut unwind);
-        for (start, _end) in &unwind.functions {
-            if text.contains(*start) {
-                hints.function_starts.insert(*start);
-                if add_seed(&mut hints, *start) {
-                    hints.stats.fde_starts += 1;
-                }
+    let unwind = unwind_functions(elf, data, image);
+    hints.function_ranges = function_ranges(elf, &unwind, (text.va, text.end()));
+    for &(start, _end) in &unwind.functions {
+        if text.contains(start) {
+            hints.function_starts.insert(start);
+            if add_seed(&mut hints, start) {
+                hints.stats.fde_starts += 1;
             }
         }
-        for pad in unwind.landing_pads {
-            if add_seed(&mut hints, pad) {
-                hints.stats.landing_pads += 1;
-            }
+    }
+    for pad in unwind.landing_pads {
+        if add_seed(&mut hints, pad) {
+            hints.stats.landing_pads += 1;
         }
     }
 
@@ -188,6 +184,110 @@ pub fn collect(
     }
 
     hints
+}
+
+/// The functions of `.eh_frame`: one address range for each FDE. A stripped file keeps
+/// that section, as the program needs it at run time, so it says where the compiled
+/// functions are when no symbol does.
+fn unwind_functions(elf: &Elf, data: &[u8], image: &ElfImage) -> UnwindInfo {
+    let mut unwind = UnwindInfo::default();
+    if let Some(sh) = elf
+        .section_headers
+        .iter()
+        .find(|s| elf.shdr_strtab.get_at(s.sh_name) == Some(".eh_frame"))
+        && let Some(sec) = section_bytes(data, sh.sh_offset, sh.sh_size)
+    {
+        parse_eh_frame(sec, sh.sh_addr, image, &mut unwind);
+    }
+    unwind
+}
+
+/// The part of `range` inside `text`, if any.
+fn clip(range: (u64, u64), text: (u64, u64)) -> Option<(u64, u64)> {
+    let (start, end) = (range.0.max(text.0), range.1.min(text.1));
+    (start < end).then_some((start, end))
+}
+
+/// The ranges of `text` that the file names as functions, from its function symbols and
+/// from `unwind`. A symbol with a size names that many bytes. A symbol without one (some
+/// hand-written assembly) names what lies between it and the next function start.
+fn function_ranges(elf: &Elf, unwind: &UnwindInfo, text: (u64, u64)) -> Vec<(u64, u64)> {
+    let symbols: Vec<(u64, u64)> = elf
+        .syms
+        .iter()
+        .chain(elf.dynsyms.iter())
+        .filter(|s| {
+            s.st_shndx != 0
+                && matches!(s.st_type(), STT_FUNC | STT_GNU_IFUNC)
+                && s.st_value >= text.0
+                && s.st_value < text.1
+        })
+        .map(|s| (s.st_value, s.st_size))
+        .collect();
+    let starts: BTreeSet<u64> = symbols
+        .iter()
+        .map(|&(start, _)| start)
+        .chain(unwind.functions.iter().map(|&(start, _)| start))
+        .collect();
+    symbols
+        .iter()
+        .map(|&(start, size)| {
+            let end = if size > 0 {
+                start.saturating_add(size)
+            } else {
+                starts.range(start + 1..).next().copied().unwrap_or(text.1)
+            };
+            (start, end)
+        })
+        .chain(unwind.functions.iter().copied())
+        .filter_map(|range| clip(range, text))
+        .collect()
+}
+
+/// The address ranges of the text `[text_va, text_end)` that an ELF file names as
+/// functions: through its function symbols, and through its unwind tables. In no
+/// particular order, and they may overlap. Empty when `data` is no ELF file.
+pub fn named_function_ranges(data: &[u8], text_va: u64, text_end: u64) -> Vec<(u64, u64)> {
+    let Ok(elf) = Elf::parse(data) else {
+        return Vec::new();
+    };
+    let image = ElfImage::new(&elf, data);
+    function_ranges(
+        &elf,
+        &unwind_functions(&elf, data, &image),
+        (text_va, text_end),
+    )
+}
+
+/// What lies between the functions of a text, as address ranges: the parts of
+/// `[text_va, text_end)` that none of `functions` covers. `None` when the functions cover
+/// less than half of the text: such a file says too little about where its code is for
+/// the rest to be judged by it.
+///
+/// A file that names its functions says where its code is. What lies between them is
+/// padding, hand-written code without unwind information, or data (the constant tables
+/// and the strings of a crypto library), and nothing tells the three apart.
+pub fn between_functions(
+    mut functions: Vec<(u64, u64)>,
+    text_va: u64,
+    text_end: u64,
+) -> Option<Vec<(u64, u64)>> {
+    functions.sort_unstable();
+    let mut gaps = Vec::new();
+    let mut covered = 0u64;
+    let mut at = text_va;
+    for (start, end) in functions {
+        let (start, end) = (start.clamp(at, text_end), end.clamp(at, text_end));
+        if start > at {
+            gaps.push((at, start));
+        }
+        covered += end - start;
+        at = at.max(end);
+    }
+    if at < text_end {
+        gaps.push((at, text_end));
+    }
+    (covered >= (text_end.saturating_sub(text_va)) / 2).then_some(gaps)
 }
 
 fn section_bytes(data: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
@@ -511,6 +611,48 @@ fn landing_pads(image: &dyn ImageView, lsda_va: u64, func_start: u64) -> Vec<u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_between_functions() {
+        // Two functions and what is around them.
+        assert_eq!(
+            between_functions(vec![(0x1040, 0x1080), (0x1000, 0x1030)], 0x1000, 0x10c0),
+            Some(vec![(0x1030, 0x1040), (0x1080, 0x10c0)])
+        );
+        // Overlapping and nested ranges (a symbol and the FDE of the same function), and
+        // ranges that reach beyond the text.
+        assert_eq!(
+            between_functions(
+                vec![
+                    (0x1010, 0x1060),
+                    (0x1010, 0x1060),
+                    (0x1020, 0x1030),
+                    (0x10c0, 0x2000)
+                ],
+                0x1000,
+                0x1100
+            ),
+            Some(vec![(0x1000, 0x1010), (0x1060, 0x10c0)])
+        );
+        // A text that is all functions has nothing between them.
+        assert_eq!(
+            between_functions(vec![(0x1000, 0x1100)], 0x1000, 0x1100),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn a_file_that_names_little_is_not_judged_by_it() {
+        // Less than half of the text: the functions of the start-up code in a program
+        // that was built without unwind tables.
+        assert_eq!(
+            between_functions(vec![(0x1000, 0x1040)], 0x1000, 0x1100),
+            None
+        );
+        assert_eq!(between_functions(Vec::new(), 0x1000, 0x1100), None);
+        // Exactly half is enough.
+        assert!(between_functions(vec![(0x1000, 0x1080)], 0x1000, 0x1100).is_some());
+    }
 
     struct Flat {
         base: u64,

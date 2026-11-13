@@ -25,6 +25,9 @@ pub enum SkipReason {
     UnresolvedIndirectJump,
     /// A run of bytes that does not decode as code; decoding resumed after it.
     Undecodable,
+    /// The file says where its functions are (symbols, unwind tables), and this address
+    /// is in none of them: padding, hand-written code, or data.
+    OutsideFunctions,
     /// The program has to find the address of an instruction that faults (a Go program),
     /// and every possible place for the patch holds an instruction that can.
     FaultInWindow,
@@ -46,6 +49,9 @@ impl std::fmt::Display for SkipReason {
                 write!(f, "function has an indirect jump with unknown targets")
             }
             Self::Undecodable => write!(f, "undecodable bytes in the text"),
+            Self::OutsideFunctions => {
+                write!(f, "not in any function the symbols or unwind tables name")
+            }
             Self::FaultInWindow => {
                 write!(f, "instruction that can fault and must stay where it is")
             }
@@ -201,12 +207,18 @@ pub fn find_basic_blocks(
     leaders.extend(swept.boundaries.iter().copied());
 
     // The PLT is not application code, and a jump table in the text is not code at all.
-    let excluded: Vec<(u64, u64)> = ctx
+    let mut excluded: Vec<(u64, u64)> = ctx
         .plt_ranges
         .iter()
         .map(|p| (p.va, p.va.saturating_add(p.size)))
         .chain(tables.in_text.iter().copied())
         .collect();
+    // Nor is what lies between the functions, in a file that names its functions: padding,
+    // or data that decodes as instructions like everything does on this machine.
+    let between =
+        elf_targets::between_functions(hints.function_ranges.clone(), region.va, region.end());
+    let outside_functions = between.as_ref().map_or(0, Vec::len);
+    excluded.extend(between.into_iter().flatten());
 
     let allowed = match instrument_modules {
         Some(modules) => Some(module_ranges(
@@ -243,12 +255,14 @@ pub fn find_basic_blocks(
 
     tracing::info!(
         "found {} instrumentable basic blocks ({} entry points; {} jump-table targets, \
-         {} functions with unresolved indirect jumps, {} undecodable gaps)",
+         {} functions with unresolved indirect jumps, {} undecodable gaps, \
+         {} stretches between functions left alone)",
         result.blocks.len(),
         leaders.len(),
         tables.targets.len(),
         tainted.len(),
         swept.gaps.len(),
+        outside_functions,
     );
     tracing::debug!("entry-point sources: {:?}", hints.stats);
 
