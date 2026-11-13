@@ -322,6 +322,13 @@ Things to know:
 - An ELF without a spare program header entry has its program header table moved into the new
   segment. Such a binary needs Linux 5.18 or later to run (earlier kernels pass the loader a wrong
   address for the table); truant warns when it does this.
+- A rewritten ELF file can be stripped afterwards. The new segment has a section header
+  (`.truant`), because `strip` and `objcopy` of GNU binutils copy a file section by section and
+  leave out what no section describes; `llvm-strip` and `llvm-objcopy` work too. The exception is
+  an output whose program header table was moved (the case above): binutils always writes the
+  table behind the ELF header, where such a file has no room for it. `strip` then prints
+  `section .truant lma ... adjusted`, reports success and leaves a file that does not run. Strip
+  such a program before it is rewritten.
 - The rewritten ELF file is no longer marked as compatible with the control-flow protections
   that its code can no longer run under: IBT and the shadow stack on x86-64, BTI and GCS on
   AArch64. The loader then leaves them off for the program. (A patched landing pad is a plain
@@ -520,7 +527,7 @@ What is known not to work, or has not been run where it would have to run:
   algorithm, not on Windows itself. `llvm-readobj` and `objdump` keep showing the original table:
   they look for a section named `.pdata`, the system follows the exception directory.
 - **The program header table of some ELF files is moved** (see above): such an output needs Linux
-  5.18 or later.
+  5.18 or later, and GNU `strip` and `objcopy` turn it into a file that does not run.
 - **Rewriting twice** is refused, but only the output of this version is recognised: do not feed
   the output of an older truant to a newer one.
 
@@ -561,6 +568,7 @@ src/
   elf_impl/
     mod.rs                  Module root
     patcher.rs              ELF patching (PT_NOTE segment, block patching, heap san)
+    sections.rs             Section headers for the new segment (what strip and objcopy go by)
     context.rs              ElfBinaryContext wrapper
 
   macho.rs                  Mach-O parsing (segments, symbols, stubs, LC stripping)
@@ -630,6 +638,7 @@ cargo build --release    # optimised build
 | `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output, binaries without a `PT_NOTE`, rewriting an already rewritten binary, command-line behaviour |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++ |
 | `validate_e2e` | `--validate`: the time limit, and the shared-memory segment being removed after a normal exit, a crash and a timeout |
+| `strip_e2e` | Rewritten programs and shared libraries after `strip` and `objcopy`: they run, and report the coverage they reported before |
 | `heap_san_inline_e2e` | The inline heap sanitiser of static binaries |
 | `pe_e2e` | PE32/PE64 structural validation, headers, entry points, hooks, heap/sidecar sanitiser, auto-strip, DLL .reloc |
 | `pe_blocks`, `pe_switch`, `pe_coff_symbols`, `pe_hostile`, `pe_options` | PE block discovery, jump tables (RVA tables and tables inside `.text`), COFF symbols, hostile headers, options that are refused |

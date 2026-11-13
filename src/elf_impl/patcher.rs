@@ -879,6 +879,9 @@ pub fn patch(
         }
     }
 
+    // Where the dynamic section the loader uses is, if it was moved into the new segment.
+    let mut moved_dynamic: Option<super::sections::Span> = None;
+
     // Redirect entry point to our init code (skip in no-coverage mode).
     if !no_coverage {
         if ctx.is_shared_object {
@@ -939,6 +942,11 @@ pub fn patch(
                         ps.write_u64(off + 40, new_filesz, "PT_DYNAMIC p_memsz");
                         ps.apply(&mut data)
                             .expect("PT_DYNAMIC patches must not overlap");
+                        moved_dynamic = Some(super::sections::Span {
+                            va: reloc_va,
+                            file_offset: new_file_offset,
+                            size: new_filesz,
+                        });
                         tracing::info!(
                             "updated PT_DYNAMIC to relocated .dynamic at VA=0x{:x}, offset=0x{:x}, size={}",
                             reloc_va,
@@ -990,6 +998,24 @@ pub fn patch(
                  not run under them"
             );
         }
+    }
+
+    // Tools that copy a file section by section (strip, objcopy of GNU binutils) only keep
+    // what a section describes: give the new segment a section header.
+    let described = super::sections::describe_new_segment(
+        &mut data,
+        super::sections::Span {
+            va: segment_va,
+            file_offset: file_end,
+            size: segment_size,
+        },
+        moved_dynamic,
+    );
+    if described == 0 {
+        tracing::info!(
+            "the file has no section header table that can be extended: its new segment has \
+             no section, and strip or objcopy would not copy it"
+        );
     }
 
     // Only blocks whose site was actually patched count as instrumented.
