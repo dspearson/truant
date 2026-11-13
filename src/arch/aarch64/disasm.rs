@@ -398,13 +398,27 @@ impl Disassembler for AArch64Disassembler {
         // patched there, nor anywhere in a function that contains such words. (Zero
         // padding between functions is not in any function.)
         let judge_by_words = is_elf && !have_mapping;
+        let word_at = |va: u64| -> Option<u32> {
+            let off = usize::try_from(va.checked_sub(text_va)?).ok()?;
+            let bytes = text_bytes.get(off..off.checked_add(4)?)?;
+            Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        };
         let suspect_functions = if judge_by_words && !not_code.is_empty() {
             Ranges::new(
                 elf_function_extents(binary_data, text_va, text_end)
                     .into_iter()
                     .filter(|&(start, end)| {
+                        // Zero words at the end of a function are padding, not a pool: the
+                        // Go linker counts the gap up to the next function into the size
+                        // of a function.
+                        let mut code_end = end;
+                        while code_end >= start.saturating_add(4)
+                            && word_at(code_end - 4) == Some(0)
+                        {
+                            code_end -= 4;
+                        }
                         let i = not_code.partition_point(|&va| va < start);
-                        not_code.get(i).is_some_and(|&va| va < end)
+                        not_code.get(i).is_some_and(|&va| va < code_end)
                     })
                     .collect(),
             )

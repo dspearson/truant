@@ -256,3 +256,40 @@ fn every_kind_of_literal_load_marks_its_literal() {
     assert!(patched(&out, TEXT_VA), "the code that loads them");
     assert!(patched(&out, TEXT_VA + 0x44), "the code behind the pools");
 }
+
+#[test]
+fn zero_padding_at_the_end_of_a_function_is_not_a_pool() {
+    // The Go linker counts the padding between two functions into the size of the first.
+    // Zero words are not code, and a function with words that are not code is left alone
+    // when no mapping symbols say what they are: three functions in four of a Go program
+    // got no coverage at all.
+    //
+    //   f: nop; ret; 0; 0        g: nop; ret
+    let text = words(&[NOP, RET, 0, 0, NOP, RET]);
+    let symbols = [
+        Sym::func("f", TEXT_VA, 0x10),
+        Sym::func("g", TEXT_VA + 0x10, 8),
+    ];
+    let elf = build_elf(&text, TEXT_VA, &symbols);
+    let out = rewritten(&elf);
+    assert!(patched(&out, TEXT_VA), "f is instrumented");
+    assert!(
+        untouched(&out, &elf, TEXT_VA + 8, 8),
+        "the padding stays as it is"
+    );
+    assert!(patched(&out, TEXT_VA + 0x10), "g is instrumented");
+}
+
+#[test]
+fn zero_words_in_the_middle_of_a_function_still_count() {
+    //   f: nop; 0; ret; 0        g: nop; ret
+    let text = words(&[NOP, 0, RET, 0, NOP, RET]);
+    let symbols = [
+        Sym::func("f", TEXT_VA, 0x10),
+        Sym::func("g", TEXT_VA + 0x10, 8),
+    ];
+    let elf = build_elf(&text, TEXT_VA, &symbols);
+    let out = rewritten(&elf);
+    assert!(untouched(&out, &elf, TEXT_VA, 0x10), "f was modified");
+    assert!(patched(&out, TEXT_VA + 0x10), "g is instrumented");
+}

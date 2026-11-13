@@ -1,12 +1,14 @@
 //! Programs built by the Go toolchain.
 //!
 //! Go code does not follow the conventions of C code, and its runtime looks at the program
-//! in ways a C runtime does not. This went wrong with rewritten Go programs:
+//! in ways a C runtime does not. Two things went wrong with rewritten Go programs:
 //!
 //! * On AArch64 every one of them died as soon as the runtime started a second thread. Go
 //!   code keeps live data below its stack pointer (the saved frame pointer of every
 //!   function, and four words in `runtime.clone`), which is where the coverage code saved
 //!   its registers.
+//! * On AArch64 three functions in four of a program with its symbols got no coverage, as
+//!   the Go linker counts the zero padding between functions into the function before it.
 //!
 //! The tests need the Go toolchain and are skipped without it.
 #![cfg(all(
@@ -69,4 +71,25 @@ fn a_go_program_runs_as_before() {
         );
         assert_same(&original, &rewritten, &[], name);
     }
+}
+
+#[test]
+fn a_go_program_with_its_symbols_gets_as_much_coverage_as_a_stripped_one() {
+    // The symbols say more about a program, not less. On AArch64 the sizes of the Go
+    // function symbols (which include the padding behind a function) made most functions
+    // look as if they held data, and the program with symbols got a quarter of the blocks.
+    if !require_go() {
+        return;
+    }
+    let dir = test_dir();
+    let blocks = |suffix: &str, flags: &[&str]| {
+        let original = compile_go(dir.path(), suffix, RUNTIME_SRC, None, flags);
+        rewrite_coverage(&original, &dir.path().join(format!("{suffix}.cov"))).blocks_instrumented
+    };
+    let (with_symbols, stripped) = (blocks("sym", &[]), blocks("stripped", &["-ldflags=-s -w"]));
+    eprintln!("{with_symbols} blocks with symbols, {stripped} without");
+    assert!(
+        with_symbols * 10 >= stripped * 9,
+        "{with_symbols} blocks with symbols, {stripped} without"
+    );
 }
