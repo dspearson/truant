@@ -23,6 +23,7 @@ use iced_x86::{Decoder, DecoderOptions};
 
 use crate::disasm::{CodeFacts, DisassemblyResult};
 use crate::macho::{MachOContext, MachOSegment};
+use crate::ranges::Ranges;
 use crate::x86_blocks::{self, ImageView, TextRegion};
 
 /// `MH_PIE` in the flags of the Mach-O header: the image is loaded at a random slide, so
@@ -321,19 +322,15 @@ pub fn find_basic_blocks_macho(
         .collect();
 
     let allowed = match instrument_modules {
-        Some(modules) => Some(module_ranges(
+        Some(modules) => Some(Ranges::new(module_ranges(
             data,
             modules,
             &hints.function_starts,
             &region,
-        )?),
+        )?)),
         None => None,
     };
-    let keep = |va: u64| {
-        allowed
-            .as_ref()
-            .is_none_or(|ranges| ranges.iter().any(|&(s, e)| va >= s && va < e))
-    };
+    let keep = |va: u64| allowed.as_ref().is_none_or(|ranges| ranges.contains(va));
 
     // The Go runtime turns a fault on a nil pointer into a panic the program can recover
     // from, and for that it looks up the address of the faulting instruction.

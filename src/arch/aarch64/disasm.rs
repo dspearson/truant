@@ -562,12 +562,9 @@ impl Disassembler for AArch64Disassembler {
                 crate::disasm::module_ranges(&elf, filter, &starts, &region)?
             };
 
+            let allowed = Ranges::new(allowed_ranges);
             let before = blocks.len();
-            blocks.retain(|b| {
-                allowed_ranges
-                    .iter()
-                    .any(|&(start, end)| b.va >= start && b.va < end)
-            });
+            blocks.retain(|b| allowed.contains(b.va));
 
             tracing::info!(
                 "--instrument-modules: {} blocks retained after filtering ({} removed)",
