@@ -482,12 +482,14 @@ What is known not to work, or has not been run where it would have to run:
   and against synthetic files. Nothing was run on macOS while this was written: the CI job on
   `macos-latest` is the first real run.
 - **AArch64 Linux has been run on one machine** (Debian sid, a processor that enforces BTI and has
-  pointer authentication, 4 KiB pages). The whole test suite passes there. Of the system's own
-  programs, 179 were rewritten with coverage and compared with the originals, 45 of them doing
-  real work (interpreters running scripts, compressors, `git`, `openssl`); rewritten copies of
-  libc, libstdc++, libgcc, libm, libcrypto, libz, liblzma and libbz2 ran underneath their
-  programs; AFL++ accepted the output and saw stable coverage. Not run: kernels with 16 or 64 KiB
-  pages, a processor with GCS, and the AFL++ campaign that looks for a planted crash.
+  pointer authentication, 4 KiB pages). The whole test suite passed there when the AArch64 work
+  was done; the tests added since were run there one file at a time, leaving out those that
+  crash a program on purpose. Of the system's own programs, 179 were rewritten with coverage and
+  compared with the originals, 45 of them doing real work (interpreters running scripts,
+  compressors, `git`, `openssl`); rewritten copies of libc, libstdc++, libgcc, libm, libcrypto,
+  libz, liblzma and libbz2 ran underneath their programs; AFL++ accepted the output and saw
+  stable coverage. Not run: kernels with 16 or 64 KiB pages, a processor with GCS, and the AFL++
+  campaign that looks for a planted crash.
 - **Hooks in Go programs are not reliable**, and the coverage map of a Go program is noisy: see
   [Go programs](#go-programs).
 - **Data in the text of a file that names few functions** (no unwind tables, no symbols) can be
@@ -526,6 +528,13 @@ What is known not to work, or has not been run where it would have to run:
   of its callers. All of this was checked under Wine and against the published unwinding
   algorithm, not on Windows itself. `llvm-readobj` and `objdump` keep showing the original table:
   they look for a section named `.pdata`, the system follows the exception directory.
+- **The new segment of an ELF output is writable and executable.** It holds the coverage state
+  and the hook slots next to the code that uses them. Where such memory is denied, the kernel
+  does not map it: a rewritten program is killed by SIGSEGV at its first instruction, and a
+  rewritten library is not loaded (`failed to map segment from shared object`). This was seen
+  in a systemd unit with `MemoryDenyWriteExecute=yes` and under `prctl(PR_SET_MDWE)`, which
+  children inherit; an SELinux policy without `execmem` is expected to do the same and was not
+  tried. Run a rewritten service outside such a sandbox, or with that setting off.
 - **The program header table of some ELF files is moved** (see above): such an output needs Linux
   5.18 or later, and GNU `strip` and `objcopy` turn it into a file that does not run.
 - **Rewriting twice** is refused, but only the output of this version is recognised: do not feed
