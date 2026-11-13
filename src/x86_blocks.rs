@@ -28,6 +28,7 @@ use std::collections::BTreeSet;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason, fnv_hash_u16};
+use crate::ranges::Ranges;
 use crate::x86_reloc::{CallShape, classify_window};
 
 /// Bytes a patch needs: a `JMP rel32`.
@@ -479,8 +480,13 @@ pub fn tainted_ranges(
     ranges
 }
 
-fn in_ranges(va: u64, ranges: &[(u64, u64)]) -> bool {
-    ranges.iter().any(|&(s, e)| va >= s && va < e)
+/// The range sets of an [`EmitInput`], prepared for a lookup per block. A big program has
+/// tens of thousands of excluded ranges (the stretches between its functions) and a
+/// million blocks: walking through the ranges for every block took a minute where the
+/// rest of the analysis takes two seconds.
+struct Lookup {
+    excluded: Ranges,
+    tainted: Ranges,
 }
 
 /// Inputs to [`emit_blocks`] that do not come from the sweep.
@@ -546,6 +552,7 @@ fn may_fault(instr: &Instruction) -> bool {
 /// scheme and not reported).
 fn window_at(
     input: &EmitInput<'_>,
+    lookup: &Lookup,
     insns: &[Instruction],
     leaders: &BTreeSet<u64>,
     at: usize,
@@ -568,11 +575,7 @@ fn window_at(
     // A window that starts in code and runs on into embedded data (a jump table behind
     // a short last instruction) would overwrite the data.
     let window_end = start + total as u64;
-    if input
-        .excluded
-        .iter()
-        .any(|&(from, to)| start < to && from < window_end)
-    {
+    if lookup.excluded.overlaps(start, window_end) {
         return Err(Some(SkipReason::DataInText));
     }
 
@@ -583,7 +586,7 @@ fn window_at(
 
     // Inside a function with an unresolved indirect jump a hidden branch target may
     // exist anywhere; a single-instruction window has no interior to hit.
-    if in_ranges(start, input.tainted) && insns[at].len() < PATCH_LEN {
+    if insns[at].len() < PATCH_LEN && lookup.tainted.contains(start) {
         return Err(Some(SkipReason::UnresolvedIndirectJump));
     }
 
@@ -618,12 +621,16 @@ pub fn emit_blocks(
         .map(|&(start, _)| (start, SkipReason::Undecodable))
         .collect();
 
+    let lookup = Lookup {
+        excluded: Ranges::new(input.excluded.to_vec()),
+        tainted: Ranges::new(input.tainted.to_vec()),
+    };
     let insns = &sweep.instructions;
     for &start in leaders {
         let Ok(first) = insns.binary_search_by_key(&start, |i| i.ip()) else {
             continue; // not an instruction boundary (or inside a gap)
         };
-        if in_ranges(start, input.excluded) {
+        if lookup.excluded.contains(start) {
             continue;
         }
 
@@ -639,7 +646,7 @@ pub fn emit_blocks(
         let mut at = first;
         let mut refusal = None;
         let placed = loop {
-            match window_at(input, insns, leaders, at, block_end) {
+            match window_at(input, &lookup, insns, leaders, at, block_end) {
                 Ok(total) => break Some((at, total)),
                 Err(why) => {
                     if at == first {
@@ -935,6 +942,70 @@ mod tests {
                 .skipped
                 .iter()
                 .any(|&(va, why)| va == TEXT_VA && matches!(why, SkipReason::DataInText))
+        );
+    }
+
+    /// A big program has tens of thousands of stretches between its functions and a
+    /// million blocks, and the excluded ranges are asked about for every block. When that
+    /// was a walk through the ranges, the analysis of a 40 MB program took a minute instead
+    /// of two seconds. Here: 50,000 functions with padding between them, all of it
+    /// excluded, and nine times as many excluded ranges behind the text, which a lookup
+    /// does not notice. A walk through them takes minutes in a test build and a lookup a
+    /// fraction of a second, so the limit is far from both, on a fast machine as on a
+    /// busy one.
+    #[test]
+    fn many_excluded_ranges_do_not_slow_the_blocks_down() {
+        const FUNCTIONS: u64 = 50_000;
+        const FUNCTION_LEN: u64 = 8;
+        const RANGES_BEHIND: u64 = 450_000;
+        let mut code = Vec::new();
+        for i in 0..FUNCTIONS {
+            code.push(0xB8); // mov eax, imm32
+            code.extend_from_slice(&(i as u32).to_le_bytes());
+            code.extend_from_slice(&[RET, 0xCC, 0xCC]); // ret; int3; int3
+        }
+        let starts: BTreeSet<u64> = (0..FUNCTIONS).map(|i| TEXT_VA + i * FUNCTION_LEN).collect();
+        let mut excluded: Vec<(u64, u64)> = starts
+            .iter()
+            .map(|&start| (start + 6, start + FUNCTION_LEN))
+            .collect();
+        let behind = TEXT_VA + FUNCTIONS * FUNCTION_LEN + 16;
+        excluded.extend((0..RANGES_BEHIND).map(|i| (behind + 2 * i, behind + 2 * i + 1)));
+        // Every other function counts as one with an unresolved indirect jump.
+        let tainted: Vec<(u64, u64)> = starts
+            .iter()
+            .step_by(2)
+            .map(|&start| (start, start + 6))
+            .collect();
+
+        let swept = sweep(&code, TEXT_VA, 64, &starts);
+        let r = region(&code);
+        let input = EmitInput {
+            text: &r,
+            code: &code,
+            bitness: 64,
+            excluded: &excluded,
+            tainted: &tainted,
+            keep: None,
+            faults_in_place: false,
+        };
+        let begun = std::time::Instant::now();
+        let result = emit_blocks(&input, &swept, &swept.leaders());
+        let took = begun.elapsed();
+
+        // One block per function, at its first instruction; nothing in the padding.
+        assert_eq!(result.blocks.len() as u64, FUNCTIONS);
+        assert!(
+            result
+                .blocks
+                .iter()
+                .all(|b| starts.contains(&b.va) && b.displaced_len == 5)
+        );
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "{} blocks among {} excluded ranges took {took:?}",
+            result.blocks.len(),
+            excluded.len()
         );
     }
 

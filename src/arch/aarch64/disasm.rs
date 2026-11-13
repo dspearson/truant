@@ -25,40 +25,7 @@ impl AArch64Disassembler {
 }
 
 use crate::disasm::fnv_hash_u16;
-
-/// Sorted, disjoint address ranges `[start, end)`.
-#[derive(Debug, Default)]
-struct Ranges(Vec<(u64, u64)>);
-
-impl Ranges {
-    /// Sort `ranges` and merge those that touch or overlap.
-    fn new(mut ranges: Vec<(u64, u64)>) -> Self {
-        ranges.retain(|&(start, end)| start < end);
-        ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-        for (start, end) in ranges {
-            match merged.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => merged.push((start, end)),
-            }
-        }
-        Ranges(merged)
-    }
-
-    /// The number of addresses in the ranges.
-    fn total(&self) -> u64 {
-        self.0.iter().map(|&(start, end)| end - start).sum()
-    }
-
-    /// True if any range intersects `[start, end)`.
-    fn overlaps(&self, start: u64, end: u64) -> bool {
-        // The first range that ends after `start`.
-        let i = self.0.partition_point(|&(_, range_end)| range_end <= start);
-        self.0
-            .get(i)
-            .is_some_and(|&(range_start, _)| range_start < end)
-    }
-}
+use crate::ranges::Ranges;
 
 /// `Some(false)` for the name of a symbol that starts code (`$x`), `Some(true)` for one that
 /// starts data (`$d`), each optionally followed by `.` and a suffix; `None` for any other.
@@ -636,19 +603,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ranges_merge_and_answer_overlap_queries() {
-        let r = Ranges::new(vec![(10, 20), (15, 30), (40, 50), (30, 35), (7, 7)]);
-        assert_eq!(r.0, vec![(10, 35), (40, 50)]);
-        assert!(r.overlaps(34, 36));
-        assert!(r.overlaps(0, 11));
-        assert!(r.overlaps(49, 60));
-        assert!(!r.overlaps(0, 10));
-        assert!(!r.overlaps(35, 40));
-        assert!(!r.overlaps(50, 60));
-        assert!(!Ranges::default().overlaps(0, u64::MAX));
-    }
-
-    #[test]
     fn exclusive_accesses_are_told_from_their_look_alikes() {
         // Assembled with llvm-mc.
         let loads = [
@@ -761,11 +715,11 @@ mod tests {
             (0x30, false),
         ];
         assert_eq!(
-            data_ranges(&mapping, 0x40).0,
-            vec![(0x10, 0x18), (0x20, 0x30)]
+            data_ranges(&mapping, 0x40),
+            Ranges::new(vec![(0x10, 0x18), (0x20, 0x30)])
         );
         let open = [(0x10, true)];
-        assert_eq!(data_ranges(&open, 0x40).0, vec![(0x10, 0x40)]);
-        assert!(data_ranges(&[], 0x40).0.is_empty());
+        assert_eq!(data_ranges(&open, 0x40), Ranges::new(vec![(0x10, 0x40)]));
+        assert_eq!(data_ranges(&[], 0x40), Ranges::default());
     }
 }

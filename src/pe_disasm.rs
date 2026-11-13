@@ -467,7 +467,8 @@ pub fn find_basic_blocks_pe(
         let end = back_in_step(&swept, code, &region, bitness, next_function);
         excluded.push((table, end));
     }
-    let is_excluded = |va: u64| excluded.iter().any(|&(start, end)| va >= start && va < end);
+    let excluded_lookup = crate::ranges::Ranges::new(excluded.clone());
+    let is_excluded = |va: u64| excluded_lookup.contains(va);
 
     // The Go runtime turns a fault on a nil pointer into a panic the program can recover
     // from, and for that it looks up the address of the faulting instruction.
