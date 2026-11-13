@@ -770,7 +770,20 @@ fn rewrite_impl(
         CpuArchitecture::AArch64 => {
             #[cfg(feature = "aarch64")]
             {
-                Box::new(AArch64TrampolineGenerator::new())
+                // The code of a Go program keeps data below its stack pointer, where the
+                // coverage code would otherwise save its registers.
+                if detect::is_go_program(&data) {
+                    tracing::info!(
+                        "Go program: the coverage code leaves the {} bytes below the stack \
+                         pointer alone",
+                        arch::aarch64::trampoline_gen::GO_BELOW_SP
+                    );
+                    Box::new(AArch64TrampolineGenerator::keeping_below_sp(
+                        arch::aarch64::trampoline_gen::GO_BELOW_SP,
+                    ))
+                } else {
+                    Box::new(AArch64TrampolineGenerator::new())
+                }
             }
             #[cfg(not(feature = "aarch64"))]
             {

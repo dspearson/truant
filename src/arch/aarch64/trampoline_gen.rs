@@ -16,11 +16,33 @@ use crate::trampoline::{
 ///
 /// All syscall numbers are ARM64-specific (from linux/arch/arm64/include/asm/unistd.h).
 #[derive(Debug)]
-pub struct AArch64TrampolineGenerator;
+pub struct AArch64TrampolineGenerator {
+    /// Bytes below the stack pointer that the coverage code must leave as they are.
+    below_sp: u32,
+}
+
+/// What a Go program keeps below its stack pointer, with room to spare. Its compiler
+/// saves the frame pointer of every function eight bytes below the stack pointer, and the
+/// runtime's start of a thread reads four words from there.
+pub const GO_BELOW_SP: u32 = 64;
 
 impl AArch64TrampolineGenerator {
     pub fn new() -> Self {
-        Self
+        Self { below_sp: 0 }
+    }
+
+    /// A generator for a program that keeps live data in the `bytes` below its stack
+    /// pointer. Code that follows the calling convention of the platform has nothing there
+    /// (AArch64 Linux has no red zone), and the coverage code saves its registers right
+    /// below the stack pointer; the code of a Go program does keep data there (see
+    /// [`GO_BELOW_SP`]), so its coverage code first steps over it. `bytes` is a multiple
+    /// of 16, as the stack pointer has to stay aligned.
+    pub fn keeping_below_sp(bytes: u32) -> Self {
+        assert!(
+            bytes.is_multiple_of(16) && bytes <= 0xFFF,
+            "the stack pointer moves in steps of 16 bytes, by one instruction"
+        );
+        Self { below_sp: bytes }
     }
 }
 
@@ -158,6 +180,7 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
     /// All used registers are saved/restored via the stack.
     ///
     /// Layout:
+    ///   SUB sp, sp, #below_sp        ; only for a program that keeps data there
     ///   STP x9, x10, [sp, #-16]!     ; save scratch registers
     ///   STP x11, xzr, [sp, #-16]!    ; save x11 (xzr as padding)
     ///   MRS x9, NZCV                 ; save condition flags
@@ -165,6 +188,7 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
     ///   MSR NZCV, x9                 ; restore condition flags
     ///   LDP x11, xzr, [sp], #16      ; restore x11
     ///   LDP x9, x10, [sp], #16       ; restore scratch registers
+    ///   ADD sp, sp, #below_sp        ; only with the SUB above
     ///   <displaced original instruction>
     ///   B return_va                  ; back to original code
     fn generate_trampoline(
@@ -180,6 +204,10 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         let mut code: Vec<u8> = Vec::with_capacity(128);
 
         // ── Save registers ──────────────────────────────────────────────
+        // What the program keeps below its stack pointer stays out of the way of the saves.
+        if self.below_sp > 0 {
+            code.extend_from_slice(&asm::encode_sub_sp_imm(self.below_sp));
+        }
         // STP x9, x10, [sp, #-16]!
         code.extend_from_slice(&asm::encode_stp_push(9, 10));
         // STP x11, x12, [sp, #-16]!
@@ -267,6 +295,9 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         code.extend_from_slice(&asm::encode_ldp_pop(11, 12));
         // LDP x9, x10, [sp], #16
         code.extend_from_slice(&asm::encode_ldp_pop(9, 10));
+        if self.below_sp > 0 {
+            code.extend_from_slice(&asm::encode_add_sp_imm(self.below_sp));
+        }
 
         // ── Displaced original instruction ────────────────────────────────
         // AArch64 instructions are always 4 bytes.
@@ -1832,6 +1863,49 @@ mod tests {
         tramp_gen
             .generate_trampoline(trampoline_va, data_va, &block)
             .unwrap_or_else(|e| panic!("generate_trampoline failed: {}", e))
+    }
+
+    fn words_of(code: &[u8]) -> Vec<u32> {
+        code.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn the_coverage_code_steps_over_what_a_program_keeps_below_its_stack_pointer() {
+        const NOP: u32 = 0xD503_201F;
+        const SUB_SP_64: u32 = 0xD101_03FF; // sub sp, sp, #0x40
+        const ADD_SP_64: u32 = 0x9101_03FF; // add sp, sp, #0x40
+        const STP_X9_X10: u32 = 0xA9BF_2BE9; // stp x9, x10, [sp, #-0x10]!
+        const LDP_X9_X10: u32 = 0xA8C1_2BE9; // ldp x9, x10, [sp], #0x10
+        let block = make_block(0x40_1000, NOP, 42);
+        let plain = AArch64TrampolineGenerator::new()
+            .generate_trampoline(0x50_0000, 0x50_2000, &block)
+            .unwrap();
+        let go = AArch64TrampolineGenerator::keeping_below_sp(GO_BELOW_SP)
+            .generate_trampoline(0x50_0000, 0x50_2000, &block)
+            .unwrap();
+        let (plain, go) = (words_of(&plain.code), words_of(&go.code));
+
+        // As a rule the registers are saved right below the stack pointer ...
+        assert_eq!(plain[0], STP_X9_X10);
+        assert!(!plain.contains(&SUB_SP_64) && !plain.contains(&ADD_SP_64));
+
+        // ... and for a Go program 64 bytes further down. The stack pointer is back where
+        // it was before the displaced instruction runs.
+        assert_eq!(go.len(), plain.len() + 2);
+        assert_eq!(go[..2], [SUB_SP_64, STP_X9_X10]);
+        let n = go.len();
+        assert_eq!(go[n - 4..n - 1], [LDP_X9_X10, ADD_SP_64, NOP]);
+        // Everything between is the same code, at the same distance from its data.
+        assert_eq!(go[1], plain[0]);
+        assert_eq!(go[n - 4], plain[plain.len() - 3]);
+    }
+
+    #[test]
+    #[should_panic(expected = "steps of 16 bytes")]
+    fn the_stack_pointer_stays_aligned() {
+        AArch64TrampolineGenerator::keeping_below_sp(8);
     }
 
     /// Helper: try to generate a trampoline, return the Result.

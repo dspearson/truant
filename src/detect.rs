@@ -167,6 +167,25 @@ pub fn detect_architecture(data: &[u8]) -> Result<CpuArchitecture> {
     }
 }
 
+/// The marker the Go linker puts in front of the build information of a program.
+const GO_BUILD_INFO_MAGIC: &[u8] = b"\xff Go buildinf:";
+
+/// True if the file carries the Go runtime: a program or library built by the Go
+/// toolchain. Every such file since Go 1.13 has the build information marker, whatever
+/// the format, and stripping does not remove it.
+pub fn is_go_program(data: &[u8]) -> bool {
+    let first = GO_BUILD_INFO_MAGIC[0];
+    let mut from = 0;
+    while let Some(at) = data[from..].iter().position(|&b| b == first) {
+        let at = from + at;
+        if data[at..].starts_with(GO_BUILD_INFO_MAGIC) {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +483,25 @@ mod tests {
         let mut data = vec![0u8; 8];
         data[0..4].copy_from_slice(b"\xca\xfe\xba\xbe");
         assert!(detect_architecture(&data).is_err()); // Fat needs slice extraction
+    }
+
+    #[test]
+    fn a_go_program_is_known_by_its_build_information() {
+        let mut data = vec![0u8; 64];
+        data.extend_from_slice(b"\xff Go buildinf:\x08\x02");
+        data.extend_from_slice(&[0xff; 8]);
+        assert!(is_go_program(&data));
+        // Right at the end of the file, and behind bytes that start like the marker.
+        assert!(is_go_program(b"\xff\xff Go\xff Go buildinf:"));
+    }
+
+    #[test]
+    fn other_files_are_not_go_programs() {
+        assert!(!is_go_program(b""));
+        assert!(!is_go_program(b"\x7fELF and nothing else"));
+        assert!(!is_go_program(&[0xff; 4096]));
+        // The marker cut short by the end of the file, and the text without its first byte.
+        assert!(!is_go_program(b"some bytes \xff Go buildinf"));
+        assert!(!is_go_program(b" Go buildinf: go1.22"));
     }
 }

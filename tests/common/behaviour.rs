@@ -84,6 +84,64 @@ pub fn compile_rust(dir: &Path, suffix: &str, src: &str, flags: &[&str]) -> Path
     bin
 }
 
+/// True when the Go toolchain is installed (`go version` succeeds: `go` has no
+/// `--version`). Prints a note when it is not, so the caller can return early.
+pub fn require_go() -> bool {
+    let found = Command::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !found {
+        eprintln!("SKIP: the Go toolchain (`go`) is not installed");
+    }
+    found
+}
+
+/// Build a Go fixture: a program for this machine, or for `target` (the `GOOS` and
+/// `GOARCH` to build for; the Go toolchain cross-compiles without further tools). `flags`
+/// are options of `go build` such as `-buildmode=pie`. No C compiler takes part, the build
+/// cache lives under the target directory of the test run, and nothing is downloaded.
+/// Panics when the build fails.
+pub fn compile_go(
+    dir: &Path,
+    suffix: &str,
+    src: &str,
+    target: Option<(&str, &str)>,
+    flags: &[&str],
+) -> PathBuf {
+    let src_path = dir.join(format!("{suffix}.go"));
+    let bin = match target {
+        Some(("windows", _)) => dir.join(format!("{suffix}.exe")),
+        _ => dir.join(suffix),
+    };
+    std::fs::write(&src_path, src).unwrap();
+    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let mut cmd = Command::new("go");
+    cmd.arg("build")
+        .args(flags)
+        .arg("-o")
+        .arg(&bin)
+        .arg(&src_path)
+        .env("GOCACHE", scratch.join("go-build-cache"))
+        .env("GOPATH", scratch.join("go-path"))
+        .env("GOFLAGS", "-buildvcs=false")
+        .env("GOTOOLCHAIN", "local")
+        .env("CGO_ENABLED", "0");
+    if let Some((os, arch)) = target {
+        cmd.env("GOOS", os).env("GOARCH", arch);
+    }
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("go not available: {e}"));
+    assert!(
+        out.status.success(),
+        "failed to build Go fixture {suffix}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    bin
+}
+
 /// Everything observable about one run of a program.
 #[derive(Debug)]
 pub struct Outcome {
