@@ -164,6 +164,27 @@ fn is_store_exclusive(word: u32) -> bool {
     is_exclusive_access(word) && word & 0x0040_0000 == 0
 }
 
+/// What a PC-relative literal load at `va` reads, as (address, size in bytes): `LDR Wt`,
+/// `LDR Xt`, `LDRSW Xt` and the loads of a SIMD register, each with a label. What is
+/// loaded this way is data, whatever instruction its words happen to look like.
+fn literal_load(word: u32, va: u64) -> Option<(u64, u64)> {
+    let (opc, simd) = literal_load_class(word)?;
+    let size = match (simd, opc) {
+        (false, 0) | (false, 2) | (true, 0) => 4, // LDR Wt, LDRSW Xt, LDR St
+        (false, 1) | (true, 1) => 8,              // LDR Xt, LDR Dt
+        (true, 2) => 16,                          // LDR Qt
+        _ => return None,                         // PRFM reads nothing; the rest is unallocated
+    };
+    // imm19, sign-extended, counts words.
+    let offset = (((word >> 5) & 0x7_FFFF) as i64) << 45 >> 43;
+    Some((va.wrapping_add_signed(offset), size))
+}
+
+/// Load register (literal), `opc 011 V 00 imm19 Rt`: Some(opc, V).
+fn literal_load_class(word: u32) -> Option<(u32, bool)> {
+    (word & 0x3B00_0000 == 0x1800_0000).then_some((word >> 30, word & 0x0400_0000 != 0))
+}
+
 /// True for the pseudo-instruction capstone emits for a word it cannot decode (skipdata
 /// mode), and for `udf`, which is what zero padding and many small constants decode as.
 fn is_not_code(insn: &capstone::Insn) -> bool {
@@ -242,6 +263,9 @@ impl Disassembler for AArch64Disassembler {
         let mut forbidden: HashSet<u64> = HashSet::new();
         // Words that are not code and not declared data: sorted, as the sweep finds them.
         let mut not_code: Vec<u64> = Vec::new();
+        // Words that an instruction loads as a literal. They are data for certain, also
+        // where no mapping symbol says so (a Go program has none, nor has a stripped file).
+        let mut literals: BTreeSet<u64> = BTreeSet::new();
 
         // Seed block starts with text section start, entry point, and function symbols.
         block_starts.insert(text_va);
@@ -284,6 +308,13 @@ impl Disassembler for AArch64Disassembler {
                 insn.bytes()[2],
                 insn.bytes()[3],
             ]);
+            if let Some((target, size)) = literal_load(raw, va) {
+                literals.extend(
+                    (target..target.saturating_add(size))
+                        .step_by(4)
+                        .filter(|&word| word >= text_va && word < text_end),
+                );
+            }
             if is_load_exclusive(raw) {
                 open_exclusive = Some(idx);
                 exclusive_start = va;
@@ -390,7 +421,7 @@ impl Disassembler for AArch64Disassembler {
             if block_va < text_va || block_va >= text_end {
                 continue;
             }
-            if is_data(block_va) {
+            if is_data(block_va) || literals.contains(&block_va) {
                 skipped.push((block_va, SkipReason::DataInText));
                 continue;
             }
@@ -426,6 +457,7 @@ impl Disassembler for AArch64Disassembler {
                 && next_va.saturating_add(4) <= text_end
                 && !block_starts.contains(&next_va)
                 && !is_data(next_va)
+                && !literals.contains(&next_va)
                 && !is_not_code_word(next_va)
             {
                 // Verify the next instruction isn't a block start (which would
@@ -576,6 +608,24 @@ mod tests {
         for w in others {
             assert!(!is_load_exclusive(w) && !is_store_exclusive(w), "{w:#010x}");
         }
+    }
+
+    #[test]
+    fn literal_loads_name_what_they_read() {
+        // ldr w1, +0x20 / ldr x1, +0x20 / ldrsw x1, +0x20 at 0x1000.
+        assert_eq!(literal_load(0x1800_0101, 0x1000), Some((0x1020, 4)));
+        assert_eq!(literal_load(0x5800_0101, 0x1000), Some((0x1020, 8)));
+        assert_eq!(literal_load(0x9800_0101, 0x1000), Some((0x1020, 4)));
+        // ldr s0 / d0 / q0, +0x20.
+        assert_eq!(literal_load(0x1C00_0100, 0x1000), Some((0x1020, 4)));
+        assert_eq!(literal_load(0x5C00_0100, 0x1000), Some((0x1020, 8)));
+        assert_eq!(literal_load(0x9C00_0100, 0x1000), Some((0x1020, 16)));
+        // Backwards: ldr x1, -8.
+        assert_eq!(literal_load(0x58FF_FFC1, 0x1000), Some((0xFF8, 8)));
+        // prfm reads nothing; ldr x1, [x2] and nop are no literal loads.
+        assert_eq!(literal_load(0xD800_0100, 0x1000), None);
+        assert_eq!(literal_load(0xF940_0041, 0x1000), None);
+        assert_eq!(literal_load(0xD503_201F, 0x1000), None);
     }
 
     #[test]

@@ -193,3 +193,66 @@ fn adrp_before_data_is_not_paired_with_a_data_word() {
         "the data word was overwritten"
     );
 }
+
+#[test]
+fn a_word_that_is_loaded_as_a_literal_is_not_patched() {
+    // No mapping symbols (a stripped file, or a Go program), and a pool whose words happen
+    // to be valid instructions, so nothing looks wrong with the function. The word after
+    // the `ret` is a block start like any other, and it was overwritten with a branch:
+    // `ldr x1, <pool>` then loaded the branch. That an instruction loads the pool as a
+    // literal is what says it is data.
+    let elf = pool_elf([MOVZ_X0_1, ADD_X0_X0_X1], false);
+    let out = rewritten(&elf);
+    assert!(
+        untouched(&out, &elf, TEXT_VA + 0x10, 8),
+        "the pool was overwritten: {:x?}",
+        &out[TEXT_OFF + 0x10..TEXT_OFF + 0x18]
+    );
+    assert!(patched(&out, TEXT_VA), "f is still instrumented");
+    assert!(patched(&out, TEXT_VA + 0x18), "g is still instrumented");
+}
+
+#[test]
+fn every_kind_of_literal_load_marks_its_literal() {
+    // ldr w1, ldrsw x1, ldr d0 and ldr q0, each with a pool right behind a `ret` (so that
+    // its first word is a block start) holding words that decode as instructions.
+    //
+    //   0x401000  ldr w1, a;  ldrsw x1, b;  ldr d0, c;  ldr q0, d;  ret
+    //   0x401014  a: .word                 0x401018  ret
+    //   0x40101c  b: .word                 0x401020  ret
+    //   0x401024  c: .quad                 0x40102c  ret
+    //   0x401030  d: .quad, .quad          0x401040  ret
+    //   0x401044  nop; ret
+    let lit = |at: u64, target: u64, op: u32| op | ((((target - at) / 4) as u32 & 0x7_FFFF) << 5);
+    let text = words(&[
+        lit(TEXT_VA, TEXT_VA + 0x14, 0x1800_0001),
+        lit(TEXT_VA + 4, TEXT_VA + 0x1c, 0x9800_0001),
+        lit(TEXT_VA + 8, TEXT_VA + 0x24, 0x5C00_0000),
+        lit(TEXT_VA + 0xc, TEXT_VA + 0x30, 0x9C00_0000),
+        RET,
+        MOVZ_X0_1,
+        RET,
+        MOVZ_X0_1,
+        RET,
+        MOVZ_X0_1,
+        ADD_X0_X0_X1,
+        RET,
+        MOVZ_X0_1,
+        ADD_X0_X0_X1,
+        MOVZ_X0_1,
+        ADD_X0_X0_X1,
+        RET,
+        NOP,
+        RET,
+    ]);
+    let elf = build_elf(&text, TEXT_VA, &[]);
+    let out = rewritten(&elf);
+    for (va, len) in [(0x14, 4), (0x1c, 4), (0x24, 8), (0x30, 16)] {
+        assert!(
+            untouched(&out, &elf, TEXT_VA + va, len),
+            "the {len}-byte literal at +{va:#x} was overwritten"
+        );
+    }
+    assert!(patched(&out, TEXT_VA), "the code that loads them");
+    assert!(patched(&out, TEXT_VA + 0x44), "the code behind the pools");
+}
