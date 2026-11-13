@@ -12,8 +12,9 @@ use crate::traits::{BinaryContext, Disassembler};
 /// 2. Build BasicBlock entries for all block-start addresses not in forbidden regions.
 ///
 /// Data inside the text (literal pools, jump tables) is left alone. ELF mapping symbols
-/// (`$x` starts code, `$d` starts data) say where it is; where the file has none, a
-/// function containing words that are not code is skipped as a whole.
+/// (`$x` starts code, `$d` starts data) say where it is, and in a Mach-O file the
+/// `LC_DATA_IN_CODE` table does; where an ELF file has no mapping symbols, a function
+/// containing words that are not code is skipped as a whole.
 #[derive(Debug, Default)]
 pub struct AArch64Disassembler;
 
@@ -261,7 +262,22 @@ impl Disassembler for AArch64Disassembler {
             Vec::new()
         };
         let have_mapping = !mapping.is_empty();
-        let data = data_ranges(&mapping, text_end);
+        // A Mach-O file lists its data in the text in `LC_DATA_IN_CODE`.
+        let data = match ctx
+            .as_any()
+            .downcast_ref::<crate::macho_impl::MachOBinaryContext>()
+        {
+            Some(macho) => Ranges::new(crate::macho_disasm::data_in_code(
+                macho.inner(),
+                binary_data,
+                &crate::x86_blocks::TextRegion {
+                    va: text_va,
+                    file_offset: text_offset,
+                    size: text_size,
+                },
+            )),
+            None => data_ranges(&mapping, text_end),
+        };
         // Is the word at `va` (partly) declared data?
         let is_data = |va: u64| data.overlaps(va, va.saturating_add(4));
 

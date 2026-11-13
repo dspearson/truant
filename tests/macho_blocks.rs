@@ -373,3 +373,59 @@ fn a_hook_that_overwrites_a_function_start_is_refused() {
         "{error:#}"
     );
 }
+
+/// The jump table of a `switch` in an arm64 program: the compiler puts it right behind the
+/// function and lists it in `LC_DATA_IN_CODE`. The AArch64 block finder did not read that
+/// table (the x86-64 one does), so the first entry, which follows the `ret` and so looks
+/// like the start of a block, was overwritten with a branch.
+#[cfg(feature = "aarch64")]
+#[test]
+fn a_jump_table_in_the_text_of_an_arm64_file_is_never_patched() {
+    const NOP: u32 = 0xD503_201F;
+    const RET: u32 = 0xD65F_03C0;
+    // _main: nop; nop; ret        the table: four entries        _next: nop; nop; ret
+    // The entries are distances as a compiler writes them; three of the four decode as
+    // instructions (`udf` with a small number, and a `b`).
+    let table = [0x0000_0010u32, 0x0000_0024, 0xFFFF_FFF0, 0x1400_0003];
+    let words: Vec<u32> = [NOP, NOP, RET]
+        .into_iter()
+        .chain(table)
+        .chain([NOP, NOP, RET])
+        .collect();
+    let text: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let b = MachoBuilder::exe_arm64().text_bytes(&text);
+    let (t, base) = (b.text_va(), b.base);
+    let mut built = b.symbol("_main", t).symbol("_next", t + 28).build();
+    let (off, size) = built.blobs["data_in_code"];
+    assert!(size >= 16);
+    built.bytes[off..off + 4].copy_from_slice(&((t + 12 - base) as u32).to_le_bytes());
+    built.bytes[off + 4..off + 6].copy_from_slice(&16u16.to_le_bytes());
+    built.bytes[off + 6..off + 8].copy_from_slice(&4u16.to_le_bytes()); // DICE_KIND_JUMP_TABLE32
+    built.bytes[off + 8..off + 16].fill(0);
+
+    let dir = test_dir();
+    let (input, output) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::write(&input, &built.bytes).unwrap();
+    let result = rewrite(&coverage_config(&input, &output)).expect("rewrite");
+    let out = std::fs::read(&output).unwrap();
+    let text_off = built.text_off;
+    let word = |bytes: &[u8], i: usize| {
+        u32::from_le_bytes(
+            bytes[text_off + 4 * i..text_off + 4 * i + 4]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    for (i, &entry) in words.iter().enumerate().take(7).skip(3) {
+        assert_eq!(
+            word(&out, i),
+            entry,
+            "entry {} of the jump table was overwritten",
+            i - 3
+        );
+    }
+    // The functions on both sides are instrumented.
+    assert_ne!(word(&out, 0), NOP, "_main");
+    assert_ne!(word(&out, 7), NOP, "_next");
+    assert_eq!(result.blocks_instrumented, 2);
+}

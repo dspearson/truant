@@ -151,6 +151,25 @@ fn decode_function_starts(blob: &[u8], base: u64) -> Vec<u64> {
     out
 }
 
+/// The parts of the text that `LC_DATA_IN_CODE` declares to be data, as address ranges.
+/// On arm64 these are above all the jump tables of `switch` statements, which the compiler
+/// puts right behind the function that uses them.
+pub(crate) fn data_in_code(ctx: &MachOContext, data: &[u8], text: &TextRegion) -> Vec<(u64, u64)> {
+    let Some(blob) = linkedit_blob(ctx, data, LC_DATA_IN_CODE) else {
+        return Vec::new();
+    };
+    // data_in_code_entry { offset: u32 (from the start of __TEXT), length: u16, kind: u16 }
+    blob.chunks_exact(8)
+        .filter_map(|entry| {
+            let offset = u64::from(u32::from_le_bytes(entry[0..4].try_into().expect("4 bytes")));
+            let length = u64::from(u16::from_le_bytes(entry[4..6].try_into().expect("2 bytes")));
+            let start = ctx.text_segment_vmaddr.saturating_add(offset);
+            let end = start.saturating_add(length);
+            (length > 0 && start < text.end() && end > text.va).then_some((start, end))
+        })
+        .collect()
+}
+
 /// Gather the places in the text that are entered other than by falling through, and the
 /// parts of it that are data.
 fn collect_hints(ctx: &MachOContext, data: &[u8], text: &TextRegion) -> MachoHints {
@@ -194,19 +213,8 @@ fn collect_hints(ctx: &MachOContext, data: &[u8], text: &TextRegion) -> MachoHin
     }
 
     // Data embedded in the text (jump tables of assembly sources, constants): never code.
-    if let Some(blob) = linkedit_blob(ctx, data, LC_DATA_IN_CODE) {
-        // data_in_code_entry { offset: u32 (from the start of __TEXT), length: u16, kind: u16 }
-        for entry in blob.chunks_exact(8) {
-            let offset = u64::from(u32::from_le_bytes(entry[0..4].try_into().expect("4 bytes")));
-            let length = u64::from(u16::from_le_bytes(entry[4..6].try_into().expect("2 bytes")));
-            let start = ctx.text_segment_vmaddr.saturating_add(offset);
-            let end = start.saturating_add(length);
-            if length > 0 && start < text.end() && end > text.va {
-                hints.data_regions.push((start, end));
-                hints.stats.data_regions += 1;
-            }
-        }
-    }
+    hints.data_regions = data_in_code(ctx, data, text);
+    hints.stats.data_regions = hints.data_regions.len();
 
     // Code pointers stored in the data: function pointers, vtables, method lists. With
     // chained fixups a rebase pointer holds its target in the low 36 bits, as an address
