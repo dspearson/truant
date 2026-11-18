@@ -384,6 +384,11 @@ Things to know:
   system this was counted on). Few programs mind. Mesa's Vulkan drivers for Intel and for
   Nouveau do: they refuse to start without their build ID (`Failed to find build-id` is in the
   drivers; this was not tried, as it needs the hardware).
+- The output file gets the permissions that the umask of the user leaves, like the output of
+  a linker (755 under the usual umask, 700 under `umask 077`). When the output replaces a
+  file, it keeps who may read and write that file, and whoever may read it may run it. Nothing
+  else comes from the input or from a replaced file: not the set-user-ID and set-group-ID
+  bits, not file capabilities or other extended attributes, not the owner.
 - A rewritten ELF file can be stripped afterwards. The new segment has a section header
   (`.truant`), because `strip` and `objcopy` of GNU binutils copy a file section by section and
   leave out what no section describes; `llvm-strip` and `llvm-objcopy` work too. The exception is

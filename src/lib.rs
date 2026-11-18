@@ -1462,6 +1462,39 @@ fn write_output_then(
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    // The permissions of the output. A new file gets what the umask of the user leaves of
+    // read, write and execute for everybody, as the output of a linker does. A file that
+    // is replaced keeps who may read and write it, and whoever may read it may run it. Its
+    // set-user-ID and set-group-ID bits are not carried over: the new contents are not
+    // what they were given to (the kernel takes them from a file that is written to for
+    // the same reason).
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(path) {
+            Ok(replaced) => {
+                let mode = replaced.permissions().mode() & 0o777;
+                mode | (mode & 0o444) >> 2
+            }
+            // What the umask leaves is what the system gives a file that is created with
+            // every permission asked for: an empty file is made to see it. (The output
+            // itself stays private until it is complete.)
+            Err(_) => {
+                tempfile::Builder::new()
+                    .prefix(".truant-")
+                    .permissions(std::fs::Permissions::from_mode(0o777))
+                    .tempfile_in(dir)
+                    .and_then(|probe| probe.as_file().metadata())
+                    .with_context(|| {
+                        format!("failed to create a temporary file in {}", dir.display())
+                    })?
+                    .permissions()
+                    .mode()
+                    & 0o777
+            }
+        }
+    };
+
     let mut tmp = tempfile::Builder::new()
         .prefix(".truant-")
         .tempfile_in(dir)
@@ -1473,15 +1506,8 @@ fn write_output_then(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Keep the permissions of a file being replaced, and make the result executable.
-        let mode = std::fs::metadata(path)
-            .map(|m| m.permissions().mode())
-            .unwrap_or(0o644);
-        std::fs::set_permissions(
-            tmp.path(),
-            std::fs::Permissions::from_mode((mode | 0o111) & 0o7777),
-        )
-        .with_context(|| format!("failed to make {} executable", path.display()))?;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("failed to make {} executable", path.display()))?;
     }
 
     finish(tmp.path())?;

@@ -466,3 +466,70 @@ fn a_section_header_that_disagrees_with_the_segments_is_refused() {
         "{same} behave the same, {refused} refused"
     );
 }
+
+/// The permissions of the output. It used to be made readable and executable for everybody
+/// whatever the user's umask said (a compiler gives 700 under `umask 077`, the rewrite gave
+/// 755), and a file that was replaced handed its set-user-ID bit on to the new contents.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn the_output_has_the_permissions_the_user_asked_for() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let input = compile_bin(dir.path(), "prog", "int main(void) { return 0; }");
+    let mode_of =
+        |file: &std::path::Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o7777;
+
+    // A new file gets what the umask leaves, as the output of a linker does.
+    for (umask, want) in [
+        ("022", 0o755),
+        ("077", 0o700),
+        ("027", 0o750),
+        ("002", 0o775),
+    ] {
+        let before = dir_entries(dir.path()).len();
+        let output = dir.path().join(format!("new_{umask}"));
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(format!("umask {umask}; exec \"$0\" \"$@\""))
+            .arg(env!("CARGO_BIN_EXE_truant"))
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("sh");
+        assert!(status.success(), "the rewrite under umask {umask}");
+        assert_eq!(mode_of(&output), want, "under umask {umask}");
+        assert_eq!(
+            dir_entries(dir.path()).len(),
+            before + 1,
+            "one file more: the output"
+        );
+    }
+
+    // A file that is replaced keeps who may read and write it; whoever may read it may run
+    // it; set-user-ID and set-group-ID do not pass to the new contents.
+    for (before, want) in [
+        (0o600, 0o700),
+        (0o640, 0o750),
+        (0o644, 0o755),
+        (0o755, 0o755),
+        (0o4755, 0o755),
+        (0o2750, 0o750),
+    ] {
+        let output = dir.path().join("replaced");
+        std::fs::write(&output, b"what was there before").unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(before)).unwrap();
+        rewrite_coverage(&input, &output);
+        assert_eq!(mode_of(&output), want, "a file of mode {before:o} replaced");
+    }
+}
