@@ -677,7 +677,18 @@ fn rewrite_impl(
         BinaryFormat::MachO => {
             Box::new(MachOBinaryContext::parse(&data).context("Mach-O analysis failed")?)
         }
-        BinaryFormat::Pe => Box::new(PeBinaryContext::parse(&data).context("PE analysis failed")?),
+        BinaryFormat::Pe => {
+            let ctx = PeBinaryContext::parse(&data).context("PE analysis failed")?;
+            if pe::is_native_image(&data) {
+                tracing::warn!(
+                    "this is a native image (subsystem 1): a driver, or a program that runs \
+                     before the Windows subsystem is there. On Windows such an image cannot \
+                     import kernel32.dll, which the code that a rewrite adds calls; the output \
+                     can work under Wine, where drivers run in an ordinary process"
+                );
+            }
+            Box::new(ctx)
+        }
         BinaryFormat::Fat => unreachable!("fat binaries handled above"),
     };
 

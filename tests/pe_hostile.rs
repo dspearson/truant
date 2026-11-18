@@ -180,6 +180,46 @@ fn a_dotnet_assembly_is_refused_with_the_reason() {
     );
 }
 
+/// The Linux kernel image is a PE file as well (its EFI stub), and so are boot loaders and
+/// firmware drivers. `truant vmlinuz -o out` "instrumented 8109 blocks" and wrote a file
+/// that asks the firmware for kernel32.dll.
+#[test]
+fn programs_for_firmware_are_refused_with_the_reason() {
+    /// Offset of the subsystem in the optional header, in both widths.
+    const SUBSYSTEM: usize = 68;
+    for (subsystem, name) in [
+        (10u16, "an EFI application"),
+        (11, "an EFI boot service driver"),
+        (12, "an EFI runtime driver"),
+        (13, "an EFI ROM image"),
+        (16, "a Windows boot application"),
+    ] {
+        for (bits, msg) in refused(|d, l| common::put_u16(d, l.opt + SUBSYSTEM, subsystem)) {
+            assert!(
+                msg.contains(name) && msg.contains("without an operating system"),
+                "{bits}-bit, subsystem {subsystem}: unhelpful error: {msg}"
+            );
+        }
+    }
+}
+
+/// A native image (a driver) is rewritten, with a warning: under Wine it runs in an
+/// ordinary process.
+#[test]
+fn a_native_image_is_still_rewritten() {
+    let Some(original) = small_program(64) else {
+        return;
+    };
+    let mut data = original.to_vec();
+    let layout = common::pe_layout(&data);
+    common::put_u16(&mut data, layout.opt + 68, 1);
+    let td = common::test_dir();
+    let input = td.path().join("native.exe");
+    std::fs::write(&input, &data).unwrap();
+    let output = td.path().join("out.exe");
+    truant::rewrite(&config(&input, &output)).expect("a native image is rewritten");
+}
+
 #[test]
 fn arm_and_arm64_images_are_refused() {
     for (machine, name) in [(0xAA64u16, "ARM64"), (0x01C0, "ARM"), (0x01C4, "Thumb-2")] {

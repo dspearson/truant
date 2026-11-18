@@ -100,6 +100,8 @@ pub struct PeContext {
 
 // PE constants
 const IMAGE_FILE_DLL: u16 = 0x2000;
+/// The subsystem of drivers and of programs that only use ntdll.
+const IMAGE_SUBSYSTEM_NATIVE: u16 = 1;
 const PE32_MAGIC: u16 = 0x10B;
 const PE32PLUS_MAGIC: u16 = 0x20B;
 /// The smallest and the largest FileAlignment the PE format allows (a power of two).
@@ -368,6 +370,20 @@ fn check_header_fields(
     Ok(())
 }
 
+/// True if the PE file `data` is a native image: a driver, or a program that runs before
+/// the Windows subsystem is there (subsystem 1 in the optional header).
+pub fn is_native_image(data: &[u8]) -> bool {
+    /// Offset of the subsystem in the optional header, in both widths.
+    const SUBSYSTEM: usize = 68;
+    let field = |at: usize, len: usize| data.get(at..at.checked_add(len)?);
+    let subsystem = || {
+        let pe = u32::from_le_bytes(field(PE_LFANEW_OFFSET, 4)?.try_into().ok()?) as usize;
+        let at = pe.checked_add(4 + COFF_HEADER_SIZE as usize + SUBSYSTEM)?;
+        Some(u16::from_le_bytes(field(at, 2)?.try_into().ok()?))
+    };
+    subsystem() == Some(IMAGE_SUBSYSTEM_NATIVE)
+}
+
 impl PeContext {
     /// Parse a PE binary from raw bytes.
     pub fn parse(data: &[u8]) -> Result<Self> {
@@ -402,6 +418,26 @@ impl PeContext {
         )?;
         let is_64bit = opt_header.standard_fields.magic == PE32PLUS_MAGIC;
 
+        // The code that a rewrite adds calls Windows (it asks kernel32 for the coverage
+        // map, a handler library, memory). A program for firmware has no Windows under it:
+        // the Linux kernel image with its EFI stub, a boot loader, a firmware driver. Each
+        // is a PE file for the same processors, and was rewritten into one that names
+        // kernel32.dll.
+        let subsystem = opt_header.windows_fields.subsystem;
+        if let Some(what) = match subsystem {
+            10 => Some("an EFI application"),
+            11 => Some("an EFI boot service driver"),
+            12 => Some("an EFI runtime driver"),
+            13 => Some("an EFI ROM image"),
+            16 => Some("a Windows boot application"),
+            _ => None,
+        } {
+            anyhow::bail!(
+                "this is {what} (subsystem {subsystem} in its header), a program that runs \
+                 on the firmware of the machine, without an operating system: the code that \
+                 a rewrite adds calls Windows and cannot run there"
+            );
+        }
         // A .NET assembly is a PE file whose methods are bytecode: the runtime compiles
         // them while the program runs, and the file holds no machine code (or, when it was
         // compiled ahead of time or mixed with native code, machine code that the runtime

@@ -608,7 +608,12 @@ Not supported, and refused with an explanation:
 
 What is rewritten is machine code. A .NET assembly is a PE file by its headers, but its methods
 are bytecode that the .NET runtime compiles while the program runs; such a file is refused with
-that explanation (it used to be read as x86 code).
+that explanation (it used to be read as x86 code). A program for firmware is a PE file too (the
+Linux kernel image with its EFI stub, a boot loader, a firmware driver): it runs without an
+operating system, the code that a rewrite adds calls Windows, and it is refused with that reason
+(`truant vmlinuz` used to report 8,109 instrumented blocks). A native image (a driver, subsystem
+1) is rewritten with a warning: on Windows it cannot import kernel32.dll, under Wine it runs in
+an ordinary process.
 
 ## Known limitations
 
@@ -842,7 +847,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `strip_e2e` | Rewritten programs and shared libraries after `strip` and `objcopy`: they run, and report the coverage they reported before |
 | `heap_san_inline_e2e` | The inline heap sanitiser of static binaries |
 | `pe_e2e` | PE32/PE64 structural validation, headers, entry points, hooks, heap/sidecar sanitiser, auto-strip, DLL .reloc |
-| `pe_blocks`, `pe_switch`, `pe_coff_symbols`, `pe_hostile`, `pe_options` | PE block discovery, jump tables (RVA tables and tables inside `.text`), COFF symbols, hostile headers, a .NET assembly, options that are refused |
+| `pe_blocks`, `pe_switch`, `pe_coff_symbols`, `pe_hostile`, `pe_options` | PE block discovery, jump tables (RVA tables and tables inside `.text`), COFF symbols, hostile headers, a .NET assembly, programs for firmware, options that are refused |
 | `pe_shm`, `pe_dll`, `pe_hooks`, `pe_import_hooks`, `pe_hook_layout`, `pe_hook_stack_pointer`, `pe_replace_callee_pops`, `pe_sanitiser`, `sanitiser_windows` | Mostly under Wine: coverage reaching the fuzzer's shared memory, DLL entry code, hooks (imports, the stack pointer a handler sees, `ret N`), the heap sanitiser DLL |
 | `pe_aslr`, `pe_relocations`, `pe_unwind` | Base relocations of a rewritten image (the new table, a load at another base under Wine, what is said when they are taken away), function table and unwind information for the coverage trampolines |
 | `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads), symbol resolution, vector state, the C header |
