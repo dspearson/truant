@@ -153,6 +153,124 @@ fn the_table_moves_when_there_is_no_room() {
     check("notes->unknown", notes_to_unknown, Placement::Moved);
 }
 
+/// A library whose dynamic section has neither an entry for init code nor a spare one gets
+/// both in a copy of the section in the new segment, and the program header that says
+/// where the dynamic section is points at the copy. When the program header table has to
+/// move as well, the table the loader reads has to be the one that says so. The table was
+/// copied first: the loader read the section the file came with, and the code that finds
+/// the coverage map never ran.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_moved_table_says_where_a_moved_dynamic_section_is() {
+    use goblin::elf::dynamic::DT_INIT;
+    use goblin::elf::program_header::PT_DYNAMIC;
+    use std::process::Command;
+
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let source = dir.path().join("lib.c");
+    std::fs::write(&source, "int answer(void) { return 42; }\n").unwrap();
+    // (where PT_DYNAMIC says the section is, its DT_INIT, whether it ends with its last
+    // entry)
+    let dynamic = |image: &[u8]| {
+        let elf = goblin::elf::Elf::parse(image).unwrap();
+        let header = elf
+            .program_headers
+            .iter()
+            .find(|ph| ph.p_type == PT_DYNAMIC)
+            .expect("PT_DYNAMIC");
+        let tags: Vec<u64> = image[header.file_range()]
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|entry| u64::from_le_bytes(entry[..8].try_into().unwrap()))
+            .collect();
+        let dyns = &elf.dynamic.as_ref().expect("a dynamic section").dyns;
+        let init = dyns.iter().find(|e| e.d_tag == DT_INIT).map(|e| e.d_val);
+        let full = tags.iter().position(|&tag| tag == 0) == Some(tags.len() - 1);
+        (header.p_vaddr, init, full)
+    };
+    // No start files: no `_init`, so no DT_INIT. How many entries GNU ld leaves behind the
+    // end of the section for a number it is given depends on the file: take what gives
+    // none.
+    let built = dir.path().join("built.so");
+    let original = ["-Wl,--spare-dynamic-tags=1", "-Wl,--spare-dynamic-tags=0"]
+        .into_iter()
+        .find_map(|spare| {
+            let linked = Command::new("gcc")
+                .args(["-shared", "-fPIC", "-nostartfiles", spare, "-o"])
+                .arg(&built)
+                .arg(&source)
+                .output()
+                .expect("gcc");
+            let image = linked
+                .status
+                .success()
+                .then(|| notes_to_unknown(&std::fs::read(&built).unwrap()))?;
+            let (_, init, full) = dynamic(&image);
+            (init.is_none() && full).then_some(image)
+        });
+    let Some(original) = original else {
+        eprintln!("SKIP: this linker leaves spare entries in every dynamic section");
+        return;
+    };
+    let (was_at, _, _) = dynamic(&original);
+    let library = dir.path().join("lib.so");
+    std::fs::write(&library, &original).unwrap();
+    let rewritten = dir.path().join("lib.rw.so");
+    let result = rewrite_coverage(&library, &rewritten);
+
+    let image = std::fs::read(&rewritten).unwrap();
+    assert_ne!(
+        phoff(&image),
+        phoff(&original),
+        "the table was meant to move"
+    );
+    let new_segment = result.segment_va..result.segment_va + result.segment_size;
+    let (is_at, init, _) = dynamic(&image);
+    assert_ne!(is_at, was_at, "the loader is sent to the copy");
+    assert!(
+        new_segment.contains(&is_at),
+        "0x{is_at:x} in {new_segment:x?}"
+    );
+    let init = init.expect("the copy has a DT_INIT");
+    assert!(
+        new_segment.contains(&init),
+        "0x{init:x} in {new_segment:x?}"
+    );
+
+    // The loader takes the file, runs its init code, and the library works.
+    let host_source = dir.path().join("host.c");
+    std::fs::write(
+        &host_source,
+        "#include <dlfcn.h>\n\
+         int main(int argc, char **argv) {\n\
+             void *lib = argc > 1 ? dlopen(argv[1], RTLD_NOW) : 0;\n\
+             int (*answer)(void) = lib ? (int (*)(void))dlsym(lib, \"answer\") : 0;\n\
+             return answer ? answer() : 1;\n\
+         }\n",
+    )
+    .unwrap();
+    let host = dir.path().join("host");
+    let compiled = Command::new("gcc")
+        .arg("-o")
+        .arg(&host)
+        .arg(&host_source)
+        .arg("-ldl")
+        .status()
+        .expect("gcc");
+    assert!(compiled.success(), "compile the host");
+    for file in [&library, &rewritten] {
+        let out = output_retrying(Command::new(&host).arg(file));
+        assert_eq!(out.status.code(), Some(42), "{}", file.display());
+    }
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

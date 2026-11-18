@@ -862,60 +862,12 @@ pub fn patch(
     data.extend(std::iter::repeat_n(0u8, padding));
     let file_end = data.len() as u64;
 
-    // Add a PT_LOAD program header for our new segment. See `choose_phdr_strategy`.
-    match phdr_strategy {
-        PhdrStrategy::Convert(ref entry) => {
-            patch_phdr_note_to_load(
-                &mut data,
-                entry.phdr_offset,
-                segment_va,
-                file_end,
-                segment_size,
-            )?;
-        }
-        PhdrStrategy::AppendInPlace => {
-            let new_phdr_offset = ctx.e_phoff + (ctx.e_phnum as u64) * ctx.phdr_entry_size;
-            patch_phdr_note_to_load(
-                &mut data,
-                new_phdr_offset,
-                segment_va,
-                file_end,
-                segment_size,
-            )?;
-            let new_phnum = ctx.e_phnum + 1;
-            // e_phnum is at offset 56 of the ELF64 header.
-            data[56..58].copy_from_slice(&new_phnum.to_le_bytes());
-            // PT_PHDR describes the table, which just grew by one entry.
-            if let Some(off) = ctx.pt_phdr_offset {
-                let off = off as usize;
-                let size = u64::from(new_phnum) * ctx.phdr_entry_size;
-                data[off + 32..off + 40].copy_from_slice(&size.to_le_bytes());
-                data[off + 40..off + 48].copy_from_slice(&size.to_le_bytes());
-            }
-            tracing::info!(
-                "appended a PT_LOAD program header in unused space (e_phnum {} → {})",
-                ctx.e_phnum,
-                new_phnum
-            );
-        }
-        PhdrStrategy::Relocate => {
-            let table_va = relocated_phdr_va.expect("reserved when relocating");
-            relocate_phdr_table(
-                &mut data,
-                &mut segment_data,
-                ctx,
-                table_va,
-                segment_va,
-                file_end,
-                segment_size,
-            )?;
-        }
-    }
-
     // Where the dynamic section the loader uses is, if it was moved into the new segment.
     let mut moved_dynamic: Option<super::sections::Span> = None;
 
-    // Redirect entry point to our init code (skip in no-coverage mode).
+    // Redirect entry point to our init code (skip in no-coverage mode). This comes before
+    // the program header table is dealt with below: a moved dynamic section is announced
+    // in the table, and a table that has to move as well is copied as it is then.
     if !no_coverage {
         if ctx.is_shared_object {
             // For .so files, patch DT_INIT or synthesise one from a spare DT_NULL.
@@ -1005,6 +957,56 @@ pub fn patch(
             let offset = ctx.e_entry_offset as usize;
             data[offset..offset + 8].copy_from_slice(&init_code.entry_va.to_le_bytes());
             tracing::info!("patched e_entry to 0x{:x}", init_code.entry_va);
+        }
+    }
+
+    // Add a PT_LOAD program header for our new segment. See `choose_phdr_strategy`.
+    match phdr_strategy {
+        PhdrStrategy::Convert(ref entry) => {
+            patch_phdr_note_to_load(
+                &mut data,
+                entry.phdr_offset,
+                segment_va,
+                file_end,
+                segment_size,
+            )?;
+        }
+        PhdrStrategy::AppendInPlace => {
+            let new_phdr_offset = ctx.e_phoff + (ctx.e_phnum as u64) * ctx.phdr_entry_size;
+            patch_phdr_note_to_load(
+                &mut data,
+                new_phdr_offset,
+                segment_va,
+                file_end,
+                segment_size,
+            )?;
+            let new_phnum = ctx.e_phnum + 1;
+            // e_phnum is at offset 56 of the ELF64 header.
+            data[56..58].copy_from_slice(&new_phnum.to_le_bytes());
+            // PT_PHDR describes the table, which just grew by one entry.
+            if let Some(off) = ctx.pt_phdr_offset {
+                let off = off as usize;
+                let size = u64::from(new_phnum) * ctx.phdr_entry_size;
+                data[off + 32..off + 40].copy_from_slice(&size.to_le_bytes());
+                data[off + 40..off + 48].copy_from_slice(&size.to_le_bytes());
+            }
+            tracing::info!(
+                "appended a PT_LOAD program header in unused space (e_phnum {} → {})",
+                ctx.e_phnum,
+                new_phnum
+            );
+        }
+        PhdrStrategy::Relocate => {
+            let table_va = relocated_phdr_va.expect("reserved when relocating");
+            relocate_phdr_table(
+                &mut data,
+                &mut segment_data,
+                ctx,
+                table_va,
+                segment_va,
+                file_end,
+                segment_size,
+            )?;
         }
     }
 
