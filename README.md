@@ -132,7 +132,8 @@ things follow from that:
 - The file names the companion by the absolute path it was written to, and the companion names your
   handler library the same way. Both have to stay where they are: without its companion the file is
   not loaded at all, and the loader says which file it misses. Whoever can replace one of the two
-  decides what every process that loads the rewritten file runs.
+  decides what every process that loads the rewritten file runs. A path that contains `$ORIGIN`,
+  `$LIB` or `$PLATFORM` is refused for either: the GNU loader puts something else in their place.
 - Nothing has to be preloaded, and for a file that a program loads later (a plug-in) nothing may be:
   a companion that is already in the process is not started a second time when the plug-in arrives,
   the handlers stay unconnected, and the first hook calls address 0. (With `LD_PRELOAD` alone, as it

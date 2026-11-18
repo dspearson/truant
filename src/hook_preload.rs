@@ -439,6 +439,25 @@ pub struct PendingHookPreloadLib {
 impl PendingHookPreloadLib {
     /// Build the companion library that is going to be at `lib_path` (ELF).
     pub fn build(lib_path: &Path, spec: &HookPreloadSpec) -> Result<Self> {
+        // The rewritten file names the companion by this path, and the companion hands
+        // the path of the handler library to `dlopen`.
+        for (what, path) in [
+            (
+                "the companion library of the hooks",
+                lib_path.as_os_str().as_encoded_bytes(),
+            ),
+            ("the handler library", spec.library_path.as_bytes()),
+        ] {
+            if let Some(token) = loader_token(path) {
+                bail!(
+                    "the path of {what}, {}, contains `${token}`: the dynamic loader puts \
+                     something else in its place when it is given the path, and looks for \
+                     another file. Use a path without `$ORIGIN`, `$LIB` and `$PLATFORM`",
+                    String::from_utf8_lossy(path)
+                );
+            }
+        }
+
         let parent = lib_path
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
@@ -472,6 +491,39 @@ impl PendingHookPreloadLib {
         drop(self.dir);
         Ok(self.path)
     }
+}
+
+/// The dynamic string token of the GNU loader that the path `name` contains, if any.
+///
+/// The loader replaces `$ORIGIN`, `$LIB` and `$PLATFORM` (also written `${ORIGIN}` and so
+/// on) in the name of a needed library and in the file name `dlopen` is given: a path
+/// that contains one of them names another file to it. A longer word that begins like a
+/// token (`$LIBS`) is not one.
+#[must_use]
+pub fn loader_token(name: &[u8]) -> Option<&'static str> {
+    const TOKENS: [&str; 3] = ["ORIGIN", "LIB", "PLATFORM"];
+    for at in (0..name.len()).filter(|&at| name[at] == b'$') {
+        let rest = &name[at + 1..];
+        let (rest, curly) = match rest.strip_prefix(b"{") {
+            Some(inside) => (inside, true),
+            None => (rest, false),
+        };
+        for token in TOKENS {
+            let Some(after) = rest.strip_prefix(token.as_bytes()) else {
+                continue;
+            };
+            let next = after.first().copied();
+            let ends_here = if curly {
+                next == Some(b'}')
+            } else {
+                !next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+            };
+            if ends_here {
+                return Some(token);
+            }
+        }
+    }
+    None
 }
 
 /// Write the companion's C source to `src_path`, compile it to `lib_path`, and remove the
@@ -536,6 +588,31 @@ mod tests {
             is_pie,
             is_macho,
             identity: None,
+        }
+    }
+
+    #[test]
+    fn the_tokens_of_the_loader_are_found_in_a_path() {
+        for (path, token) in [
+            ("/work/out.hook_preload.so", None),
+            ("/work/$LIB/out.hook_preload.so", Some("LIB")),
+            ("/work/a$LIB/out.hook_preload.so", Some("LIB")),
+            ("/work/${LIB}x/out.so", Some("LIB")),
+            ("/work/$ORIGIN", Some("ORIGIN")),
+            ("/$PLATFORM-builds/out.so", Some("PLATFORM")),
+            ("/work/${ORIGIN}/out.so", Some("ORIGIN")),
+            // Not tokens: a longer word, a brace that does not close, another word, no word.
+            ("/work/$LIBS/out.so", None),
+            ("/work/$LIB_64/out.so", None),
+            ("/work/${LIB/out.so", None),
+            ("/work/${LIBS}/out.so", None),
+            ("/work/$HOME/out.so", None),
+            ("/work/price$/out.so", None),
+            ("/work/$$/out.so", None),
+            // The second of two decides.
+            ("/work/$LIBS/$ORIGIN.so", Some("ORIGIN")),
+        ] {
+            assert_eq!(loader_token(path.as_bytes()), token, "{path}");
         }
     }
 

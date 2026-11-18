@@ -309,6 +309,64 @@ fn the_generated_source_file_is_removed() {
     assert!(preload.is_absolute(), "companion path {preload:?}");
 }
 
+/// The GNU loader replaces `$ORIGIN`, `$LIB` and `$PLATFORM` in the name of a library it
+/// is to load. An output in a directory with such a name got a companion that the loader
+/// then looked for somewhere else (`a$LIB` became `alib/x86_64-linux-gnu`), and the
+/// rewritten program did not start. Such a path is refused, for the companion and for the
+/// handler library, and nothing is written.
+#[test]
+fn a_path_that_the_loader_would_change_is_refused() {
+    let td = test_dir();
+    let dir = td.path();
+    let input = compile(dir, "target_prog", TARGET_SRC, true);
+
+    let handler = compile_so(dir, "handler", HANDLER_SRC);
+    let hooks = write_hooks(dir, "h", &replace_hook_toml(&handler, "target"));
+    let odd = dir.join("a$LIB");
+    std::fs::create_dir(&odd).unwrap();
+    let mut config = coverage_config(&input, &odd.join("out"));
+    config.hooks = Some(hooks);
+    let err = truant::rewrite(&config).expect_err("the loader would look elsewhere");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("`$LIB`") && msg.contains("companion"), "{msg}");
+    assert!(
+        names_in(&odd).is_empty(),
+        "nothing is written: {:?}",
+        names_in(&odd)
+    );
+
+    // The handler library: the companion gives its path to dlopen.
+    let elsewhere = dir.join("${ORIGIN}");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let handler = compile_so(&elsewhere, "handler", HANDLER_SRC);
+    let hooks = write_hooks(dir, "h2", &replace_hook_toml(&handler, "target"));
+    let plain = dir.join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let mut config = coverage_config(&input, &plain.join("out"));
+    config.hooks = Some(hooks);
+    let err = truant::rewrite(&config).expect_err("dlopen would look elsewhere");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("`$ORIGIN`") && msg.contains("handler library"),
+        "{msg}"
+    );
+    assert!(
+        names_in(&plain).is_empty(),
+        "nothing is written: {:?}",
+        names_in(&plain)
+    );
+
+    // A dollar sign that is no token of the loader is a character like any other.
+    let fine = dir.join("b$x");
+    std::fs::create_dir(&fine).unwrap();
+    let handler = compile_so(dir, "handler", HANDLER_SRC);
+    let hooks = write_hooks(dir, "h3", &replace_hook_toml(&handler, "target"));
+    let output = fine.join("out");
+    rewrite_no_cov(&input, &output, &hooks);
+    let r = run_as_is(&output, &[], &[]);
+    assert_eq!(r.code, Some(77), "stderr: {}", r.stderr);
+}
+
 /// A rewrite that fails when the companion is already built (here: the output is a
 /// directory) leaves a companion from before as it was. A file from before names that
 /// companion, and would be left with one that is not its own, or with none.
