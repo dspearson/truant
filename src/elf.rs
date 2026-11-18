@@ -185,6 +185,7 @@ impl ElfContext {
         }
 
         check_segment_extents(&elf)?;
+        check_single_entries(&elf)?;
         check_sections_match_segments(&elf)?;
 
         // Find .text section
@@ -833,6 +834,36 @@ fn check_segment_extents(elf: &Elf) -> Result<()> {
                 ph.p_vaddr,
                 ph.p_filesz,
                 ph.p_memsz
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a file that has two of a program header entry that a file has once.
+///
+/// One `PT_DYNAMIC`, one `PT_PHDR`, one `PT_INTERP`. No linker writes two, and the loaders
+/// do not agree on what two mean: of two `PT_DYNAMIC` entries glibc and musl take the last
+/// and Android's loader the first, and Linux starts the first interpreter where glibc
+/// records the last. The rewrite changes one entry (the dynamic section gets the init code
+/// and the companion of the hooks, a moved table a new `PT_PHDR`), which would be the one
+/// some loader does not read: the file ran as before and its init code never did.
+fn check_single_entries(elf: &Elf) -> Result<()> {
+    for (p_type, name) in [
+        (program_header::PT_DYNAMIC, "PT_DYNAMIC"),
+        (program_header::PT_PHDR, "PT_PHDR"),
+        (program_header::PT_INTERP, "PT_INTERP"),
+    ] {
+        let count = elf
+            .program_headers
+            .iter()
+            .filter(|ph| ph.p_type == p_type)
+            .count();
+        if count > 1 {
+            bail!(
+                "the program header table has {count} {name} entries. A file has one: \
+                 loaders do not agree on which of several they read, and the rewrite could \
+                 only change one of them"
             );
         }
     }
@@ -2088,6 +2119,39 @@ mod tests {
             err.to_string().contains("program header entry size"),
             "{err:#}"
         );
+    }
+
+    /// A second `PT_DYNAMIC` entry in front of the real one: glibc reads the last, the
+    /// rewrite changed the first, and the init code it had entered there never ran.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_of_an_entry_that_a_file_has_once_are_refused() {
+        let good = std::fs::read("/usr/bin/true").expect("cannot read /usr/bin/true");
+        let (off, size, count) = phdr_table(&good);
+        let spare = (0..count)
+            .find(|&i| phdr_type(&good, i) == program_header::PT_NOTE)
+            .expect("/usr/bin/true has a note entry");
+        for (p_type, name) in [
+            (program_header::PT_DYNAMIC, "PT_DYNAMIC"),
+            (program_header::PT_PHDR, "PT_PHDR"),
+            (program_header::PT_INTERP, "PT_INTERP"),
+        ] {
+            let Some(real) = (0..count).find(|&i| phdr_type(&good, i) == p_type) else {
+                continue;
+            };
+            // The note entry becomes a copy of the real entry.
+            let mut data = good.clone();
+            data.copy_within(
+                off + real * size..off + (real + 1) * size,
+                off + spare * size,
+            );
+            let err = ElfContext::parse(&data).expect_err("must be refused");
+            assert!(
+                format!("{err:#}").contains(&format!("2 {name} entries")),
+                "{err:#}"
+            );
+        }
+        ElfContext::parse(&good).expect("the file itself is taken");
     }
 
     #[cfg(target_os = "linux")]

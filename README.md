@@ -367,7 +367,9 @@ Things to know:
   contents in the file has to lie in a loadable segment, at the file offset the segment gives its
   address. (Such a file runs, and with a wrong address for `.text` its rewritten copy did not.) No
   file of the 11,114 programs and libraries of the system this was tried on is refused for it; a
-  file without section headers has always been refused, because its code cannot be found.
+  file without section headers has always been refused, because its code cannot be found. A file
+  with two `PT_DYNAMIC`, `PT_PHDR` or `PT_INTERP` entries is refused as well: loaders do not
+  agree on which of two they read (no linker writes such a file, and none of 11,672 has one).
 - An ELF without a spare program header entry has its program header table moved into the new
   segment. Such a binary needs Linux 5.18 or later to run (earlier kernels pass the loader a wrong
   address for the table); truant warns when it does this.
