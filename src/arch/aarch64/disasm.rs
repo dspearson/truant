@@ -82,6 +82,54 @@ fn data_ranges(mapping: &[(u64, bool)], text_end: u64) -> Ranges {
     Ranges::new(ranges)
 }
 
+/// The cancellable system call of a C library in `text` (code at `text_va`), as
+/// `[start, end)` ranges. What it is, and why it has to stay where it is, is told at
+/// `x86_blocks::cancellable_syscalls`. On AArch64 the routine of musl and of glibc is
+///
+/// ```text
+///     ldr  w0, [x0]            the flag
+///     cbnz w0, <cancel>        glibc: tbnz w0, #<bit>, <cancel>
+///     mov  x8, x1              the arguments go to their registers
+///     ...
+///     svc  #0
+///     ret
+/// ```
+pub(crate) fn cancellable_syscalls(text: &[u8], text_va: u64) -> Vec<(u64, u64)> {
+    const LDR_W0_X0: u32 = 0xB940_0000;
+    const SVC_0: u32 = 0xD400_0001;
+    const RET: u32 = 0xD65F_03C0;
+    /// The most moves between the branch and the system call (seven in both libraries).
+    const MOST_MOVES: usize = 16;
+    // `cbnz w0, ...` or `tbnz w0, #bit, ...` (a bit below 32).
+    let branches_on_the_flag =
+        |w: u32| w & 0xFF00_001F == 0x3500_0000 || w & 0xFF00_001F == 0x3700_0000;
+    // `mov xN, xM`, or `ldr xN, [sp, #offset]`.
+    let moves_an_argument =
+        |w: u32| w & 0xFFE0_FFE0 == 0xAA00_03E0 || w & 0xFFC0_03E0 == 0xF940_03E0;
+
+    let (words, _) = text.as_chunks::<4>();
+    let word = |i: usize| words.get(i).map(|w| u32::from_le_bytes(*w));
+    let mut found = Vec::new();
+    for at in 0..words.len() {
+        if word(at) != Some(LDR_W0_X0) || !word(at + 1).is_some_and(branches_on_the_flag) {
+            continue;
+        }
+        let moves = (at + 2..)
+            .take(MOST_MOVES + 1)
+            .take_while(|&i| word(i).is_some_and(moves_an_argument))
+            .count();
+        let svc = at + 2 + moves;
+        if (1..=MOST_MOVES).contains(&moves)
+            && word(svc) == Some(SVC_0)
+            && word(svc + 1) == Some(RET)
+        {
+            let va = |i: usize| text_va.saturating_add(i as u64 * 4);
+            found.push((va(at), va(svc + 1)));
+        }
+    }
+    found
+}
+
 /// How many instructions at most may lie between a load-exclusive and its store-exclusive
 /// for them to count as one sequence. Real sequences are a handful of instructions long
 /// (the architecture recommends keeping them short).
@@ -375,36 +423,51 @@ impl Disassembler for AArch64Disassembler {
         // Code in other sections of an ELF file, and where it enters the text.
         // And its restartable sequences (see `elf_targets::restartable_sequences`) and
         // tracing probes (see `elf_targets::tracing_probes`).
-        let (other_code, restartable, probes) = match ctx
-            .as_any()
-            .downcast_ref::<crate::elf_impl::context::ElfBinaryContext>(
-        ) {
-            Some(elf_ctx) => goblin::elf::Elf::parse(binary_data)
-                .map(|elf| {
-                    let other_code = crate::elf_targets::other_code_sections(
-                        elf_ctx.inner(),
-                        &elf,
-                        binary_data,
-                        &crate::x86_blocks::TextRegion {
-                            va: text_va,
-                            file_offset: text_offset,
-                            size: text_size,
-                        },
-                    );
-                    let restartable = crate::elf_targets::restartable_sequences(&elf, binary_data);
-                    let probes: HashSet<u64> =
-                        crate::elf_targets::tracing_probes(&elf, binary_data)
-                            .into_iter()
-                            .collect();
-                    (other_code, restartable, probes)
-                })
-                .unwrap_or_default(),
-            None => Default::default(),
-        };
+        let (other_code, restartable, probes, mut cancellable) =
+            match ctx
+                .as_any()
+                .downcast_ref::<crate::elf_impl::context::ElfBinaryContext>()
+            {
+                Some(elf_ctx) => goblin::elf::Elf::parse(binary_data)
+                    .map(|elf| {
+                        let other_code = crate::elf_targets::other_code_sections(
+                            elf_ctx.inner(),
+                            &elf,
+                            binary_data,
+                            &crate::x86_blocks::TextRegion {
+                                va: text_va,
+                                file_offset: text_offset,
+                                size: text_size,
+                            },
+                        );
+                        let restartable =
+                            crate::elf_targets::restartable_sequences(&elf, binary_data);
+                        let probes: HashSet<u64> =
+                            crate::elf_targets::tracing_probes(&elf, binary_data)
+                                .into_iter()
+                                .collect();
+                        let cancellable = crate::elf_targets::cancellable_syscalls(&elf);
+                        (other_code, restartable, probes, cancellable)
+                    })
+                    .unwrap_or_default(),
+                None => Default::default(),
+            };
         if !restartable.is_empty() {
             tracing::info!(
                 "{} restartable sequence(s) (rseq) are left as they are",
                 restartable.len()
+            );
+        }
+        cancellable.retain(|&(start, end)| text_va <= start && end <= text_end && start % 4 == 0);
+        if is_elf {
+            cancellable.extend(cancellable_syscalls(text_bytes, text_va));
+        }
+        cancellable.sort_unstable();
+        cancellable.dedup();
+        if !cancellable.is_empty() {
+            tracing::info!(
+                "the cancellable system call of the C library is left as it is ({} place(s))",
+                cancellable.len()
             );
         }
         let entered = entered_from_other_code(binary_data, &other_code, text_va, text_end);
@@ -541,6 +604,9 @@ impl Disassembler for AArch64Disassembler {
                 .flat_map(|s| s.kept_as_they_are())
                 .map(|(from, to)| (from & !3, to)),
         );
+        // So has the cancellable system call of a C library, for the handler of its
+        // cancellation signal.
+        exclusive.extend(cancellable.iter().copied());
         let exclusive = Ranges::new(exclusive);
         block_starts.retain(|&va| !exclusive.overlaps(va, va.saturating_add(1)));
 
@@ -795,6 +861,65 @@ impl Disassembler for AArch64Disassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cancellable_system_call_of_a_c_library_is_known_by_its_shape() {
+        const VA: u64 = 0x40_1000;
+        let bytes =
+            |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        // `ldr w0, [x0]`, the branch on the flag, `mov x8, x1` ... `mov x5, x7`, `svc #0`,
+        // `ret`, and the branch to the code that cancels: musl's `__syscall_cp_asm`, and
+        // glibc's `__syscall_cancel_arch` with its `tbnz w0, #3`.
+        let routine = |branch: u32| {
+            vec![
+                0xB940_0000,
+                branch,
+                0xAA01_03E8,
+                0xAA02_03E0,
+                0xAA03_03E1,
+                0xAA04_03E2,
+                0xAA05_03E3,
+                0xAA06_03E4,
+                0xAA07_03E5,
+                0xD400_0001,
+                0xD65F_03C0,
+                0x1400_0010,
+            ]
+        };
+        let (musl, glibc) = (routine(0x3500_0140), routine(0x3718_0140));
+        for words in [&musl, &glibc] {
+            // Behind other code, as in a library: `nop; ret` comes first.
+            let text = bytes(&[&[0xD503_201F, 0xD65F_03C0][..], words].concat());
+            // Up to the `ret`: a thread there has made its call.
+            assert_eq!(cancellable_syscalls(&text, VA), [(VA + 8, VA + 8 + 40)]);
+        }
+        // A seventh argument comes from the stack: `ldr x6, [sp]`.
+        let mut seven = musl.clone();
+        seven.insert(9, 0xF940_03E6);
+        assert_eq!(cancellable_syscalls(&bytes(&seven), VA), [(VA, VA + 44)]);
+
+        // What only resembles it: the flag through another register, a branch on another
+        // register, an addition among the moves, another system call number, no return.
+        for (what, at, word) in [
+            ("ldr w0, [x1]", 0, 0xB940_0020u32),
+            ("cbnz w1", 1, 0x3500_0141),
+            ("add x0, x0, #1", 4, 0x9100_0400),
+            ("svc #1", 9, 0xD400_0021),
+            ("no ret", 10, 0xD503_201F),
+        ] {
+            let mut words = musl.clone();
+            words[at] = word;
+            assert!(
+                cancellable_syscalls(&bytes(&words), VA).is_empty(),
+                "{what}"
+            );
+        }
+        // The flag is looked at and nothing is moved, and a text that ends in the middle.
+        let no_moves = [&musl[..2], &musl[9..]].concat();
+        assert!(cancellable_syscalls(&bytes(&no_moves), VA).is_empty());
+        assert!(cancellable_syscalls(&bytes(&musl[..9]), VA).is_empty());
+        assert!(cancellable_syscalls(&bytes(&musl)[..37], VA).is_empty());
+    }
 
     fn capstone_for_tests(detail: bool) -> Capstone {
         let mut cs = Capstone::new()

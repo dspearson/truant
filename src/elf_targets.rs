@@ -262,6 +262,39 @@ fn described_sequences(
     sequences
 }
 
+/// The cancellable system call of a C library that the file contains, as `[start, end)`,
+/// from the symbols that mark it: musl's `__cp_begin` and `__cp_end`, and glibc's
+/// `__syscall_cancel_arch_start` and `__syscall_cancel_arch_end` (2.41 and later). A
+/// stripped file has no such symbols; `x86_blocks::cancellable_syscalls` and its AArch64
+/// counterpart know the code by its shape, and tell what it is and why it has to stay
+/// where it is.
+pub fn cancellable_syscalls(elf: &Elf) -> Vec<(u64, u64)> {
+    const MARKS: [(&str, &str); 2] = [
+        ("__cp_begin", "__cp_end"),
+        ("__syscall_cancel_arch_start", "__syscall_cancel_arch_end"),
+    ];
+    // The routine is a dozen instructions. Marks that are further apart are not its marks.
+    const LONGEST: u64 = 256;
+    let mut found = [(None, None); 2];
+    for sym in elf.syms.iter().filter(|sym| sym.st_shndx != 0) {
+        let Some(name) = elf.strtab.get_at(sym.st_name) else {
+            continue;
+        };
+        for (marks, found) in MARKS.iter().zip(&mut found) {
+            if name == marks.0 {
+                found.0 = Some(sym.st_value);
+            } else if name == marks.1 {
+                found.1 = Some(sym.st_value);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(start, end)| Some((start?, end?)))
+        .filter(|&(start, end)| start < end && end - start <= LONGEST)
+        .collect()
+}
+
 /// The tracing probes of the file (SDT probes, USDT), from the notes of its
 /// `.note.stapsdt` section: the address of each.
 ///

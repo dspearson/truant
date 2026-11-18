@@ -412,6 +412,20 @@ Things to know:
   the three is refused on x86-64. On AArch64 it is not refused and must not be put there.
   (None of the 10,629 ELF files of the system this was tried on has such a section; the test
   program was written for it.)
+- The cancellable system call of a C library is left as it is. In musl and in glibc (2.41 and
+  later) every cancellable call (`read`, `accept`, `nanosleep`) goes through one small routine
+  that looks at the cancellation flag of the thread and then makes the system call, and the
+  handler of the cancellation signal asks whether the interrupted thread is in that routine.
+  An instruction of it that runs in a trampoline is not in it for the handler: a thread
+  cancelled at that moment makes its call and sleeps, for good when nothing else wakes it.
+  (A thread that was cancelled at each instruction on its way into `read` in turn was left
+  asleep at 15 of them with glibc 2.43 and at 17 with musl, in a rewritten static program; at
+  none in the original, and at none now.) The routine is known by the symbols that mark it
+  (`__cp_begin`, `__syscall_cancel_arch_start`) and, in a stripped file, by its shape: nine of
+  the 11,119 x86-64 ELF files of the system this was tried on have code of that shape, the two
+  C libraries and seven statically linked programs. A hook or a persistent address whose
+  patch would reach into the routine is refused on x86-64. The AArch64 half follows the
+  sources of the two libraries and was not run on hardware.
 - Tracing probes (SDT, USDT) stay usable. A probe is a NOP in the code and a note in
   `.note.stapsdt` that says where it is; `perf`, bpftrace and SystemTap put a breakpoint over
   the NOP while the program is traced. No coverage patch reaches over a probe: on x86-64 a
@@ -786,6 +800,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `appended_data_e2e` | A program that reads data appended to its own file (from the end of the file and behind its image) finds it after the rewrite: ELF natively, PE under Wine |
 | `restartable_sequence_e2e` | A restartable sequence (`rseq(2)`) that waits for a signal is aborted by the kernel every time, before and after the rewrite; the sequence, the instruction that announces it and the signature of its abort handler are the bytes they were; a hook that would reach into them is refused |
 | `tracing_probe_e2e` | A tracing probe (SDT) is traced by hand, the breakpoint written over it as the kernel does for a tracer: the probe is hit as often after the rewrite as before, and is the NOP it was |
+| `cancellation_e2e` | A thread is cancelled at every instruction on its way into a system call (it single-steps itself, x86-64): the request is lost at none, in programs linked statically with glibc and with musl, with and without symbols; the routine that makes cancellable system calls is unchanged in the output |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |
 | `validate_e2e` | `--validate`: the time limit, the shared-memory segment being removed after a normal exit, a crash and a timeout, and a program with a handler from a library |
@@ -798,7 +813,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads), symbol resolution, vector state, the C header |
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
-| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
+| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
 | `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
 

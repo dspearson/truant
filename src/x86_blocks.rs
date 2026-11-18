@@ -100,6 +100,90 @@ fn is_nop(instr: &Instruction) -> bool {
     matches!(instr.mnemonic(), Mnemonic::Nop | Mnemonic::Fnop)
 }
 
+/// The cancellable system call of a C library among `instructions` (64-bit code in
+/// ascending order), as `[start, end)` ranges.
+///
+/// A thread that is cancelled while it sleeps in a system call has to be woken up, and
+/// one that is cancelled just before it makes the call must not go to sleep. musl and
+/// glibc (2.41 and later) treat the two as one case. Every cancellable call goes through
+/// one small routine, which looks at the cancellation flag of the thread and then makes
+/// the system call:
+///
+/// ```text
+///     mov  (%rdi), %eax        the flag
+///     test ...
+///     jne  <cancel>
+///     mov  ...                 the arguments go to their registers
+///     syscall
+///     ret
+/// ```
+///
+/// and the handler of the signal that carries a cancellation request asks whether the
+/// program counter of the interrupted thread lies in that routine, before the `ret`. If
+/// it does, the thread is cancelled there and then. If it does not, the thread is
+/// elsewhere and will come to look at the flag.
+///
+/// An instruction of the routine that runs in a trampoline is not in the routine for
+/// that handler. A request that arrives while the thread is there, with the flag already
+/// looked at, is not acted on: the thread makes its system call and sleeps, for good if
+/// nothing else wakes it. So the routine stays where it is.
+///
+/// It is hand-written assembly in both libraries and has kept this shape; in a file
+/// with symbols `elf_targets::cancellable_syscalls` finds it by name as well. Code of
+/// this shape that is something else loses the coverage of its two blocks.
+pub fn cancellable_syscalls(instructions: &[Instruction]) -> Vec<(u64, u64)> {
+    /// The most `mov` instructions between the branch and the system call (six arguments
+    /// and the number of the call take nine in both libraries).
+    const MOST_MOVES: usize = 16;
+    let loads_the_flag = |i: &Instruction| {
+        i.mnemonic() == Mnemonic::Mov
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register() == Register::EAX
+            && i.op1_kind() == OpKind::Memory
+            && i.memory_base() == Register::RDI
+            && i.memory_index() == Register::None
+            && i.memory_displacement64() == 0
+    };
+    // A move between registers, or between a register and the stack of the caller.
+    let moves_an_argument = |i: &Instruction| {
+        i.mnemonic() == Mnemonic::Mov
+            && (0..i.op_count()).all(|n| match i.op_kind(n) {
+                OpKind::Register => true,
+                OpKind::Memory => {
+                    i.memory_base() == Register::RSP && i.memory_index() == Register::None
+                }
+                _ => false,
+            })
+    };
+    let follows = |pair: &[Instruction]| pair[0].next_ip() == pair[1].ip();
+
+    let mut found = Vec::new();
+    for (at, first) in instructions.iter().enumerate() {
+        if !loads_the_flag(first) {
+            continue;
+        }
+        let rest = &instructions[at..];
+        let moves = rest
+            .iter()
+            .skip(3)
+            .take_while(|i| moves_an_argument(i))
+            .count();
+        let Some(routine) = rest.get(..3 + moves + 2) else {
+            continue;
+        };
+        if rest[1].mnemonic() == Mnemonic::Test
+            && rest[2].flow_control() == FlowControl::ConditionalBranch
+            && (1..=MOST_MOVES).contains(&moves)
+            && routine[3 + moves].mnemonic() == Mnemonic::Syscall
+            && routine[3 + moves + 1].mnemonic() == Mnemonic::Ret
+            && routine.windows(2).all(follows)
+        {
+            found.push((first.ip(), routine[3 + moves].next_ip()));
+        }
+    }
+    found
+}
+
 /// Decode `code` (mapped at `text_va`) and collect leaders.
 ///
 /// `seeds` are addresses known to be entered from elsewhere. Those inside the text
@@ -1048,6 +1132,60 @@ mod tests {
         let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
         assert!(jt.unresolved.is_empty());
         assert!(jt.targets.is_empty());
+    }
+
+    /// The routine of glibc 2.43 (`__syscall_cancel_arch`) and of musl 1.2
+    /// (`__syscall_cp_asm`), as their static libraries have them.
+    const GLIBC_CANCELLABLE: &[u8] = &[
+        0x8b, 0x07, 0xf6, 0x07, 0x08, 0x0f, 0x85, 0x85, 0x14, 0x03, 0x00, 0x49, 0x89, 0xfb, 0x48,
+        0x89, 0xf0, 0x48, 0x89, 0xd7, 0x48, 0x89, 0xce, 0x4c, 0x89, 0xc2, 0x4d, 0x89, 0xca, 0x4c,
+        0x8b, 0x44, 0x24, 0x08, 0x4c, 0x8b, 0x4c, 0x24, 0x10, 0x4c, 0x89, 0x5c, 0x24, 0x08, 0x0f,
+        0x05, 0xc3,
+    ];
+    const MUSL_CANCELLABLE: &[u8] = &[
+        0x8b, 0x07, 0x85, 0xc0, 0x75, 0x24, 0x49, 0x89, 0xfb, 0x48, 0x89, 0xf0, 0x48, 0x89, 0xd7,
+        0x48, 0x89, 0xce, 0x4c, 0x89, 0xc2, 0x4d, 0x89, 0xca, 0x4c, 0x8b, 0x44, 0x24, 0x08, 0x4c,
+        0x8b, 0x4c, 0x24, 0x10, 0x4c, 0x89, 0x5c, 0x24, 0x08, 0x0f, 0x05, 0xc3,
+    ];
+
+    #[test]
+    fn the_cancellable_system_call_of_a_c_library_is_known_by_its_shape() {
+        let found =
+            |code: &[u8]| cancellable_syscalls(&sweep(code, TEXT_VA, 64, &no_seeds()).instructions);
+        // Behind other code, as in a library: `push %rbx; pop %rbx; ret` comes first.
+        for routine in [GLIBC_CANCELLABLE, MUSL_CANCELLABLE] {
+            let code = [&[0x53, 0x5b, 0xc3][..], routine].concat();
+            // Up to the `ret`, which is the last byte: a thread there has made its call.
+            let end = TEXT_VA + code.len() as u64 - 1;
+            assert_eq!(found(&code), [(TEXT_VA + 3, end)]);
+        }
+
+        // What only resembles it: the flag through another register, no test, something
+        // other than a move among the moves, no system call, no return behind it.
+        let musl = MUSL_CANCELLABLE;
+        let syscall = musl.len() - 3;
+        let mut other_register = musl.to_vec();
+        other_register[1] = 0x06; // mov (%rsi), %eax
+        let mut no_test = musl.to_vec();
+        no_test[2..4].copy_from_slice(&[0x89, 0xc0]); // mov %eax, %eax
+        let mut an_addition = musl.to_vec();
+        an_addition[7] = 0x01; // add %r11, %rbx
+        let mut no_syscall = musl.to_vec();
+        no_syscall[syscall..syscall + 2].copy_from_slice(&[0x66, 0x90]); // 2-byte nop
+        let mut no_return = musl.to_vec();
+        no_return[syscall + 2] = 0x90; // nop
+        // The flag is looked at and nothing is moved: a system call without arguments.
+        let no_moves = [&musl[..6], &musl[syscall..]].concat();
+        for (what, code) in [
+            ("the flag through another register", other_register),
+            ("no test", no_test),
+            ("an addition among the moves", an_addition),
+            ("no system call", no_syscall),
+            ("no return", no_return),
+            ("no moves", no_moves),
+        ] {
+            assert!(found(&code).is_empty(), "{what}");
+        }
     }
 
     #[test]

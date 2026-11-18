@@ -188,6 +188,20 @@ fn check_against_code(w: &Window, facts: &CodeFacts) -> Result<()> {
             w.describe()
         );
     }
+    if let Some(&(from, to)) = facts
+        .cancellable
+        .iter()
+        .find(|&&(from, to)| w.va < to && from < w.end())
+    {
+        bail!(
+            "{} reaches into the cancellable system call of the C library \
+             (0x{from:x}..0x{to:x}). The handler of the cancellation signal asks whether a \
+             thread is in that routine, and the part of it that would run in a trampoline \
+             is not: a thread that is cancelled there goes to sleep in its system call. \
+             Choose the function that calls the routine instead",
+            w.describe()
+        );
+    }
     if let Some(probe) = facts.probes.range(w.va + 1..w.end()).next() {
         tracing::warn!(
             "{} overwrites the tracing probe (SDT) at 0x{probe:x}. Do not trace that probe \
@@ -528,6 +542,21 @@ mod tests {
         // In front of the instruction that announces it, behind the sequence, and at the
         // abort handler itself.
         for target in [0x1004, 0x1020, 0x1028, 0x1034] {
+            reconcile(vec![], &[hook(target, 8)], None, Some(&f))
+                .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_window_that_reaches_into_the_cancellable_system_call_is_rejected() {
+        let starts: Vec<u64> = (0x1000..0x1040).step_by(4).collect();
+        let mut f = facts(&starts, &[0x1000]);
+        f.cancellable = vec![(0x1010, 0x1020)];
+        for target in [0x100c, 0x1010, 0x101c] {
+            let err = reconcile(vec![], &[hook(target, 8)], None, Some(&f)).unwrap_err();
+            assert!(err.to_string().contains("cancellable system call"), "{err}");
+        }
+        for target in [0x1008, 0x1020] {
             reconcile(vec![], &[hook(target, 8)], None, Some(&f))
                 .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
         }

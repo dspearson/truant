@@ -81,6 +81,9 @@ pub struct CodeFacts {
     /// What has to stay where it is because of a restartable sequence (see
     /// [`elf_targets::RestartableSequence::kept_as_they_are`]), as `[start, end)`.
     pub restartable: Vec<(u64, u64)>,
+    /// The cancellable system call of a C library in the text (see
+    /// [`x86_blocks::cancellable_syscalls`]), as `[start, end)`.
+    pub cancellable: Vec<(u64, u64)>,
     /// The tracing probes in the text (see [`elf_targets::tracing_probes`]).
     pub probes: BTreeSet<u64>,
 }
@@ -277,6 +280,20 @@ pub fn find_basic_blocks(
             restartable.len()
         );
     }
+    // So has the cancellable system call of a C library, for the handler of its
+    // cancellation signal: see `x86_blocks::cancellable_syscalls`.
+    let mut cancellable = elf_targets::cancellable_syscalls(&elf);
+    cancellable.retain(|&(start, end)| region.va <= start && end <= region.end());
+    cancellable.extend(x86_blocks::cancellable_syscalls(&swept.instructions));
+    cancellable.sort_unstable();
+    cancellable.dedup();
+    excluded.extend(cancellable.iter().copied());
+    if !cancellable.is_empty() {
+        tracing::info!(
+            "the cancellable system call of the C library is left as it is ({} place(s))",
+            cancellable.len()
+        );
+    }
 
     let allowed = match instrument_modules {
         Some(modules) => Some(Ranges::new(module_ranges(
@@ -332,6 +349,7 @@ pub fn find_basic_blocks(
             .iter()
             .flat_map(|s| s.kept_as_they_are())
             .collect(),
+        cancellable,
         probes,
     });
     Ok(result)
