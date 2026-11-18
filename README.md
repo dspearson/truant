@@ -733,10 +733,10 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `corpus_e2e` | 24 binary shapes x 7 hook types (~170 combos), multiple optimisation levels, rewrites of system binaries |
 | `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, hooks combined with coverage and persistent mode |
 | `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, and what is said about code that is not instrumented |
-| `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output, binaries without a `PT_NOTE`, rewriting an already rewritten binary, command-line behaviour |
-| `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++ |
+| `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE` or without a spare dynamic entry, rewriting an already rewritten binary, command-line behaviour |
+| `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |
-| `validate_e2e` | `--validate`: the time limit, and the shared-memory segment being removed after a normal exit, a crash and a timeout |
+| `validate_e2e` | `--validate`: the time limit, the shared-memory segment being removed after a normal exit, a crash and a timeout, and a program with a handler from a library |
 | `strip_e2e` | Rewritten programs and shared libraries after `strip` and `objcopy`: they run, and report the coverage they reported before |
 | `heap_san_inline_e2e` | The inline heap sanitiser of static binaries |
 | `pe_e2e` | PE32/PE64 structural validation, headers, entry points, hooks, heap/sidecar sanitiser, auto-strip, DLL .reloc |
@@ -747,7 +747,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
 | `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive sequences, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
-| `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
+| `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
 
 The suites that compile a program, rewrite it and run it do so on x86-64 and on AArch64 Linux.
