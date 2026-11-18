@@ -613,7 +613,10 @@ Linux kernel image with its EFI stub, a boot loader, a firmware driver): it runs
 operating system, the code that a rewrite adds calls Windows, and it is refused with that reason
 (`truant vmlinuz` used to report 8,109 instrumented blocks). A native image (a driver, subsystem
 1) is rewritten with a warning: on Windows it cannot import kernel32.dll, under Wine it runs in
-an ordinary process.
+an ordinary process. An ELF file can be a program for FreeBSD, NetBSD, OpenBSD or Solaris
+(packages ship native modules for every system): the code that a rewrite adds makes the system
+calls of Linux, so such a file is refused when its header or the interpreter it names says what
+it is for. A statically linked NetBSD or OpenBSD program says neither and is not recognised.
 
 ## Known limitations
 
@@ -839,6 +842,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `restartable_sequence_e2e` | A restartable sequence (`rseq(2)`) that waits for a signal is aborted by the kernel every time, before and after the rewrite; the sequence, the instruction that announces it and the signature of its abort handler are the bytes they were; a hook that would reach into them is refused |
 | `tracing_probe_e2e` | A tracing probe (SDT) is traced by hand, the breakpoint written over it as the kernel does for a tracer: the probe is hit as often after the rewrite as before, and is the NOP it was |
 | `cancellation_e2e` | A thread is cancelled at every instruction on its way into a system call (it single-steps itself, x86-64): the request is lost at none, in programs linked statically with glibc and with musl, with and without symbols; the routine that makes cancellable system calls is unchanged in the output |
+| `other_systems_e2e` | An ELF file that its header or its interpreter marks as a program for FreeBSD, NetBSD, OpenBSD, Solaris or no operating system is refused with the reason |
 | `text_relocations_e2e` | A library and a position-independent program whose code holds addresses that the loader fills in (`DT_TEXTREL`) work after the rewrite; a hook over such an instruction is refused |
 | `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |

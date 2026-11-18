@@ -184,6 +184,7 @@ impl ElfContext {
             );
         }
 
+        check_operating_system(&elf)?;
         check_segment_extents(&elf)?;
         check_single_entries(&elf)?;
         check_sections_match_segments(&elf)?;
@@ -838,6 +839,46 @@ fn check_segment_extents(elf: &Elf) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse an ELF file that is a program for another operating system than Linux.
+///
+/// FreeBSD, NetBSD, OpenBSD and Solaris use the same file format for the same processors,
+/// and such files lie about on Linux machines too (packages that ship a native module for
+/// every system, test programs). The code that a rewrite adds makes system calls with the
+/// numbers of Linux, which mean something else to another kernel: the output would do
+/// something arbitrary where the program used to attach its coverage map.
+///
+/// The header says what system a file is for when a toolchain cares to write it (FreeBSD
+/// always does); the toolchains of Linux write "none", or "GNU" for a file that uses one
+/// of the GNU extensions. NetBSD and OpenBSD write "none" as well, and a dynamically
+/// linked program of theirs is known by its interpreter.
+fn check_operating_system(elf: &Elf) -> Result<()> {
+    const EI_OSABI: usize = 7;
+    let system = match elf.header.e_ident[EI_OSABI] {
+        0 | 3 => match elf.interpreter {
+            Some("/libexec/ld-elf.so.1") => "FreeBSD",
+            Some("/usr/libexec/ld.elf_so") => "NetBSD",
+            Some("/usr/libexec/ld.so") => "OpenBSD",
+            _ => return Ok(()),
+        },
+        1 => "HP-UX",
+        2 => "NetBSD",
+        6 => "Solaris",
+        7 => "AIX",
+        8 => "IRIX",
+        9 => "FreeBSD",
+        10 => "Tru64",
+        12 => "OpenBSD",
+        13 => "OpenVMS",
+        255 => "a machine without an operating system",
+        _ => "another operating system",
+    };
+    anyhow::bail!(
+        "this ELF file is a program for {system}, not for Linux (its header or the \
+         interpreter it names says so). The code that a rewrite adds makes the system \
+         calls of Linux, which mean something else there"
+    )
 }
 
 /// Refuse a file that has two of a program header entry that a file has once.
