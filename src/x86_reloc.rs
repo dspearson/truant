@@ -186,7 +186,7 @@ fn relocate_with_trailing_call(
 
     // add [sp], orig_ret - .L: the pushed word becomes the original return address.
     let original_return = call.next_ip();
-    let delta = i32::try_from(original_return as i64 - label as i64)
+    let delta = crate::addr::rel32(label, original_return)
         .context("the original return address is more than 2 GiB from the trampoline")?;
     let (sp, add_code, word) = if bitness == 64 {
         (Register::RSP, Code::Add_rm64_imm32, 8u64)
@@ -368,6 +368,25 @@ mod tests {
         assert_eq!(instrs[0].mnemonic(), Mnemonic::Xor);
         assert!(is_push_next_ip(&instrs[1]));
         assert_eq!(instrs[3].op0_register(), Register::RBX);
+    }
+
+    /// The addresses come from the headers of the input. Code that claims to be in the
+    /// upper half of the address space is more than an `i64` away from a trampoline in
+    /// the lower half: the distance used to be subtracted without a check.
+    #[test]
+    fn a_call_at_the_other_end_of_the_address_space_is_an_error() {
+        const FAR: u64 = 0x8000_0000_0000_1000;
+        let mut bytes = vec![0xBF, 0x01, 0x00, 0x00, 0x00];
+        bytes.extend_from_slice(&call_rel32(FAR + 5, FAR + 0x200));
+        for (from, to) in [(FAR, NEW), (ORIG, FAR), (FAR, 0), (0, u64::MAX - 0x100)] {
+            let err = relocate_displaced(&bytes, from, to, 64, CallPolicy::Transform)
+                .expect_err("no displacement spans that");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("2 GiB") || msg.contains("cannot span"),
+                "{from:#x} -> {to:#x}: {msg}"
+            );
+        }
     }
 
     #[test]
