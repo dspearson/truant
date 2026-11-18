@@ -55,6 +55,10 @@ pub fn pe_machine_architecture(machine: u16) -> Result<CpuArchitecture> {
     }
 }
 
+/// The major version of the oldest Java class files (JDK 1.0). In a class file the version
+/// stands where a universal Mach-O file has the number of its architectures.
+const JAVA_CLASS_FIRST_VERSION: u32 = 45;
+
 /// Detect the binary format from the first 4 magic bytes.
 ///
 /// Returns `Ok(BinaryFormat::Elf)` for ELF binaries (`\x7fELF`).
@@ -89,6 +93,18 @@ pub fn detect_format(data: &[u8]) -> Result<BinaryFormat> {
     }
     // Fat (universal) binary: 0xCAFEBABE or 0xCAFEBABF (big-endian)
     if magic == b"\xca\xfe\xba\xbe" || magic == b"\xca\xfe\xba\xbf" {
+        // A Java class file begins with the same four bytes. Where a universal binary has
+        // the number of its architectures (a handful), a class file has its version, minor
+        // and major: 45 for the first Java and more for every one since.
+        let count = data
+            .get(4..8)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        if magic[3] == 0xbe && count.is_some_and(|count| count >= JAVA_CLASS_FIRST_VERSION) {
+            bail!(
+                "this is a Java class file (it begins with the same four bytes as a universal \
+                 Mach-O file): bytecode, not a binary that can be rewritten"
+            );
+        }
         return Ok(BinaryFormat::Fat);
     }
     // PE/COFF: MZ magic (0x4D5A), then the PE signature where e_lfanew says it is.
@@ -220,6 +236,28 @@ pub fn is_go_program(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--info` called a Java class file a universal Mach-O file.
+    #[test]
+    fn a_java_class_file_is_not_a_universal_binary() {
+        // Java 25 (major 69), Java 1.1 (minor 3, major 45), a class with preview features.
+        for version in [[0, 0, 0, 69], [0, 3, 0, 45], [0xff, 0xff, 0, 65]] {
+            let class = [&[0xca, 0xfe, 0xba, 0xbe][..], &version, &[0, 0x2e]].concat();
+            let err = detect_format(&class).expect_err("a class file is no binary");
+            assert!(err.to_string().contains("Java class file"), "{err}");
+        }
+        // Universal binaries: two architectures, and the 64-bit kind, which no class file
+        // can be taken for.
+        let fat = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2, 0, 0, 0, 7];
+        assert_eq!(detect_format(&fat).unwrap(), BinaryFormat::Fat);
+        let fat64 = [0xca, 0xfe, 0xba, 0xbf, 0, 0, 0, 69];
+        assert_eq!(detect_format(&fat64).unwrap(), BinaryFormat::Fat);
+        // Too short to say: left to the reader of universal binaries.
+        assert_eq!(
+            detect_format(&[0xca, 0xfe, 0xba, 0xbe]).unwrap(),
+            BinaryFormat::Fat
+        );
+    }
 
     #[test]
     fn test_detect_format_elf() {
