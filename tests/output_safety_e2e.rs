@@ -334,3 +334,135 @@ fn a_damaged_dynamic_section_is_refused_or_rewritten_into_an_image_that_parses()
         "{tried} tried, {patched} patched, {refused} refused"
     );
 }
+
+/// A loader never reads a section header, so a wrong one changes nothing about what a
+/// program does. The rewrite finds the code through the section headers: with a header
+/// for `.text` that gave another address or another file offset it patched the code for
+/// addresses it is not loaded at, and the rewritten program crashed where the program had
+/// run. A file whose section headers do not agree with its segments is refused.
+///
+/// Here the address, the file offset and the size in the header of every loaded section
+/// of a program and of a library are set to wrong values, one at a time. What is not
+/// refused has to behave as the program did.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_section_header_that_disagrees_with_the_segments_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    const WORK: &str = "int work(int n) {\n    int s = 0;\n    for (int i = 0; i < n; i++) {\n        switch (i % 5) {\n        case 0: s += i; break;\n        case 1: s -= 1; break;\n        case 2: s ^= i; break;\n        case 3: s += 7; break;\n        default: s *= 3; break;\n        }\n    }\n    return s;\n}\n";
+    let dir = test_dir();
+    let program = compile_bin_flags(
+        dir.path(),
+        "program",
+        &format!(
+            "#include <stdio.h>\n{WORK}int main(int argc, char **argv) {{ (void)argv; printf(\"%d\\n\", work(argc + 40)); return 0; }}\n"
+        ),
+        &["-O1", "-pie"],
+    );
+    let library = compile_so(dir.path(), "library", WORK);
+    let host = compile_bin_flags(
+        dir.path(),
+        "host",
+        "#include <dlfcn.h>\n#include <stdio.h>\nint main(int argc, char **argv) {\n    void *l = argc > 1 ? dlopen(argv[1], RTLD_NOW) : 0;\n    int (*work)(int) = l ? (int (*)(int))dlsym(l, \"work\") : 0;\n    if (!work) return 2;\n    printf(\"%d\\n\", work(41));\n    return 0;\n}\n",
+        &["-ldl"],
+    );
+    // What the file `image` does when it is run (a library: by the host that loads it).
+    let behaviour = |image: &[u8], is_library: bool| -> String {
+        let file = dir.path().join(if is_library { "run.so" } else { "run" });
+        let _ = std::fs::remove_file(&file);
+        std::fs::write(&file, image).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = if is_library {
+            let mut cmd = Command::new(&host);
+            cmd.arg(&file);
+            cmd
+        } else {
+            Command::new(&file)
+        };
+        cmd.env_clear();
+        run_command_with_limit(cmd, Duration::from_secs(10)).describe()
+    };
+    let u64_at =
+        |image: &[u8], at: usize| u64::from_le_bytes(image[at..at + 8].try_into().unwrap());
+
+    let (mut same, mut refused) = (0usize, 0usize);
+    let mut different: Vec<String> = Vec::new();
+    let mut text_was_refused = false;
+    for (file, is_library) in [(&program, false), (&library, true)] {
+        let good = std::fs::read(file).unwrap();
+        let expected = behaviour(&good, is_library);
+        let rewritten = truant::rewrite_bytes(good.clone(), &coverage_config(file, file))
+            .expect("the file as it is can be rewritten");
+        assert_eq!(behaviour(&rewritten.data, is_library), expected);
+
+        let elf = goblin::elf::Elf::parse(&good).unwrap();
+        let table = elf.header.e_shoff as usize;
+        for (index, section) in elf.section_headers.iter().enumerate() {
+            let loaded = section.sh_flags & u64::from(goblin::elf::section_header::SHF_ALLOC) != 0;
+            if !loaded || section.sh_type == goblin::elf::section_header::SHT_NOBITS {
+                continue;
+            }
+            let name = elf.shdr_strtab.get_at(section.sh_name).unwrap_or("?");
+            // sh_addr is at 16, sh_offset at 24, sh_size at 32.
+            for (what, field) in [("sh_addr", 16), ("sh_offset", 24), ("sh_size", 32)] {
+                let at = table + index * 64 + field;
+                let was = u64_at(&good, at);
+                for value in [
+                    was.wrapping_add(8),
+                    was.wrapping_sub(8),
+                    was.wrapping_add(0x1000),
+                    was.wrapping_sub(0x1000),
+                    was / 2,
+                    was ^ (1 << 63),
+                ] {
+                    if value == was {
+                        continue;
+                    }
+                    let mut data = good.clone();
+                    data[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                    match truant::rewrite_bytes(data, &coverage_config(file, file)) {
+                        Err(e) => {
+                            refused += 1;
+                            if name == ".text" && what != "sh_size" {
+                                let msg = format!("{e:#}");
+                                assert!(
+                                    msg.contains("section header") && msg.contains("(.text)"),
+                                    "{msg}"
+                                );
+                                text_was_refused = true;
+                            }
+                        }
+                        Ok(image) => {
+                            let got = behaviour(&image.data, is_library);
+                            if got == expected {
+                                same += 1;
+                            } else {
+                                different.push(format!(
+                                    "{}: {what} of {name} = {value:#x} (was {was:#x}): {got}",
+                                    file.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        different.is_empty(),
+        "rewritten files that do not behave as the program did: {different:#?}"
+    );
+    assert!(text_was_refused, "a wrong place for .text is refused");
+    assert!(
+        same > 50 && refused > 300,
+        "{same} behave the same, {refused} refused"
+    );
+}

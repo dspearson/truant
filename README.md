@@ -361,6 +361,13 @@ Things to know:
 - Run truant on the original binary with every option you want at once. The output of a rewrite
   cannot be rewritten again (the second analysis does not see the code reached from the first one's
   trampolines), and truant refuses it with an error.
+- An ELF file is found its way around through its section headers (where the code is, the
+  tables, the names), while a loader goes by the program headers alone. A file whose section
+  headers do not agree with its program headers is refused: every section that is loaded and has
+  contents in the file has to lie in a loadable segment, at the file offset the segment gives its
+  address. (Such a file runs, and with a wrong address for `.text` its rewritten copy did not.) No
+  file of the 11,114 programs and libraries of the system this was tried on is refused for it; a
+  file without section headers has always been refused, because its code cannot be found.
 - An ELF without a spare program header entry has its program header table moved into the new
   segment. Such a binary needs Linux 5.18 or later to run (earlier kernels pass the loader a wrong
   address for the table); truant warns when it does this.

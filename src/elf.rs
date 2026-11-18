@@ -182,6 +182,7 @@ impl ElfContext {
         }
 
         check_segment_extents(&elf)?;
+        check_sections_match_segments(&elf)?;
 
         // Find .text section
         let text = find_text_section(&elf).context("no .text section found")?;
@@ -733,6 +734,47 @@ fn check_segment_extents(elf: &Elf) -> Result<()> {
                 ph.p_vaddr,
                 ph.p_filesz,
                 ph.p_memsz
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a file whose section headers do not describe what a loader loads.
+///
+/// A loader goes by the program headers and never reads a section header. The rewrite
+/// finds the code, the tables and the names through the section headers. A header that
+/// puts its section at another address or file offset than the segments do (a damaged
+/// file, or one made to mislead tools) makes it patch bytes for other addresses than the
+/// ones they are loaded at: the program ran, and its rewritten file did not.
+///
+/// So every section that is loaded and has its contents in the file has to lie in one
+/// loadable segment, at the file offset that the segment gives its address.
+fn check_sections_match_segments(elf: &Elf) -> Result<()> {
+    for (i, sh) in elf.section_headers.iter().enumerate() {
+        let loaded = sh.sh_flags & u64::from(section_header::SHF_ALLOC) != 0;
+        if !loaded || sh.sh_type == section_header::SHT_NOBITS || sh.sh_size == 0 {
+            continue;
+        }
+        // (The sums of a segment cannot overflow: `check_segment_extents`.)
+        let agrees = sh.sh_addr.checked_add(sh.sh_size).is_some_and(|end| {
+            elf.program_headers.iter().any(|ph| {
+                ph.p_type == program_header::PT_LOAD
+                    && sh.sh_addr >= ph.p_vaddr
+                    && end <= ph.p_vaddr + ph.p_filesz
+                    && sh.sh_offset == ph.p_offset + (sh.sh_addr - ph.p_vaddr)
+            })
+        });
+        if !agrees {
+            let name = elf.shdr_strtab.get_at(sh.sh_name).unwrap_or("?");
+            bail!(
+                "section header {i} ({name}) puts its section at address 0x{:x}, file offset \
+                 0x{:x} (0x{:x} bytes), but no loadable segment has those bytes of the file at \
+                 that address. A loader goes by the segments; the rewrite finds code and \
+                 tables through the section headers, and cannot go by these",
+                sh.sh_addr,
+                sh.sh_offset,
+                sh.sh_size
             );
         }
     }

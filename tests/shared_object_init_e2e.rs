@@ -164,10 +164,12 @@ fn edges_and_stderr(host: &Path, library: &Path) -> (usize, String) {
 }
 
 /// The section header of the dynamic section points somewhere else than the program
-/// header does (here: at nothing, behind the end of the file's contents). A loader goes by
-/// the program header, and the library loads. The rewrite went by the section header:
-/// the address of the init code was written to where that pointed, the entry the loader
-/// reads was left as it was, and the library recorded nothing.
+/// header does (here: at nothing, behind the end of the file's contents, and without the
+/// flag of a section that is loaded: a header that claims to be loaded and is not where
+/// the segments are gets the whole file refused). A loader goes by the program header,
+/// and the library loads. The rewrite went by the section header: the address of the
+/// init code was written to where that pointed, the entry the loader reads was left as it
+/// was, and the library recorded nothing.
 #[test]
 fn the_init_code_is_entered_in_the_dynamic_section_the_loader_reads() {
     if !require_tools(&["gcc"]) {
@@ -188,7 +190,8 @@ fn the_init_code_is_entered_in_the_dynamic_section_the_loader_reads() {
     let elsewhere = image.len();
     const NOTHING: [u8; 512] = [0; 512];
     image.extend_from_slice(&NOTHING);
-    // sh_offset is at 24, sh_size at 32.
+    // sh_flags is at 8, sh_offset at 24, sh_size at 32.
+    image[header + 8..header + 16].copy_from_slice(&0u64.to_le_bytes());
     image[header + 24..header + 32].copy_from_slice(&(elsewhere as u64).to_le_bytes());
     image[header + 32..header + 40].copy_from_slice(&(NOTHING.len() as u64).to_le_bytes());
     let odd = dir.path().join("libodd.so");
