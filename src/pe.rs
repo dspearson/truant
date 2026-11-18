@@ -402,6 +402,23 @@ impl PeContext {
         )?;
         let is_64bit = opt_header.standard_fields.magic == PE32PLUS_MAGIC;
 
+        // A .NET assembly is a PE file whose methods are bytecode: the runtime compiles
+        // them while the program runs, and the file holds no machine code (or, when it was
+        // compiled ahead of time or mixed with native code, machine code that the runtime
+        // has its own tables for). Its code section holds the bytecode and the metadata.
+        // Read as x86 code it yields "blocks", and patching them destroys the assembly.
+        if opt_header
+            .data_directories
+            .get_clr_runtime_header()
+            .is_some()
+        {
+            anyhow::bail!(
+                "this is a .NET assembly (the file has a CLR header). Its methods are \
+                 bytecode that the .NET runtime compiles while the program runs: the file \
+                 holds no machine code that could be instrumented or hooked"
+            );
+        }
+
         let is_dll = pe.header.coff_header.characteristics & IMAGE_FILE_DLL != 0;
 
         // The headers are inside the file (the parse above read them), and the file is

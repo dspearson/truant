@@ -163,6 +163,23 @@ fn a_flat_image_cannot_get_a_section_that_is_not_at_its_file_offset() {
 
 // -- Machine types and bases --------------------------------------------------------------
 
+/// A .NET assembly is a PE file for x86 by its header, and its code section holds bytecode
+/// and metadata. The rewrite read them as x86 code, found "blocks" and patched them; the
+/// result was only stopped, by luck, because a patch had gone through the import table
+/// (`failed to parse PE binary ... This may indicate a packed binary`). The fixture is a
+/// program compiled by the C# compiler (`tests/fixtures/managed_hello.cs`).
+#[test]
+fn a_dotnet_assembly_is_refused_with_the_reason() {
+    let dir = common::test_dir();
+    let input = dir.path().join("managed_hello.dll");
+    std::fs::copy(common::fixture("managed_hello.dll"), &input).unwrap();
+    let msg = rewrite_error(&input, &dir.path().join("out.dll"));
+    assert!(
+        msg.contains(".NET assembly") && msg.contains("bytecode"),
+        "unhelpful error: {msg}"
+    );
+}
+
 #[test]
 fn arm_and_arm64_images_are_refused() {
     for (machine, name) in [(0xAA64u16, "ARM64"), (0x01C0, "ARM"), (0x01C4, "Thumb-2")] {
