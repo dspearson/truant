@@ -429,3 +429,62 @@ fn a_jump_table_in_the_text_of_an_arm64_file_is_never_patched() {
     assert_ne!(word(&out, 7), NOP, "_next");
     assert_eq!(result.blocks_instrumented, 2);
 }
+
+/// The table of trampolines of libffi in an arm64 file: a page of them, every one the same
+/// four instructions, which libffi maps again at other addresses for its closures (with
+/// `vm_remap`). A branch to the added code would go somewhere else in the second mapping,
+/// so the page is left as it is. `trampoline_table_e2e` tells the whole story and runs a
+/// program with such a table on Linux.
+#[cfg(feature = "aarch64")]
+#[test]
+fn the_trampoline_table_of_libffi_in_an_arm64_file_is_left_as_it_is() {
+    const NOP: u32 = 0xD503_201F;
+    const RET: u32 = 0xD65F_03C0;
+    // adr x16, . - 16384; ldp x17, x16, [x16]; br x16; nop
+    const TRAMPOLINE: [u32; 4] = [0x10FE_0010, 0xA940_4211, 0xD61F_0200, NOP];
+    const TABLE_WORDS: usize = 0x4000 / 4;
+
+    // _main: nop; nop; ret; padding up to the next page        the table        _next
+    let t = MachoBuilder::exe_arm64().text_bytes(&[]).text_va();
+    let before_table = ((0x1000 - t % 0x1000) % 0x1000) as usize / 4;
+    let before_table = if before_table < 3 {
+        before_table + 0x400
+    } else {
+        before_table
+    };
+    let mut words = vec![NOP, NOP, RET];
+    words.resize(before_table, NOP);
+    words.extend(TRAMPOLINE.iter().cycle().take(TABLE_WORDS));
+    words.extend([NOP, NOP, RET]);
+    let text: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let b = MachoBuilder::exe_arm64().text_bytes(&text);
+    assert_eq!(b.text_va(), t, "the text moved with its length");
+    let table = t + 4 * before_table as u64;
+    let next = table + 0x4000;
+    let built = b
+        .symbol("_main", t)
+        .symbol("_ffi_closure_trampoline_table_page", table)
+        .symbol("_next", next)
+        .build();
+
+    let dir = test_dir();
+    let (input, output) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::write(&input, &built.bytes).unwrap();
+    rewrite(&coverage_config(&input, &output)).expect("rewrite");
+    let out = std::fs::read(&output).unwrap();
+    let text_off = built.text_off;
+    let word = |bytes: &[u8], i: usize| {
+        u32::from_le_bytes(
+            bytes[text_off + 4 * i..text_off + 4 * i + 4]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    let changed = (before_table..before_table + TABLE_WORDS)
+        .filter(|&i| word(&out, i) != word(&built.bytes, i))
+        .count();
+    assert_eq!(changed, 0, "words of the table were overwritten");
+    // The functions on both sides are instrumented.
+    assert_ne!(word(&out, 0), NOP, "_main");
+    assert_ne!(word(&out, before_table + TABLE_WORDS), NOP, "_next");
+}

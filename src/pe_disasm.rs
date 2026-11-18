@@ -534,6 +534,7 @@ pub fn find_basic_blocks_pe(
         restartable: Vec::new(),
         cancellable: Vec::new(),
         relocated: Vec::new(),
+        replicated: Vec::new(),
         probes: BTreeSet::new(),
     });
     Ok(result)

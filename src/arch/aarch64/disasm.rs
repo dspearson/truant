@@ -142,6 +142,20 @@ fn is_exclusive_access(word: u32) -> bool {
     word & 0x3F80_0000 == 0x0800_0000
 }
 
+/// A jump through a register: `br`, and its forms that authenticate the address first
+/// (`braaz`, `brabz`, `braa`, `brab`).
+fn is_indirect_jump(word: u32) -> bool {
+    word & 0xFFFF_FC1F == 0xD61F_0000
+        || word & 0xFFFF_F81F == 0xD61F_081F
+        || word & 0xFFFF_F800 == 0xD71F_0800
+}
+
+/// An instruction that takes or reads an address at a distance from itself: `adr`,
+/// `adrp`, and a load of a literal.
+fn is_pc_relative(word: u32) -> bool {
+    word & 0x1F00_0000 == 0x1000_0000 || literal_load_class(word).is_some()
+}
+
 /// LDXR, LDXRB, LDXRH, LDXP, LDAXR, LDAXRB, LDAXRH, LDAXP.
 fn is_load_exclusive(word: u32) -> bool {
     is_exclusive_access(word) && word & 0x0040_0000 != 0
@@ -616,6 +630,28 @@ impl Disassembler for AArch64Disassembler {
         // The cancellable system call of a C library stays where it is too, for the
         // handler of its cancellation signal.
         exclusive.extend(cancellable.iter().copied());
+        let word_at = |va: u64| -> Option<u32> {
+            let off = usize::try_from(va.checked_sub(text_va)?).ok()?;
+            let bytes = text_bytes.get(off..off.checked_add(4)?)?;
+            Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        };
+        // A table of trampolines that the program maps again at other addresses has to
+        // work wherever it lies (see `replicated`): a branch to the added code would go
+        // somewhere else in the second mapping. A page that one piece of code fills is
+        // such a table when the piece takes an address at a distance from itself and
+        // leaves through a register; padding, and a page of functions that are all alike,
+        // do not.
+        let trampoline_pages: Vec<(u64, u64)> =
+            crate::replicated::repeated_pages(text_bytes, text_va)
+                .into_iter()
+                .map(|page| (page, page.saturating_add(crate::replicated::PAGE as u64)))
+                .filter(|&(page, end)| {
+                    let words = || (page..end).step_by(4).filter_map(word_at);
+                    words().any(is_indirect_jump) && words().any(is_pc_relative)
+                })
+                .collect();
+        crate::disasm::report_trampoline_pages(&trampoline_pages);
+        exclusive.extend(trampoline_pages.iter().copied());
         // And a word that the loader puts an address into is no place for a patch.
         exclusive.extend(relocated.iter().map(|&(from, to)| (from & !3, to)));
         let exclusive = Ranges::new(exclusive);
@@ -630,11 +666,6 @@ impl Disassembler for AArch64Disassembler {
         // patched there, nor anywhere in a function that contains such words. (Zero
         // padding between functions is not in any function.)
         let judge_by_words = is_elf && !have_mapping;
-        let word_at = |va: u64| -> Option<u32> {
-            let off = usize::try_from(va.checked_sub(text_va)?).ok()?;
-            let bytes = text_bytes.get(off..off.checked_add(4)?)?;
-            Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-        };
         // Where the functions of such a file are, as far as the file says: its function
         // symbols, and its unwind tables, which a stripped file keeps.
         let named_functions = if judge_by_words {
@@ -1141,6 +1172,49 @@ mod tests {
         }
         for w in others {
             assert!(!is_load_exclusive(w) && !is_store_exclusive(w), "{w:#010x}");
+        }
+    }
+
+    #[test]
+    fn what_makes_a_trampoline_of_a_repeated_piece_is_read_from_the_word() {
+        // Assembled with llvm-mc.
+        let jumps = [
+            0xD61F_0200u32, // br x16
+            0xD61F_0220,    // br x17
+            0xD61F_0A1F,    // braaz x16
+            0xD61F_0E1F,    // brabz x16
+            0xD71F_0A11,    // braa x16, x17
+            0xD71F_0E11,    // brab x16, x17
+        ];
+        let pc_relative = [
+            0x1001_FFD1u32, // adr x17, . + 16376
+            0x10FE_0010,    // adr x16, . - 16384
+            0x9000_0009,    // adrp x9, .
+            0x5800_0040,    // ldr x0, . + 8
+            0x1800_0040,    // ldr w0, . + 8
+            0x9800_0040,    // ldrsw x0, . + 8
+            0x5C00_0040,    // ldr d0, . + 8
+        ];
+        let others = [
+            0xD63F_0200u32, // blr x16
+            0xD63F_0A1F,    // blraaz x16
+            0xD65F_03C0,    // ret
+            0xD65F_0BFF,    // retaa
+            0x1400_0002,    // b . + 8
+            0xF940_0231,    // ldr x17, [x17]
+            0xA940_4211,    // ldp x17, x16, [x16]
+            0x9100_0400,    // add x0, x0, #1
+            0xD503_201F,    // nop
+            0x0000_0000,    // udf #0
+        ];
+        for w in jumps {
+            assert!(is_indirect_jump(w) && !is_pc_relative(w), "{w:#010x}");
+        }
+        for w in pc_relative {
+            assert!(is_pc_relative(w) && !is_indirect_jump(w), "{w:#010x}");
+        }
+        for w in others {
+            assert!(!is_indirect_jump(w) && !is_pc_relative(w), "{w:#010x}");
         }
     }
 

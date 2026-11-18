@@ -87,6 +87,9 @@ pub struct CodeFacts {
     /// The places in the text that the loader writes to (see
     /// [`elf_targets::relocated_by_the_loader`]), as `[start, end)`.
     pub relocated: Vec<(u64, u64)>,
+    /// The pages of the text that are a table of trampolines which the program maps again
+    /// at other addresses (see [`x86_blocks::trampoline_pages`]), as `[start, end)`.
+    pub replicated: Vec<(u64, u64)>,
     /// The tracing probes in the text (see [`elf_targets::tracing_probes`]).
     pub probes: BTreeSet<u64>,
 }
@@ -316,6 +319,11 @@ pub fn find_basic_blocks(
             cancellable.len()
         );
     }
+    // A table of trampolines that the program maps again at other addresses has to work
+    // wherever it lies: see `replicated`.
+    let replicated = x86_blocks::trampoline_pages(code, region.va, &swept.instructions);
+    excluded.extend(replicated.iter().copied());
+    report_trampoline_pages(&replicated);
 
     let allowed = match instrument_modules {
         Some(modules) => Some(Ranges::new(module_ranges(
@@ -373,9 +381,22 @@ pub fn find_basic_blocks(
             .collect(),
         cancellable,
         relocated,
+        replicated,
         probes,
     });
     Ok(result)
+}
+
+/// Say that pages of the code are left alone because they are a table of trampolines.
+pub(crate) fn report_trampoline_pages(pages: &[(u64, u64)]) {
+    if let Some(&(first, _)) = pages.first() {
+        tracing::info!(
+            "{} page(s) of the code, from 0x{first:x}, are a table of trampolines (one piece \
+             of code, repeated) and are left as they are: a program maps such a page again \
+             at other addresses, as libffi does for its closures",
+            pages.len()
+        );
+    }
 }
 
 /// Say what code of the file is not instrumented because it is not in the text: a warning

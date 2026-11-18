@@ -215,6 +215,19 @@ fn check_against_code(w: &Window, facts: &CodeFacts) -> Result<()> {
             w.describe()
         );
     }
+    if let Some(&(from, to)) = facts
+        .replicated
+        .iter()
+        .find(|&&(from, to)| w.va < to && from < w.end())
+    {
+        bail!(
+            "{} reaches into a table of trampolines (0x{from:x}..0x{to:x}: one piece of code, \
+             repeated for a whole page). A program maps such a page again at other addresses, \
+             as libffi does for its closures, and a patch in it would lead somewhere else \
+             there. Choose the function that the trampolines go to instead",
+            w.describe()
+        );
+    }
     if let Some(probe) = facts.probes.range(w.va + 1..w.end()).next() {
         tracing::warn!(
             "{} overwrites the tracing probe (SDT) at 0x{probe:x}. Do not trace that probe \
@@ -586,6 +599,25 @@ mod tests {
             assert!(err.to_string().contains("text relocation"), "{err}");
         }
         for target in [0x1008, 0x101c] {
+            reconcile(vec![], &[hook(target, 8)], None, Some(&f))
+                .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_window_that_reaches_into_a_table_of_trampolines_is_rejected() {
+        let starts: Vec<u64> = (0x1ff0..0x3010).step_by(4).collect();
+        let mut f = facts(&starts, &[0x1ff0]);
+        f.text_end = 0x4000;
+        f.replicated = vec![(0x2000, 0x3000)];
+        for target in [0x1ffc, 0x2000, 0x2800, 0x2ffc] {
+            let err = reconcile(vec![], &[hook(target, 8)], None, Some(&f)).unwrap_err();
+            assert!(err.to_string().contains("table of trampolines"), "{err}");
+            let persistent = Some(PersistentWindow { va: target, len: 8 });
+            let err = reconcile(vec![], &[], persistent, Some(&f)).unwrap_err();
+            assert!(err.to_string().contains("table of trampolines"), "{err}");
+        }
+        for target in [0x1ff8, 0x3000] {
             reconcile(vec![], &[hook(target, 8)], None, Some(&f))
                 .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
         }

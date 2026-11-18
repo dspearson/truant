@@ -215,6 +215,33 @@ pub fn signal_return_trampolines(instructions: &[Instruction]) -> Vec<(u64, u64)
         .collect()
 }
 
+/// The pages of `code` (at `text_va`, decoded to `instructions` in ascending order) that
+/// are a table of trampolines which the program maps again at other addresses, as
+/// `[start, end)` ranges: see [`crate::replicated`].
+///
+/// A page that one piece of code fills is such a table when the piece reads something at
+/// a distance from itself and leaves through a register or through memory. That is what
+/// a trampoline does which is the same as its neighbours byte for byte and yet goes to a
+/// place of its own. Padding fills pages too, and so do functions that the compiler made
+/// a hundred times alike (a page of `ret`, or of one and the same forwarding function):
+/// those work on what they are given, not on where they stand.
+pub fn trampoline_pages(
+    code: &[u8],
+    text_va: u64,
+    instructions: &[Instruction],
+) -> Vec<(u64, u64)> {
+    crate::replicated::repeated_pages(code, text_va)
+        .into_iter()
+        .map(|page| (page, page.saturating_add(crate::replicated::PAGE as u64)))
+        .filter(|&(start, end)| {
+            let first = instructions.partition_point(|i| i.ip() < start);
+            let page = || instructions[first..].iter().take_while(|i| i.ip() < end);
+            page().any(|i| i.flow_control() == FlowControl::IndirectBranch)
+                && page().any(|i| i.is_ip_rel_memory_operand())
+        })
+        .collect()
+}
+
 /// Decode `code` (mapped at `text_va`) and collect leaders.
 ///
 /// `seeds` are addresses known to be entered from elsewhere. Those inside the text
@@ -1216,6 +1243,72 @@ mod tests {
             ("no moves", no_moves),
         ] {
             assert!(found(&code).is_empty(), "{what}");
+        }
+    }
+
+    /// A trampoline of libffi: 34 bytes of code, padded to 40. It reads its data and the
+    /// address of its code 4096 bytes behind itself and leaves through `%r10`.
+    const LIBFFI_TRAMPOLINE: &[u8] = &[
+        0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x83, 0xec, 0x10, 0x4c, 0x89, 0x14, 0x24, 0x4c, 0x8b, 0x15,
+        0xed, 0x0f, 0x00, 0x00, 0x4c, 0x89, 0x54, 0x24, 0x08, 0x4c, 0x8b, 0x15, 0xe9, 0x0f, 0x00,
+        0x00, 0x41, 0xff, 0xe2, 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00,
+    ];
+    /// A function that passes its call on, as a compiler writes it many times alike (a
+    /// Java runtime has pages of it): `endbr64; mov 0x38(%rdi), %rax; xor %esi, %esi;
+    /// mov (%rax), %rdi; mov (%rdi), %rax; mov 0x10(%rax), %rax; jmp *%rax`, padded to 32.
+    const FORWARDER: &[u8] = &[
+        0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x8b, 0x47, 0x38, 0x31, 0xf6, 0x48, 0x8b, 0x38, 0x48, 0x8b,
+        0x07, 0x48, 0x8b, 0x40, 0x10, 0xff, 0xe0, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+
+    #[test]
+    fn a_page_of_trampolines_is_told_from_other_pages_of_one_piece() {
+        const VA: u64 = 0x40_0000;
+        const PAGE: usize = 4096;
+        let page = |piece: &[u8]| -> Vec<u8> {
+            // Whole pieces, and padding where the next would not fit in.
+            let mut page = piece.repeat(PAGE / piece.len());
+            page.resize(PAGE, 0x90);
+            page
+        };
+        let found = |code: &[u8]| {
+            trampoline_pages(code, VA, &sweep(code, VA, 64, &no_seeds()).instructions)
+        };
+        // Other code: `mov $n, %eax; ret`, no two alike.
+        let other: Vec<u8> = (0..PAGE as u32 / 8)
+            .flat_map(|n| {
+                let mut function = vec![0xb8];
+                function.extend(n.to_le_bytes());
+                function.extend([0xc3, 0x66, 0x90]);
+                function
+            })
+            .collect();
+
+        // The table of libffi, as it lies in the library.
+        let code = [&other[..], &page(LIBFFI_TRAMPOLINE), &other].concat();
+        assert_eq!(found(&code), [(VA + 0x1000, VA + 0x2000)]);
+
+        for (what, piece) in [
+            // It leaves through a register, but works on its argument.
+            ("functions that pass their call on", FORWARDER),
+            // `endbr64; ret`, padded to 16: what a function is that does nothing.
+            (
+                "empty functions",
+                &[
+                    0xf3, 0x0f, 0x1e, 0xfa, 0xc3, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00,
+                    0x00, 0x00, 0x00,
+                ],
+            ),
+            // `mov 0x1000(%rip), %rax; ret`: it reads at a distance and returns.
+            (
+                "functions that read a variable",
+                &[0x48, 0x8b, 0x05, 0x00, 0x10, 0x00, 0x00, 0xc3],
+            ),
+            ("padding", &[0x0f, 0x1f, 0x40, 0x00]),
+        ] {
+            let code = [&other[..], &page(piece), &other].concat();
+            assert!(found(&code).is_empty(), "a page of {what}");
         }
     }
 

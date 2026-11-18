@@ -373,6 +373,7 @@ pub fn find_basic_blocks_macho(
         restartable: Vec::new(),
         cancellable: Vec::new(),
         relocated: Vec::new(),
+        replicated: Vec::new(),
         probes: BTreeSet::new(),
     });
     Ok(result)

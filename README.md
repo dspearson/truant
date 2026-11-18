@@ -451,6 +451,27 @@ Things to know:
   the 11,864 dynamically linked ELF files of the system this was tried on has a relocation in
   its code. On AArch64 the relocated words are literal pools; they are kept out of patches by
   the same rule, which was not run there.
+- A table of trampolines that a program maps again at other addresses is left as it is.
+  libffi, through which Python's `ctypes`, GObject and many language runtimes are called
+  back, has the trampolines of its closures ready in its file: a page of them, every one the
+  same few instructions, each reading where it goes to at a fixed distance from itself. When
+  the trampolines of a page are used up, libffi maps that page of its file once more at
+  another address. A patch in such a page is a branch to the added code, relative to where
+  the branch stands, and in the second mapping it leads somewhere else. In the libffi of
+  Debian for AArch64, 511 of the 512 trampolines began with such a branch after a rewrite:
+  the first callback through a closure would have crashed (seen by decoding; not run on
+  hardware). The libffi for x86-64 escaped it, because its trampolines begin with an
+  instruction of four bytes; a table whose trampolines begin with a longer one did not (the
+  test program died of a bus error). The table is known by its shape: a whole page that one
+  piece of code fills by being repeated, where the piece reads at a distance from itself and
+  leaves through a register or through memory. Nine of the 11,143 ELF files of the system
+  this was tried on have such a page: libffi, Chromium and its driver, and six copies of
+  libvips, which all carry libffi inside. Nothing else was taken for one: a Java runtime has
+  pages of one and the same forwarding function, which are instrumented as before. The rule
+  holds for ELF files and for arm64 Mach-O files, where libffi does the same with `vm_remap`.
+  A hook or a persistent address whose patch would reach into the table is refused on x86-64.
+  A single piece of code that a program copies to another place at run time has no such
+  shape and is not recognised.
 - Tracing probes (SDT, USDT) stay usable. A probe is a NOP in the code and a note in
   `.note.stapsdt` that says where it is; `perf`, bpftrace and SystemTap put a breakpoint over
   the NOP while the program is traced. No coverage patch reaches over a probe: on x86-64 a
@@ -846,6 +867,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `cancellation_e2e` | A thread is cancelled at every instruction on its way into a system call (it single-steps itself, x86-64): the request is lost at none, in programs linked statically with glibc and with musl, with and without symbols; the routine that makes cancellable system calls is unchanged in the output |
 | `other_systems_e2e` | An ELF file that its header or its interpreter marks as a program for FreeBSD, NetBSD, OpenBSD, Solaris or no operating system is refused with the reason |
 | `text_relocations_e2e` | A library and a position-independent program whose code holds addresses that the loader fills in (`DT_TEXTREL`) work after the rewrite; a hook over such an instruction is refused |
+| `trampoline_table_e2e` | A program that maps a page of trampolines from its own file at other addresses, as libffi does for its closures, and calls through every one of them: the same result after the rewrite, with symbols and stripped, and the table is the bytes it was; a hook that would reach into the table is refused |
 | `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |
@@ -859,7 +881,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads), symbol resolution, vector state, the C header |
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
-| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
+| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
 | `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
 

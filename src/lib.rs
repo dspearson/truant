@@ -32,6 +32,7 @@ pub mod plan;
 #[cfg(feature = "coverage")]
 pub mod preload;
 mod ranges;
+mod replicated;
 #[cfg(feature = "coverage")]
 pub mod sidecar_preload;
 pub mod traits;
