@@ -615,6 +615,14 @@ What is known not to work, or has not been run where it would have to run:
   libz, liblzma and libbz2 ran underneath their programs; AFL++ accepted the output and saw
   stable coverage. Not run: kernels with 16 or 64 KiB pages, a processor with GCS, and the AFL++
   campaign that looks for a planted crash.
+- **A backtrace that starts in the added code of an ELF file ends there.** The trampolines
+  have no unwind information. A crash at an instruction that was displaced into one (one of
+  the first instructions of a block) happens at an address in the added segment, and what
+  walks the stack with the unwind tables from there finds no callers: a handler that calls
+  `backtrace()` named `store`, `middle`, `outer` and `main` for a null pointer in the original
+  program, and none of them after the rewrite. The same goes for a sample that a profiler takes
+  there. Exceptions and panics are not affected: they start at a call, and calls return into
+  the original code. Look at a crash with the original program and the same input.
 - **Hooks in Go programs are not reliable**, and the coverage map of a Go program is noisy: see
   [Go programs](#go-programs).
 - **Data in the text of a file that names few functions** (no unwind tables, no symbols) can be
