@@ -179,3 +179,52 @@ fn a_go_program_for_windows_recovers_from_a_nil_pointer_as_before() {
         );
     }
 }
+
+/// A Go program for macOS. The Go linker keeps the debug information in a segment that is
+/// not mapped: `__DWARF` has contents in the file and no size in memory. A check that was
+/// meant for damaged files (a segment cannot have more in the file than in memory) refused
+/// every Go program that was built the plain way. Nothing here runs a Mach-O file: the
+/// program is rewritten, and what comes out is read again.
+#[test]
+fn a_go_program_for_macos_is_rewritten() {
+    if !require_go() {
+        return;
+    }
+    for arch in ["arm64", "amd64"] {
+        let dir = test_dir();
+        let original = compile_go(dir.path(), "go_nil", NIL_SRC, Some(("darwin", arch)), &[]);
+        let data = std::fs::read(&original).unwrap();
+        let before = truant::macho::MachOContext::parse(&data)
+            .unwrap_or_else(|e| panic!("{arch}: the program is not read: {e:#}"));
+        let unmapped: Vec<_> = before
+            .segments
+            .iter()
+            .filter(|seg| seg.vmsize == 0 && seg.filesize > 0)
+            .collect();
+        assert!(
+            !unmapped.is_empty(),
+            "{arch}: this Go toolchain no longer builds a segment that is not mapped"
+        );
+
+        let rewritten = dir.path().join("go_nil.cov");
+        let result = truant::rewrite(&coverage_config(&original, &rewritten))
+            .unwrap_or_else(|e| panic!("{arch}: the program is not rewritten: {e:#}"));
+        assert!(result.blocks_instrumented > 5000, "{arch}: {result:?}");
+        let output = std::fs::read(&rewritten).unwrap();
+        let after = truant::macho::MachOContext::parse(&output)
+            .unwrap_or_else(|e| panic!("{arch}: the rewritten program is not read: {e:#}"));
+        // What is not mapped is where it was, and as it was.
+        for seg in unmapped {
+            let range = seg.fileoff as usize..(seg.fileoff + seg.filesize) as usize;
+            assert!(
+                after
+                    .segments
+                    .iter()
+                    .any(|s| s.fileoff == seg.fileoff && s.filesize == seg.filesize),
+                "{arch}: the segment at file offset {:#x} is still described",
+                seg.fileoff
+            );
+            assert!(output[range.clone()] == data[range], "{arch}: its contents");
+        }
+    }
+}

@@ -443,7 +443,8 @@ into every file, and gets two things a C program does not need:
 What was run: programs with goroutines, forced garbage collection, growing stacks and recovered
 panics, as ELF files on x86-64 and on AArch64 hardware (with symbols, stripped, PIE and
 unoptimised), and as Windows programs for amd64 and 386 under Wine. Go programs in Mach-O files
-get the same treatment and were not run.
+get the same treatment and were not run: they are rewritten (arm64 and amd64), and what comes out
+is read again without complaint by truant and by LLVM's tools.
 
 What to expect:
 

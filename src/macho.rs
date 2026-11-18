@@ -179,7 +179,10 @@ fn check_segment(
             "segment {name}: address range 0x{vmaddr:x} + 0x{vmsize:x} is outside the user address space"
         );
     }
-    if filesize > vmsize {
+    // A segment with no size in memory is not mapped at all, and may have contents in the
+    // file all the same: the Go linker keeps the debug information of a program in such a
+    // segment (`__DWARF`).
+    if filesize > vmsize && vmsize != 0 {
         bail!(
             "segment {name}: file size 0x{filesize:x} is larger than its size in memory 0x{vmsize:x}"
         );
@@ -830,11 +833,13 @@ impl MachOContext {
 
                         // A section lies inside its segment, and (unless it is zero-filled)
                         // inside the file. Later address and offset arithmetic relies on it.
-                        if sect_addr < vmaddr
-                            || sect_addr
+                        // The sections of a segment that is not mapped (no size in
+                        // memory) are nowhere in memory: their addresses mean nothing.
+                        let inside_segment = sect_addr >= vmaddr
+                            && sect_addr
                                 .checked_add(sect_size)
-                                .is_none_or(|end| end > vmaddr + vmsize)
-                        {
+                                .is_some_and(|end| end <= vmaddr + vmsize);
+                        if !inside_segment && vmsize != 0 {
                             bail!(
                                 "section {seg_of_sect},{sectname}: address range 0x{sect_addr:x} + 0x{sect_size:x} is outside its segment {segname}"
                             );
@@ -862,6 +867,11 @@ impl MachOContext {
 
                         // __TEXT,__text
                         if seg_of_sect == "__TEXT" && sectname == "__text" {
+                            if !inside_segment {
+                                bail!(
+                                    "section {seg_of_sect},{sectname}: its segment {segname} has no size in memory, so the code is not loaded"
+                                );
+                            }
                             text_section = Some(TextSection {
                                 va: sect_addr,
                                 offset: sect_offset as u64,
@@ -1689,6 +1699,25 @@ mod tests {
         // The code of the program cannot be the header.
         let e = parse_error(|d| put_u32(d, SECTION + 48, 0));
         assert!(e.contains("no contents in the file"), "{e}");
+        // Nor can it be in a segment that is not mapped.
+        let e = parse_error(|d| put_u64(d, SEGMENT + 32, 0));
+        assert!(e.contains("so the code is not loaded"), "{e}");
+    }
+
+    /// A segment that is not mapped (no size in memory) can have contents in the file: the
+    /// Go linker builds `__DWARF` that way. One that is mapped cannot have more in the file
+    /// than in memory.
+    #[test]
+    fn a_segment_that_is_not_mapped_may_have_contents_in_the_file() {
+        check_segment("__DWARF", 0x1_001a_0000, 0, 0x1000, 0x800, 0x2000).unwrap();
+        let e = check_segment("__DATA", 0x1_001a_0000, 0x400, 0x1000, 0x800, 0x2000).unwrap_err();
+        assert!(
+            e.to_string().contains("larger than its size in memory"),
+            "{e}"
+        );
+        // What it has in the file still has to be in the file.
+        let e = check_segment("__DWARF", 0x1_001a_0000, 0, 0x1000, 0x1800, 0x2000).unwrap_err();
+        assert!(e.to_string().contains("past the end of the file"), "{e}");
     }
 
     #[test]
