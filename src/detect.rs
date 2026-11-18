@@ -101,6 +101,25 @@ pub fn detect_format(data: &[u8]) -> Result<BinaryFormat> {
     bail!("unknown binary format (magic: {:02x?})", magic);
 }
 
+/// What `e_machine` of an ELF header stands for, for a message: the number, and the name
+/// of the machines a user is likely to meet.
+fn elf_machine_name(e_machine: u16) -> String {
+    let name = match e_machine {
+        0x03 => "x86, 32-bit",
+        0x08 => "MIPS",
+        0x14 => "PowerPC, 32-bit",
+        0x15 => "PowerPC, 64-bit",
+        0x16 => "S/390",
+        0x28 => "ARM, 32-bit",
+        0x3E => "x86-64",
+        0xB7 => "AArch64",
+        0xF3 => "RISC-V",
+        0x102 => "LoongArch",
+        _ => return format!("e_machine 0x{e_machine:04x}"),
+    };
+    format!("{name}, e_machine 0x{e_machine:04x}")
+}
+
 /// Detect the CPU architecture from a binary.
 ///
 /// Parses the format-specific header after calling `detect_format`.
@@ -118,11 +137,23 @@ pub fn detect_architecture(data: &[u8]) -> Result<CpuArchitecture> {
             if data.len() < 20 {
                 bail!("ELF too short to read e_machine");
             }
+            // e_ident[EI_DATA]: 1 is little-endian, 2 big-endian. Every field of a
+            // big-endian file is the other way round, and so is all that is written here.
+            if data[5] == 2 {
+                let e_machine = u16::from_be_bytes([data[18], data[19]]);
+                bail!(
+                    "big-endian ELF files are not supported (this one is for {})",
+                    elf_machine_name(e_machine)
+                );
+            }
             let e_machine = u16::from_le_bytes([data[18], data[19]]);
             match e_machine {
                 0x3E => Ok(CpuArchitecture::X86_64),
                 0xB7 => Ok(CpuArchitecture::AArch64),
-                other => bail!("unsupported ELF e_machine: 0x{:04x}", other),
+                other => bail!(
+                    "unsupported ELF machine: {}. Code for x86-64 and for AArch64 is rewritten",
+                    elf_machine_name(other)
+                ),
             }
         }
         BinaryFormat::MachO => {
@@ -236,6 +267,60 @@ mod tests {
             result.expect("Mach-O BE32 format detection should succeed"),
             BinaryFormat::MachO
         );
+    }
+
+    /// A header for an ELF file of `class` (1 = 32-bit, 2 = 64-bit), byte order `data`
+    /// (1 = little-endian, 2 = big-endian) and `machine`.
+    fn elf_header(class: u8, data: u8, machine: u16) -> Vec<u8> {
+        let mut header = vec![0u8; 64];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = class;
+        header[5] = data;
+        let machine = if data == 2 {
+            machine.to_be_bytes()
+        } else {
+            machine.to_le_bytes()
+        };
+        header[18..20].copy_from_slice(&machine);
+        header
+    }
+
+    /// A file for another machine is refused with the name of the machine, and a
+    /// big-endian file as such: its fields would be read the wrong way round (AArch64
+    /// big-endian used to be "e_machine 0xb700").
+    #[test]
+    fn an_elf_file_for_another_machine_is_refused_by_name() {
+        assert_eq!(
+            detect_architecture(&elf_header(2, 1, 0x3E)).unwrap(),
+            CpuArchitecture::X86_64
+        );
+        assert_eq!(
+            detect_architecture(&elf_header(2, 1, 0xB7)).unwrap(),
+            CpuArchitecture::AArch64
+        );
+        for (machine, name) in [
+            (0xF3u16, "RISC-V"),
+            (0x28, "ARM, 32-bit"),
+            (0x1234, "0x1234"),
+        ] {
+            let said = detect_architecture(&elf_header(2, 1, machine))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                said.contains("unsupported ELF machine") && said.contains(name),
+                "{said}"
+            );
+        }
+        for (machine, name) in [
+            (0xB7u16, "AArch64"),
+            (0x16, "S/390"),
+            (0x15, "PowerPC, 64-bit"),
+        ] {
+            let said = detect_architecture(&elf_header(2, 2, machine))
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("big-endian") && said.contains(name), "{said}");
+        }
     }
 
     #[test]
