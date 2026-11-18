@@ -25,6 +25,13 @@ pub trait BinaryContext: Send + Sync + std::fmt::Debug {
     fn dt_init(&self) -> Option<u64>;
     /// True if 64-bit.
     fn is_64bit(&self) -> bool;
+    /// The data that was appended to the file, as file offsets `(start, end)`: the bytes
+    /// behind everything the headers of the file describe (the payload of an installer or
+    /// of a self-extracting program, the file system of an AppImage). `None` when there is
+    /// none, and for a format that has no place for such data (Mach-O).
+    fn appended_data(&self) -> Option<(u64, u64)> {
+        None
+    }
     /// Return a reference to self as `&dyn Any` for concrete-type downcasting.
     /// Standard Rust downcasting pattern — required for architecture-specific
     /// delegation (e.g. X86_64Disassembler downcast to ElfBinaryContext).

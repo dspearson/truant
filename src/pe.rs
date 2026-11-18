@@ -92,6 +92,10 @@ pub struct PeContext {
     /// Used to exclude data-in-text regions (e.g. MinGW __CTOR_LIST__/__DTOR_LIST__)
     /// from instrumentation.
     pub text_data_ranges: Vec<(u64, u64)>,
+
+    /// The data that was appended to the file, as file offsets `(start, end)`: see
+    /// [`appended_data`].
+    pub appended: Option<(u64, u64)>,
 }
 
 // PE constants
@@ -151,6 +155,56 @@ fn coff_string_table_offset(data: &[u8], coff_header_offset: usize) -> Option<us
         return None;
     }
     symbols.checked_add(count.checked_mul(COFF_SYMBOL_SIZE)?)
+}
+
+/// The certificate table of a signed file, as (file offset, size): data directory 4, the
+/// one directory whose address is an offset in the file.
+fn certificate_table(
+    data: &[u8],
+    optional_header_offset: usize,
+    is_64bit: bool,
+) -> Option<(u64, u64)> {
+    let (count_at, directories_at) = if is_64bit { (108, 112) } else { (92, 96) };
+    let count = read_u32_at(data, optional_header_offset.checked_add(count_at)?)?;
+    if count <= 4 {
+        return None;
+    }
+    let entry = optional_header_offset.checked_add(directories_at + 4 * 8)?;
+    let at = read_u32_at(data, entry)?;
+    let size = read_u32_at(data, entry.checked_add(4)?)?;
+    (at != 0 && size != 0).then_some((u64::from(at), u64::from(size)))
+}
+
+/// The data that was appended to the file, as file offsets `(start, end)`: what lies
+/// behind the headers, the contents of every section and the COFF symbols with their
+/// strings. An installer and a self-extracting program keep their payload there, and find
+/// it behind the last section, from the end of the file, or at an offset they have stored.
+///
+/// The certificate table of a signed file stands behind all of that. It is found through
+/// the header and is not part of the data.
+fn appended_data(
+    data: &[u8],
+    sections: &[PeSection],
+    size_of_headers: u32,
+    coff_header_offset: usize,
+    certificates: Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    let mut start = u64::from(size_of_headers);
+    for section in sections.iter().filter(|s| s.raw_size > 0) {
+        start = start.max(section.raw_offset.saturating_add(section.raw_size));
+    }
+    if let Some(strings) = coff_string_table_offset(data, coff_header_offset) {
+        // The string table begins with its own size, these four bytes included.
+        let size = read_u32_at(data, strings).map_or(0, |size| size.max(4));
+        start = start.max((strings as u64).saturating_add(u64::from(size)));
+    }
+    let mut end = data.len() as u64;
+    if let Some((at, _)) = certificates
+        && at >= start
+    {
+        end = end.min(at);
+    }
+    (start < end).then_some((start, end))
 }
 
 /// The name of the section whose header starts at `header_offset`. A name of the form `/N`
@@ -498,6 +552,14 @@ impl PeContext {
         let text_data_ranges =
             parse_coff_text_data_ranges(data, coff_header_offset as usize, &text, &sections);
 
+        let appended = appended_data(
+            data,
+            &sections,
+            size_of_headers,
+            coff_header_offset as usize,
+            certificate_table(data, optional_header_offset as usize, is_64bit),
+        );
+
         Ok(PeContext {
             text,
             entry_point,
@@ -526,6 +588,7 @@ impl PeContext {
             has_reloc,
             imports,
             text_data_ranges,
+            appended,
         })
     }
 
@@ -1238,6 +1301,77 @@ mod tests {
         assert_eq!(align_up(0x201, 0x200), 0x400);
     }
 
+    /// The payload of an installer lies behind the sections, and behind the COFF symbols
+    /// when the file has them; the certificates of a signed file lie behind the payload
+    /// and are not part of it.
+    #[test]
+    fn appended_data_lies_behind_the_sections_and_the_symbols_and_before_the_certificates() {
+        let section = |raw_offset: u64, raw_size: u64| PeSection {
+            name: String::new(),
+            virtual_address: 0,
+            virtual_size: 0,
+            raw_offset,
+            raw_size,
+            characteristics: 0,
+        };
+        // Headers of 0x400 bytes, two sections that end at 0x800 (the second header is the
+        // earlier section), and a section without contents in the file.
+        let sections = [section(0x600, 0x200), section(0x400, 0x200), section(0, 0)];
+        // The COFF header is at offset 0 here: no symbols.
+        let mut file = vec![0u8; 0x900];
+        assert_eq!(
+            appended_data(&file, &sections, 0x400, 0, None),
+            Some((0x800, 0x900))
+        );
+        assert_eq!(
+            appended_data(&file[..0x800], &sections, 0x400, 0, None),
+            None
+        );
+
+        // Certificates behind the payload, and directly behind the sections.
+        assert_eq!(
+            appended_data(&file, &sections, 0x400, 0, Some((0x8c0, 0x40))),
+            Some((0x800, 0x8c0))
+        );
+        assert_eq!(
+            appended_data(&file, &sections, 0x400, 0, Some((0x800, 0x100))),
+            None
+        );
+
+        // Two symbols and a string table of eight bytes behind the sections.
+        file[8..12].copy_from_slice(&0x800u32.to_le_bytes());
+        file[12..16].copy_from_slice(&2u32.to_le_bytes());
+        let strings = 0x800 + 2 * COFF_SYMBOL_SIZE;
+        file[strings..strings + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            appended_data(&file, &sections, 0x400, 0, None),
+            Some((strings as u64 + 8, 0x900))
+        );
+        // A symbol table that claims to reach beyond the file leaves nothing behind it.
+        file[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(appended_data(&file, &sections, 0x400, 0, None), None);
+    }
+
+    /// Data directory 4 holds a file offset, and only a file with more than four
+    /// directories has it.
+    #[test]
+    fn the_certificate_table_is_read_from_the_fifth_data_directory() {
+        for (is_64bit, count_at, directories_at) in [(true, 108, 112), (false, 92, 96)] {
+            let mut optional = vec![0u8; 0x200];
+            let entry = directories_at + 4 * 8;
+            optional[entry..entry + 4].copy_from_slice(&0x1234u32.to_le_bytes());
+            optional[entry + 4..entry + 8].copy_from_slice(&0x80u32.to_le_bytes());
+            optional[count_at..count_at + 4].copy_from_slice(&16u32.to_le_bytes());
+            assert_eq!(
+                certificate_table(&optional, 0, is_64bit),
+                Some((0x1234, 0x80))
+            );
+            optional[count_at..count_at + 4].copy_from_slice(&4u32.to_le_bytes());
+            assert_eq!(certificate_table(&optional, 0, is_64bit), None);
+            assert_eq!(certificate_table(&optional[..entry], 0, is_64bit), None);
+        }
+    }
+
     /// Build a minimal PeContext for thunk scanning tests.
     fn make_test_ctx(text_va: u64, text_offset: u64, text_size: u64, image_base: u64) -> PeContext {
         PeContext {
@@ -1279,6 +1413,7 @@ mod tests {
             has_reloc: false,
             imports: vec![],
             text_data_ranges: vec![],
+            appended: None,
         }
     }
 

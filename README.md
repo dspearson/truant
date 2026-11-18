@@ -378,6 +378,16 @@ Things to know:
   table behind the ELF header, where such a file has no room for it. `strip` then prints
   `section .truant lma ... adjusted`, reports success and leaves a file that does not run. Strip
   such a program before it is rewritten.
+- Data that was appended to a program file is kept. An AppImage, a self-extracting archive, an
+  installer and a script packed with its interpreter are a program with data behind it that no
+  header describes, and the program finds that data from the end of its file, behind the end of
+  its image (the section header table of an ELF file, the last section of a PE file), or at an
+  offset it has stored. The rewrite adds its segment or sections behind the data, which keeps
+  its offset, and repeats the data at the very end of the output, so that all three ways still
+  lead to it. The output is larger by the size of that data. (None of the 11,662 ELF and 1,559
+  PE files of the system this was tried on has appended data.) The certificate table of a
+  signed PE file is not repeated; the signature of a rewritten file is no longer valid anyway.
+  Mach-O files are not treated: a signed one cannot have appended data.
 - The rewritten ELF file is no longer marked as compatible with the control-flow protections
   that its code can no longer run under: IBT and the shadow stack on x86-64, BTI and GCS on
   AArch64. The loader then leaves them off for the program. (A patched landing pad is a plain
@@ -734,6 +744,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, hooks combined with coverage and persistent mode |
 | `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, and what is said about code that is not instrumented |
 | `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry in front of the loadable segments or without a spare dynamic entry, rewriting an already rewritten binary, command-line behaviour |
+| `appended_data_e2e` | A program that reads data appended to its own file (from the end of the file and behind its image) finds it after the rewrite: ELF natively, PE under Wine |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |
 | `validate_e2e` | `--validate`: the time limit, the shared-memory segment being removed after a normal exit, a crash and a timeout, and a program with a handler from a library |

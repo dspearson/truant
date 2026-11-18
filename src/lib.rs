@@ -1082,14 +1082,20 @@ fn rewrite_impl(
         needed_library: elf_hook_companion.as_deref().map(path_bytes),
     };
 
-    // Only the PE companion-DLL step below changes the patched image.
-    #[cfg_attr(not(feature = "coverage"), allow(unused_mut))]
+    // Data that was appended to the file: see `repeat_appended_data`.
+    let appended = ctx
+        .appended_data()
+        .and_then(|(start, end)| data.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?))
+        .map(<[u8]>::to_vec);
+
+    // Only the appended data and the PE companion-DLL step below change the patched image.
     let mut patch_result = patcher
         .patch(&*ctx, &blocks, data, &instrumentation_opts, &resolved_hooks)
         .context("patching failed")?;
 
     // In memory: the validated image is the result.
     if let Some(capture) = capture {
+        repeat_appended_data(&mut patch_result.data, appended.as_deref());
         validate_image(binary_format, &patch_result.data).map_err(TruantError::InvalidOutput)?;
         let result = RewriteResult {
             blocks_instrumented: patch_result.blocks_instrumented,
@@ -1138,6 +1144,8 @@ fn rewrite_impl(
     } else {
         None
     };
+
+    repeat_appended_data(&mut patch_result.data, appended.as_deref());
 
     // Nothing is built or written for an image that is not sound.
     validate_image(binary_format, &patch_result.data).map_err(TruantError::InvalidOutput)?;
@@ -1378,6 +1386,29 @@ fn validate_image(format: BinaryFormat, data: &[u8]) -> std::result::Result<(), 
         Some(e) => Err(format!("{e:#}")),
         None => Ok(()),
     }
+}
+
+/// Put the data that was appended to the input file behind the rewritten image as well.
+///
+/// A program finds such data in one of three ways: from the end of its file (an archive
+/// appended to its interpreter, a trailer with sizes), behind the end of the image as the
+/// headers give it (the file system of an AppImage behind the section header table, the
+/// payload of an installer behind the last section), or at an offset it has stored (the
+/// setup data of an installer, a packed script). The rewrite adds its segment or sections
+/// at the end of the file, behind that data: the data keeps its offset, which serves the
+/// third way and breaks the other two. With a second copy at the very end of the output
+/// all three hold. The price is the size of the data, once more.
+fn repeat_appended_data(image: &mut Vec<u8>, appended: Option<&[u8]>) {
+    let Some(appended) = appended.filter(|bytes| !bytes.is_empty()) else {
+        return;
+    };
+    image.extend_from_slice(appended);
+    tracing::info!(
+        "the input has {} bytes of appended data behind what its headers describe: kept \
+         where they are and repeated at the end of the output, where a program that looks \
+         for them from the end of its file or behind its image finds them",
+        appended.len()
+    );
 }
 
 /// Store an image that was validated at `path` (a Mach-O file signed).

@@ -153,6 +153,9 @@ pub struct ElfContext {
     /// every section with contents and every non-`PT_LOAD` segment. Empty when the file has
     /// no section headers, in which case unused space cannot be proven.
     pub occupied_file_ranges: Vec<(u64, u64)>,
+    /// The data that was appended to the file, as file offsets `(start, end)`: see
+    /// [`appended_data`].
+    pub appended: Option<(u64, u64)>,
 }
 
 impl ElfContext {
@@ -382,6 +385,7 @@ impl ElfContext {
             spare_phdr,
             pt_phdr_offset,
             occupied_file_ranges,
+            appended: appended_data(&elf, data.len()),
         })
     }
 
@@ -712,6 +716,38 @@ fn extent_in_file(offset: u64, size: u64, file_len: usize) -> bool {
     offset
         .checked_add(size)
         .is_some_and(|end| end <= file_len as u64)
+}
+
+/// The data that was appended to a file of `file_len` bytes, as file offsets
+/// `(start, end)`: what lies behind the ELF header, both tables, every section that has
+/// contents in the file and every segment. Nothing in the file says that it is there. The
+/// program finds it itself: from the end of its file (an archive that was appended to
+/// its interpreter), or behind the end of the image as the section header table gives it
+/// (the file system of an AppImage), or at an offset it has stored.
+fn appended_data(elf: &Elf, file_len: usize) -> Option<(u64, u64)> {
+    let header = &elf.header;
+    let mut end = u64::from(header.e_ehsize);
+    let mut described = |offset: u64, size: u64| end = end.max(offset.saturating_add(size));
+    described(
+        header.e_phoff,
+        elf.program_headers.len() as u64 * u64::from(header.e_phentsize),
+    );
+    if !elf.section_headers.is_empty() {
+        described(
+            header.e_shoff,
+            elf.section_headers.len() as u64 * u64::from(header.e_shentsize),
+        );
+    }
+    for sh in &elf.section_headers {
+        if sh.sh_type != section_header::SHT_NOBITS && sh.sh_type != section_header::SHT_NULL {
+            described(sh.sh_offset, sh.sh_size);
+        }
+    }
+    for ph in &elf.program_headers {
+        described(ph.p_offset, ph.p_filesz);
+    }
+    let file_len = file_len as u64;
+    (end < file_len).then_some((end, file_len))
 }
 
 /// Reject loadable segments whose file or address extent overflows 64 bits, so that the
@@ -2045,6 +2081,21 @@ mod tests {
             "{:x?}",
             ctx.occupied_file_ranges
         );
+    }
+
+    /// What lies behind everything the headers describe was appended to the file. A file as
+    /// the linker wrote it has nothing there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn data_behind_everything_the_headers_describe_was_appended() {
+        let mut data = std::fs::read("/usr/bin/true").expect("cannot read /usr/bin/true");
+        let ctx = ElfContext::parse(&data).expect("failed to parse ELF");
+        assert_eq!(ctx.appended, None);
+
+        let linked = data.len() as u64;
+        data.extend_from_slice(b"an archive, say");
+        let ctx = ElfContext::parse(&data).expect("failed to parse ELF");
+        assert_eq!(ctx.appended, Some((linked, linked + 15)));
     }
 
     #[cfg(target_os = "linux")]

@@ -76,6 +76,10 @@ impl BinaryContext for PeBinaryContext {
         self.ctx.is_64bit
     }
 
+    fn appended_data(&self) -> Option<(u64, u64)> {
+        self.ctx.appended
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

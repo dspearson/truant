@@ -884,6 +884,7 @@ mod tests {
             has_reloc: false,
             imports: vec![],
             text_data_ranges: data_ranges,
+            appended: None,
         };
         (ctx, data)
     }

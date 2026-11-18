@@ -2006,6 +2006,7 @@ mod tests {
                 has_reloc: false,
                 imports: vec![],
                 text_data_ranges: vec![],
+                appended: None,
             };
             (ctx, data)
         }
