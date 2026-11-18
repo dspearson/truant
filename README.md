@@ -338,6 +338,18 @@ Things to know:
   AArch64, where a patch is a single `b` instruction. A program with more `.bss` or data than that
   between its code and the end of the image is refused with an explanation (on AArch64 a program
   whose code is only partly out of reach is rewritten, and the blocks that are too far are skipped).
+  A big AArch64 file does this to itself: the code added to a library of 143 MB is 131 MB long,
+  and two thirds of its blocks were out of reach of it. The count of skipped blocks is reported.
+- Only the code in the section called `.text` is instrumented. An ELF file can keep code
+  elsewhere: BOLT puts the parts of functions that seldom run into `.text.cold` and `.text.warm`
+  and leaves what it did not move in `.bolt.org.text`; a link with `-z keep-text-section-prefix`
+  keeps `.text.unlikely`, `.text.hot` and `.text.startup` apart; a program can name a section
+  itself. truant says how much such code a file has and where (as a warning when it is a
+  twentieth of `.text` or more). That code reports no coverage. It is read all the same: the
+  places where it branches into `.text` are found, a jump table is read on over its entries for
+  the other sections, and no patch is put across any of them. In the two big libraries of the
+  Rust compiler, which BOLT has laid out, three quarters and more of the code are outside
+  `.text`.
 - Some basic blocks are skipped on purpose: a block whose patched bytes would contain a `call` that
   is not the last instruction of the window, and, in a function with an indirect jump whose targets
   cannot be worked out, any block whose first instruction is shorter than the 5-byte jump (a patch
@@ -528,6 +540,11 @@ What is known not to work, or has not been run where it would have to run:
   of its callers. All of this was checked under Wine and against the published unwinding
   algorithm, not on Windows itself. `llvm-readobj` and `objdump` keep showing the original table:
   they look for a section named `.pdata`, the system follows the exception directory.
+- **Code outside `.text` reports no coverage** (see "Things to know" under
+  [Coverage instrumentation](#coverage-instrumentation)): in an ELF file that BOLT has laid out,
+  that is most of the code. In a PE or Mach-O file with more than one section of code the other
+  sections are not read either: a part of a function there that jumps back into the middle of
+  the text could land in a patch. No such file has been seen.
 - **The new segment of an ELF output is writable and executable.** It holds the coverage state
   and the hook slots next to the code that uses them. Where such memory is denied, the kernel
   does not map it: a rewritten program is killed by SIGSEGV at its first instruction, and a
@@ -564,8 +581,9 @@ src/
   detect.rs                 Binary format and architecture detection
   patcher.rs                Shared PatchResult / InstrumentationOptions types
   disasm.rs                 ELF basic block detection, shared FNV block ID hash
-  elf_targets.rs            Where ELF code can be entered: unwind tables, pointers, jump tables
+  elf_targets.rs            Where ELF code can be entered: unwind tables, pointers, other code sections
   x86_blocks.rs             Basic block discovery shared by ELF, Mach-O and PE (x86 / x86-64)
+  ranges.rs                 Sets of address ranges that are looked up once per block
   x86_reloc.rs              Relocation of displaced x86 instructions into a trampoline
   plan.rs                   Reconciliation of everything that overwrites original code
   addr.rs                   Checked arithmetic for rel32 displacements and reach
@@ -644,6 +662,7 @@ cargo build --release    # optimised build
 | `hook_e2e`, `hook_unit` | Live hook verification (pre/post/replace/return/conditional/toggle/chained/library), modes, symbol resolution |
 | `corpus_e2e` | 24 binary shapes x 7 hook types (~170 combos), multiple optimisation levels, rewrites of system binaries |
 | `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, hooks combined with coverage and persistent mode |
+| `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, and what is said about code that is not instrumented |
 | `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output, binaries without a `PT_NOTE`, rewriting an already rewritten binary, command-line behaviour |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++ |
 | `validate_e2e` | `--validate`: the time limit, and the shared-memory segment being removed after a normal exit, a crash and a timeout |
@@ -656,7 +675,7 @@ cargo build --release    # optimised build
 | `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads), symbol resolution, vector state, the C header |
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
-| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive sequences, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes |
+| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive sequences, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
 | `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
 

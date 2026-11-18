@@ -96,6 +96,67 @@ pub struct HintStats {
     pub data_pointers: usize,
 }
 
+/// An executable section of the file besides the text the rewrite works on.
+#[derive(Debug, Clone)]
+pub struct OtherCode {
+    pub name: String,
+    pub region: TextRegion,
+}
+
+/// The sections of `elf` that hold code, besides `text` and the PLT (whose stubs go
+/// through the GOT and enter nothing but the starts of functions).
+///
+/// Such code is not instrumented. It matters all the same: the cold parts of functions
+/// that BOLT, or a link with `-z keep-text-section-prefix`, puts into sections of their
+/// own jump back into the middle of the functions in the text.
+pub fn other_code_sections(
+    ctx: &ElfContext,
+    elf: &Elf,
+    data: &[u8],
+    text: &TextRegion,
+) -> Vec<OtherCode> {
+    use goblin::elf::section_header::{SHF_ALLOC, SHF_EXECINSTR, SHT_PROGBITS};
+    let mut out = Vec::new();
+    for sh in &elf.section_headers {
+        let flags = u64::from(SHF_ALLOC | SHF_EXECINSTR);
+        if sh.sh_type != SHT_PROGBITS || sh.sh_flags & flags != flags || sh.sh_size == 0 {
+            continue;
+        }
+        let (Ok(file_offset), Ok(size)) =
+            (usize::try_from(sh.sh_offset), usize::try_from(sh.sh_size))
+        else {
+            continue;
+        };
+        let region = TextRegion {
+            va: sh.sh_addr,
+            file_offset,
+            size,
+        };
+        let in_file = file_offset
+            .checked_add(size)
+            .is_some_and(|end| end <= data.len());
+        let overlaps_text = region.va < text.end() && text.va < region.end();
+        let is_plt = ctx
+            .plt_ranges
+            .iter()
+            .any(|plt| region.va < plt.va.saturating_add(plt.size) && plt.va < region.end());
+        if !in_file || sh.sh_addr.checked_add(sh.sh_size).is_none() || overlaps_text || is_plt {
+            continue;
+        }
+        let name = elf.shdr_strtab.get_at(sh.sh_name).unwrap_or("");
+        // The start and the end of the functions the C runtime runs before and after the
+        // program: a few instructions that every file has.
+        if matches!(name, ".init" | ".fini") {
+            continue;
+        }
+        out.push(OtherCode {
+            name: name.to_string(),
+            region,
+        });
+    }
+    out
+}
+
 /// Gather indirect-entry hints for the text region of `elf`.
 pub fn collect(
     ctx: &ElfContext,
@@ -103,6 +164,35 @@ pub fn collect(
     data: &[u8],
     image: &ElfImage,
     text: &TextRegion,
+) -> ElfHints {
+    collect_each(ctx, elf, data, image, std::slice::from_ref(text))
+        .pop()
+        .unwrap_or_default()
+}
+
+/// [`collect`] for several regions of one file, in their order. The unwind tables are
+/// read once.
+pub fn collect_each(
+    ctx: &ElfContext,
+    elf: &Elf,
+    data: &[u8],
+    image: &ElfImage,
+    regions: &[TextRegion],
+) -> Vec<ElfHints> {
+    let unwind = unwind_functions(elf, data, image);
+    regions
+        .iter()
+        .map(|text| collect_in(ctx, elf, data, image, text, &unwind))
+        .collect()
+}
+
+fn collect_in(
+    ctx: &ElfContext,
+    elf: &Elf,
+    data: &[u8],
+    image: &ElfImage,
+    text: &TextRegion,
+    unwind: &UnwindInfo,
 ) -> ElfHints {
     let mut hints = ElfHints::default();
     let add_seed =
@@ -131,8 +221,7 @@ pub fn collect(
     }
 
     // Function starts and landing pads from the unwind tables.
-    let unwind = unwind_functions(elf, data, image);
-    hints.function_ranges = function_ranges(elf, &unwind, (text.va, text.end()));
+    hints.function_ranges = function_ranges(elf, unwind, (text.va, text.end()));
     for &(start, _end) in &unwind.functions {
         if text.contains(start) {
             hints.function_starts.insert(start);
@@ -141,7 +230,7 @@ pub fn collect(
             }
         }
     }
-    for pad in unwind.landing_pads {
+    for &pad in &unwind.landing_pads {
         if add_seed(&mut hints, pad) {
             hints.stats.landing_pads += 1;
         }

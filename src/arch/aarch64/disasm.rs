@@ -250,6 +250,49 @@ fn branch_target(word: u32, va: u64) -> Option<u64> {
     Some(va.wrapping_add_signed(offset))
 }
 
+/// The addresses in the text that code in other sections of an ELF file branches to.
+///
+/// BOLT, and a link with `-z keep-text-section-prefix`, put the cold parts of functions
+/// into sections of their own, and those parts branch back into the middle of the
+/// functions they were split from. They are not instrumented, but where they enter the
+/// text matters: the instruction behind an `ADRP` must not be displaced with it when
+/// other code branches to it.
+///
+/// Every word of the other sections that is not declared data is read as an instruction.
+/// A word that only looks like a branch gives an address too many, which costs nothing
+/// but the pairing of one `ADRP`.
+fn entered_from_other_code(
+    file: &[u8],
+    other_code: &[crate::elf_targets::OtherCode],
+    text_va: u64,
+    text_end: u64,
+) -> BTreeSet<u64> {
+    let mut entered = BTreeSet::new();
+    for other in other_code {
+        let region = &other.region;
+        let Some(bytes) = file.get(region.file_offset..region.file_offset + region.size) else {
+            continue;
+        };
+        let data = data_ranges(
+            &elf_mapping_symbols(file, region.va, region.end()),
+            region.end(),
+        );
+        for (i, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let va = region.va.wrapping_add(i as u64 * 4);
+            if data.overlaps(va, va.saturating_add(4)) {
+                continue;
+            }
+            if let Some(target) = branch_target(u32::from_le_bytes(*word), va)
+                && target >= text_va
+                && target < text_end
+            {
+                entered.insert(target);
+            }
+        }
+    }
+    entered
+}
+
 impl Disassembler for AArch64Disassembler {
     fn find_basic_blocks(
         &self,
@@ -328,6 +371,30 @@ impl Disassembler for AArch64Disassembler {
         };
         // Is the word at `va` (partly) declared data?
         let is_data = |va: u64| data.overlaps(va, va.saturating_add(4));
+
+        // Code in other sections of an ELF file, and where it enters the text.
+        let other_code = match ctx
+            .as_any()
+            .downcast_ref::<crate::elf_impl::context::ElfBinaryContext>()
+        {
+            Some(elf_ctx) => goblin::elf::Elf::parse(binary_data)
+                .map(|elf| {
+                    crate::elf_targets::other_code_sections(
+                        elf_ctx.inner(),
+                        &elf,
+                        binary_data,
+                        &crate::x86_blocks::TextRegion {
+                            va: text_va,
+                            file_offset: text_offset,
+                            size: text_size,
+                        },
+                    )
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let entered = entered_from_other_code(binary_data, &other_code, text_va, text_end);
+        crate::disasm::report_other_code(&other_code, text_size, entered.len());
 
         // Phase 1: Linear sweep to collect instructions and branch targets.
         let kinds = sweep_words(&cs, text_bytes)?;
@@ -567,7 +634,8 @@ impl Disassembler for AArch64Disassembler {
             // instruction consumes, so the two are relocated as a unit. The second word
             // has to be code of the same text: an ADRP at the end of a stretch of code is
             // displaced alone, the data behind it stays where it is. It must not be a block
-            // start either (something branches to it independently).
+            // start either (something branches to it independently), nor a place that
+            // code in another section branches to.
             let window = |va: u64| -> (usize, bool) {
                 let raw = word_at(va).unwrap_or(0);
                 let next_va = va.saturating_add(4);
@@ -575,6 +643,7 @@ impl Disassembler for AArch64Disassembler {
                 if is_adrp
                     && next_va.saturating_add(4) <= text_end
                     && !block_starts.contains(&next_va)
+                    && !entered.contains(&next_va)
                     && !is_data(next_va)
                     && !literals.contains(&next_va)
                     && !is_not_code_word(next_va)

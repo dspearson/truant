@@ -187,7 +187,12 @@ pub fn find_basic_blocks(
     // Everything below needs the parsed ELF; parse it once, not per indirect jump.
     let elf = goblin::elf::Elf::parse(data).context("failed to parse ELF for block discovery")?;
     let image = ElfImage::new(&elf, data);
-    let hints = elf_targets::collect(ctx, &elf, data, &image, &region);
+    // The text, and what other sections of the file hold code.
+    let other_code = elf_targets::other_code_sections(ctx, &elf, data, &region);
+    let mut regions = vec![region];
+    regions.extend(other_code.iter().map(|other| other.region));
+    let mut hints_of_others = elf_targets::collect_each(ctx, &elf, data, &image, &regions);
+    let hints = hints_of_others.remove(0);
 
     let swept = x86_blocks::sweep(code, text.va, 64, &hints.seeds);
 
@@ -199,9 +204,32 @@ pub fn find_basic_blocks(
         &region,
         absolute_addresses,
     ));
-    let tables = x86_blocks::resolve_jump_tables(&swept, &region, &image);
+    let other_code_ranges: Vec<(u64, u64)> = other_code
+        .iter()
+        .map(|other| (other.region.va, other.region.end()))
+        .collect();
+    let tables = x86_blocks::resolve_jump_tables(&swept, &region, &image, &other_code_ranges);
     entries.extend(tables.targets.iter().copied());
     let tainted = x86_blocks::tainted_ranges(&tables.unresolved, &hints.function_starts, &region);
+
+    // Code in other sections is not instrumented, but it enters the text: the cold part of
+    // a function jumps back into the middle of the part it was split from. Those places
+    // are entries like the branch targets of the text itself.
+    let scan = x86_blocks::OtherCodeScan {
+        text: &region,
+        text_sweep: &swept,
+        image: &image,
+        other_code: &other_code_ranges,
+        bitness: 64,
+        absolute_addresses,
+    };
+    let mut entered_from_other_code = 0usize;
+    for (other, other_hints) in other_code.iter().zip(&hints_of_others) {
+        let bytes = &data[other.region.file_offset..other.region.file_offset + other.region.size];
+        let targets =
+            x86_blocks::targets_from_other_code(&scan, bytes, other.region.va, &other_hints.seeds);
+        entered_from_other_code += targets.into_iter().filter(|&t| entries.insert(t)).count();
+    }
 
     // A block ends at any entry or boundary.
     let mut leaders = entries.clone();
@@ -262,6 +290,7 @@ pub fn find_basic_blocks(
         outside_functions,
     );
     tracing::debug!("entry-point sources: {:?}", hints.stats);
+    report_other_code(&other_code, text_len, entered_from_other_code);
 
     result.facts = Some(CodeFacts {
         text_start: region.va,
@@ -272,6 +301,39 @@ pub fn find_basic_blocks(
         tainted,
     });
     Ok(result)
+}
+
+/// Say what code of the file is not instrumented because it is not in the text: a warning
+/// when it is a twentieth of the text or more, a note for a sliver (some programs keep a
+/// few hundred bytes in a section of their own).
+pub(crate) fn report_other_code(
+    other_code: &[elf_targets::OtherCode],
+    text_len: usize,
+    entered: usize,
+) {
+    if other_code.is_empty() {
+        return;
+    }
+    let bytes: usize = other_code.iter().map(|other| other.region.size).sum();
+    let sections = other_code
+        .iter()
+        .map(|other| format!("{} ({} bytes)", other.name, other.region.size))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let entered = match entered {
+        0 => "no place where it enters .text was found".to_string(),
+        1 => "the one place where it enters .text is left whole".to_string(),
+        n => format!("the {n} places where it enters .text are left whole"),
+    };
+    let message = format!(
+        "{bytes} bytes of code are in other sections than .text ({text_len} bytes): {sections}. \
+         That code is not instrumented and reports no coverage; {entered}"
+    );
+    if bytes >= text_len / 20 {
+        tracing::warn!("{message}");
+    } else {
+        tracing::info!("{message}");
+    }
 }
 
 /// Address ranges of the functions whose symbol name contains any of `modules`: what

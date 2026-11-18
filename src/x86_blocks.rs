@@ -218,37 +218,129 @@ pub fn code_pointer_targets(
 ) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     for instr in instructions {
-        if instr.mnemonic() == Mnemonic::Lea && instr.is_ip_rel_memory_operand() {
-            let a = instr.ip_rel_memory_address();
-            if text.contains(a) {
-                out.insert(a);
-            }
-        }
-        if !absolute_addresses {
-            continue;
-        }
-        for op in 0..instr.op_count() {
-            match instr.op_kind(op) {
-                OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => {
-                    let v = instr.immediate(op);
-                    if text.contains(v) {
-                        out.insert(v);
-                    }
-                }
-                OpKind::Memory
-                    if instr.memory_base() == Register::None
-                        && instr.memory_index() == Register::None =>
-                {
-                    let v = instr.memory_displacement64();
-                    if text.contains(v) {
-                        out.insert(v);
-                    }
-                }
-                _ => {}
-            }
-        }
+        pointers_taken(instr, text, absolute_addresses, &mut out);
     }
     out
+}
+
+/// The addresses in `text` that `instr` takes (see [`code_pointer_targets`]).
+fn pointers_taken(
+    instr: &Instruction,
+    text: &TextRegion,
+    absolute_addresses: bool,
+    out: &mut BTreeSet<u64>,
+) {
+    if instr.mnemonic() == Mnemonic::Lea && instr.is_ip_rel_memory_operand() {
+        let a = instr.ip_rel_memory_address();
+        if text.contains(a) {
+            out.insert(a);
+        }
+    }
+    if !absolute_addresses {
+        return;
+    }
+    for op in 0..instr.op_count() {
+        match instr.op_kind(op) {
+            OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => {
+                let v = instr.immediate(op);
+                if text.contains(v) {
+                    out.insert(v);
+                }
+            }
+            OpKind::Memory
+                if instr.memory_base() == Register::None
+                    && instr.memory_index() == Register::None =>
+            {
+                let v = instr.memory_displacement64();
+                if text.contains(v) {
+                    out.insert(v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a scan of code outside the text needs to know about the file.
+pub struct OtherCodeScan<'a> {
+    pub text: &'a TextRegion,
+    /// The sweep of the text: a jump table entry counts if an instruction starts there.
+    pub text_sweep: &'a Sweep,
+    pub image: &'a dyn ImageView,
+    /// Where the file has code besides the text, as `[start, end)`.
+    pub other_code: &'a [(u64, u64)],
+    pub bitness: u32,
+    /// Non-PIE code can take absolute addresses as immediates.
+    pub absolute_addresses: bool,
+}
+
+/// The addresses in the text that code in another section of the file enters: what it
+/// branches to and calls, what it takes the address of, and what it jumps to through a
+/// table.
+///
+/// A file can keep code outside the section the rewrite works on: BOLT and
+/// `-z keep-text-section-prefix` put the cold parts of functions into sections of their
+/// own, and a program can name a section itself. That code is not instrumented, but it
+/// jumps back into the middle of the functions it was split from, and a patch must not
+/// cut through such a place any more than through a branch target of the text itself.
+///
+/// `code` is the other section, mapped at `va`; `seeds` are addresses in it that are known
+/// to start code (functions, landing pads), where decoding resumes after bytes that are
+/// no instruction. Nothing of the section is kept but the targets.
+pub fn targets_from_other_code(
+    scan: &OtherCodeScan<'_>,
+    code: &[u8],
+    va: u64,
+    seeds: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    let text = scan.text;
+    let other_code = Ranges::new(scan.other_code.to_vec());
+    let end = va.saturating_add(code.len() as u64);
+    let mut targets = BTreeSet::new();
+    // The instructions before the current one, for the search for a jump table.
+    let mut lookback: Vec<Instruction> = Vec::with_capacity(2 * JUMP_LOOKBACK);
+    let mut decoder = Decoder::with_ip(scan.bitness, code, va, DecoderOptions::NONE);
+    while decoder.can_decode() {
+        let here = va + decoder.position() as u64;
+        let instr = decoder.decode();
+        if instr.is_invalid() {
+            // On to the next address known to be code; never guess byte by byte.
+            lookback.clear();
+            match seeds.range(here + 1..end).next() {
+                Some(&next) if decoder.set_position((next - va) as usize).is_ok() => {
+                    decoder.set_ip(next);
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        // What the sweep of the text itself takes for an entry (see `sweep`).
+        let branches = match instr.flow_control() {
+            FlowControl::ConditionalBranch
+            | FlowControl::UnconditionalBranch
+            | FlowControl::Call => true,
+            FlowControl::XbeginXabortXend => instr.mnemonic() == Mnemonic::Xbegin,
+            _ => false,
+        };
+        if branches && text.contains(instr.near_branch_target()) {
+            targets.insert(instr.near_branch_target());
+        }
+        pointers_taken(&instr, text, scan.absolute_addresses, &mut targets);
+        let recent = &lookback[lookback.len().saturating_sub(JUMP_LOOKBACK)..];
+        if let Some(candidates) = table_candidates(&instr, recent, text) {
+            for table in candidates {
+                let (entries, _) =
+                    read_table(table, text, scan.image, scan.text_sweep, &other_code);
+                targets.extend(entries);
+            }
+        }
+
+        if lookback.len() == 2 * JUMP_LOOKBACK {
+            lookback.drain(..JUMP_LOOKBACK);
+        }
+        lookback.push(instr);
+    }
+    targets
 }
 
 /// Jump table targets found, and the indirect jumps whose targets are still unknown.
@@ -288,50 +380,33 @@ impl Table {
 /// table is read as long as its entries are valid instruction starts in the text.
 /// A jump through a plain pointer (`jmp [rip+x]`, `jmp [reg+disp]`) is a tail call, not a
 /// switch, and is ignored.
-pub fn resolve_jump_tables(sweep: &Sweep, text: &TextRegion, image: &dyn ImageView) -> JumpTables {
+///
+/// `other_code` is where the file has code besides the text, as `[start, end)`. A function that was split
+/// (by BOLT, say) has the entries for its cold parts there, in between those for the
+/// text: such an entry does not end the table.
+pub fn resolve_jump_tables(
+    sweep: &Sweep,
+    text: &TextRegion,
+    image: &dyn ImageView,
+    other_code: &[(u64, u64)],
+) -> JumpTables {
+    let other_code = &Ranges::new(other_code.to_vec());
     let insns = &sweep.instructions;
     let mut out = JumpTables::default();
 
     for (idx, jmp) in insns.iter().enumerate() {
-        if jmp.mnemonic() != Mnemonic::Jmp || jmp.flow_control() != FlowControl::IndirectBranch {
-            continue;
-        }
         let lookback = &insns[idx.saturating_sub(JUMP_LOOKBACK)..idx];
-        let mut candidates: BTreeSet<Table> = BTreeSet::new();
-
-        match jmp.op0_kind() {
-            OpKind::Memory => {
-                let base = jmp.memory_base();
-                if matches!(base, Register::RIP | Register::EIP)
-                    || jmp.memory_index() == Register::None
-                {
-                    continue; // a pointer call-through, not a switch
-                }
-                let scale = jmp.memory_index_scale() as usize;
-                if base == Register::None {
-                    candidates.insert(Table::Absolute(jmp.memory_displacement64(), scale));
-                } else {
-                    add_base_candidates(
-                        lookback,
-                        base,
-                        jmp.memory_displacement64(),
-                        scale,
-                        text,
-                        &mut candidates,
-                    );
-                }
-            }
-            OpKind::Register => collect_register_jump_candidates(lookback, text, &mut candidates),
-            _ => continue,
-        }
+        let Some(candidates) = table_candidates(jmp, lookback, text) else {
+            continue;
+        };
 
         let mut resolved = false;
         for table in candidates {
-            let entries = read_table(table, text, image, sweep);
+            let (entries, read) = read_table(table, text, image, sweep, other_code);
             if !entries.is_empty() {
                 let (base, entry_size) = table.layout();
                 if text.contains(base) {
-                    let end = base.saturating_add(entries.len() as u64 * entry_size);
+                    let end = base.saturating_add(read as u64 * entry_size);
                     out.in_text.push((base, end));
                 }
                 out.targets.extend(entries);
@@ -343,6 +418,44 @@ pub fn resolve_jump_tables(sweep: &Sweep, text: &TextRegion, image: &dyn ImageVi
         }
     }
     out
+}
+
+/// The tables `jmp` may go through, judged by the instructions before it. `None` if `jmp`
+/// is no jump through a table: not an indirect `jmp`, or one through a plain pointer.
+fn table_candidates(
+    jmp: &Instruction,
+    lookback: &[Instruction],
+    text: &TextRegion,
+) -> Option<BTreeSet<Table>> {
+    if jmp.mnemonic() != Mnemonic::Jmp || jmp.flow_control() != FlowControl::IndirectBranch {
+        return None;
+    }
+    let mut candidates: BTreeSet<Table> = BTreeSet::new();
+    match jmp.op0_kind() {
+        OpKind::Memory => {
+            let base = jmp.memory_base();
+            if matches!(base, Register::RIP | Register::EIP) || jmp.memory_index() == Register::None
+            {
+                return None; // a pointer call-through, not a switch
+            }
+            let scale = jmp.memory_index_scale() as usize;
+            if base == Register::None {
+                candidates.insert(Table::Absolute(jmp.memory_displacement64(), scale));
+            } else {
+                add_base_candidates(
+                    lookback,
+                    base,
+                    jmp.memory_displacement64(),
+                    scale,
+                    text,
+                    &mut candidates,
+                );
+            }
+        }
+        OpKind::Register => collect_register_jump_candidates(lookback, text, &mut candidates),
+        _ => return None,
+    }
+    Some(candidates)
 }
 
 /// Candidates for `jmp [base + idx*scale + disp]` where `base` was set by a RIP-relative `lea`.
@@ -414,10 +527,18 @@ fn collect_register_jump_candidates(
     }
 }
 
-/// Read a table and return the entries that are valid instruction starts in the text,
-/// stopping at the first invalid entry.
-fn read_table(table: Table, text: &TextRegion, image: &dyn ImageView, sweep: &Sweep) -> Vec<u64> {
+/// Read a table: the entries that are valid instruction starts in the text, and how many
+/// entries were read. An entry for code in another section of the file (`other_code`) is
+/// read over; the first entry that is neither ends the table.
+fn read_table(
+    table: Table,
+    text: &TextRegion,
+    image: &dyn ImageView,
+    sweep: &Sweep,
+    other_code: &Ranges,
+) -> (Vec<u64>, usize) {
     let mut targets = Vec::new();
+    let mut read = 0;
     for n in 0..MAX_TABLE_ENTRIES {
         let target = match table {
             Table::Relative(base) => {
@@ -443,11 +564,12 @@ fn read_table(table: Table, text: &TextRegion, image: &dyn ImageView, sweep: &Sw
         };
         if text.contains(target) && sweep.is_instruction_start(target) {
             targets.push(target);
-        } else {
+        } else if !other_code.contains(target) {
             break;
         }
+        read = n + 1;
     }
-    targets
+    (targets, read)
 }
 
 /// The functions containing an unresolved indirect jump, as `[start, end)` ranges.
@@ -757,11 +879,118 @@ mod tests {
             bytes: data,
         };
         let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
-        let jt = resolve_jump_tables(&swept, &region(&code), &image);
+        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
         assert!(jt.unresolved.is_empty(), "{:?}", jt.unresolved);
         assert_eq!(
             jt.targets.iter().copied().collect::<Vec<_>>(),
             vec![first_case, first_case + 8, first_case + 16]
+        );
+    }
+
+    /// A function that was split has the table entries for its cold parts pointing into
+    /// another code section, in between those for the text. Such an entry is read over:
+    /// when it ended the table, the cases behind it were unknown, and a patch cut through
+    /// one of them.
+    #[test]
+    fn a_jump_table_goes_on_over_entries_for_another_code_section() {
+        let table_va = 0x2000u64;
+        let cold = (0x8000u64, 0x9000u64);
+        let code = pic_switch(table_va, 4);
+        let case = |n: u64| TEXT_VA + 16 + 8 * n;
+        let targets = [
+            case(0),
+            cold.0 + 0x10,
+            case(2),
+            cold.0 + 0x40,
+            case(3),
+            0x7000,
+        ];
+        let mut data = Vec::new();
+        for target in targets {
+            data.extend_from_slice(&((target as i64 - table_va as i64) as i32).to_le_bytes());
+        }
+        let image = FlatImage {
+            base: table_va,
+            bytes: data,
+        };
+        let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+
+        let cut_short = resolve_jump_tables(&swept, &region(&code), &image, &[]);
+        assert_eq!(
+            cut_short.targets.iter().copied().collect::<Vec<_>>(),
+            vec![case(0)]
+        );
+
+        let whole = resolve_jump_tables(&swept, &region(&code), &image, &[cold]);
+        assert!(whole.unresolved.is_empty(), "{:?}", whole.unresolved);
+        assert_eq!(
+            whole.targets.iter().copied().collect::<Vec<_>>(),
+            vec![case(0), case(2), case(3)]
+        );
+    }
+
+    /// Code in another section enters the text by a jump, a conditional jump, a call, an
+    /// address it takes and a jump through a table. What lies between bytes that are no
+    /// instruction and the next known start of code is not read.
+    #[test]
+    fn code_in_another_section_names_the_places_where_it_enters_the_text() {
+        // The text: 31 one-byte nops and a ret; an instruction starts at every byte.
+        let mut text_code = vec![0x90u8; 31];
+        text_code.push(0xC3);
+        let text = region(&text_code);
+        let swept = sweep(&text_code, TEXT_VA, 64, &no_seeds());
+
+        let other_va = 0x8000u64;
+        let table_va = 0x2000u64;
+        let mut other: Vec<u8> = Vec::new();
+        // A five- or six-byte instruction with a rel32 at its end, aimed at `target`.
+        let rel32 = |other: &mut Vec<u8>, opcode: &[u8], target: u64| {
+            let next = other_va + (other.len() + opcode.len() + 4) as u64;
+            other.extend_from_slice(opcode);
+            other.extend_from_slice(&((target as i64 - next as i64) as i32).to_le_bytes());
+        };
+        rel32(&mut other, &[0xE9], TEXT_VA + 3); // jmp
+        rel32(&mut other, &[0x0F, 0x85], TEXT_VA + 5); // jne
+        rel32(&mut other, &[0xE8], TEXT_VA + 8); // call
+        rel32(&mut other, &[0x48, 0x8D, 0x05], TEXT_VA + 9); // lea rax, [rip+..]
+        rel32(&mut other, &[0xE9], 0x5_0000); // jmp to somewhere else
+        other.push(0x06); // no instruction in 64-bit code
+        rel32(&mut other, &[0xE9], TEXT_VA + 20); // not read: no known start before it
+        let resume = other_va + other.len() as u64;
+        rel32(&mut other, &[0xE9], TEXT_VA + 11);
+        // lea rdx,[rip+table]; movsxd rax,[rdx+rax*4]; add rax,rdx; jmp rax
+        rel32(&mut other, &[0x48, 0x8D, 0x15], table_va);
+        other.extend_from_slice(&[0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xD0, 0xFF, 0xE0]);
+
+        let mut table = Vec::new();
+        for target in [TEXT_VA + 12, other_va + 2, TEXT_VA + 13, 0x7000] {
+            table.extend_from_slice(&((target as i64 - table_va as i64) as i32).to_le_bytes());
+        }
+        let image = FlatImage {
+            base: table_va,
+            bytes: table,
+        };
+        let other_code = [(other_va, other_va + other.len() as u64)];
+        let scan = OtherCodeScan {
+            text: &text,
+            text_sweep: &swept,
+            image: &image,
+            other_code: &other_code,
+            bitness: 64,
+            absolute_addresses: false,
+        };
+        let seeds: BTreeSet<u64> = [resume].into_iter().collect();
+        let entered = targets_from_other_code(&scan, &other, other_va, &seeds);
+        assert_eq!(
+            entered.iter().map(|va| va - TEXT_VA).collect::<Vec<_>>(),
+            vec![3, 5, 8, 9, 11, 12, 13]
+        );
+
+        // Without the known start, decoding stops at the bytes that are no instruction.
+        let entered = targets_from_other_code(&scan, &other, other_va, &no_seeds());
+        assert_eq!(
+            entered.iter().map(|va| va - TEXT_VA).collect::<Vec<_>>(),
+            vec![3, 5, 8, 9]
         );
     }
 
@@ -773,7 +1002,7 @@ mod tests {
             bytes: vec![0; 64],
         };
         let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
-        let jt = resolve_jump_tables(&swept, &region(&code), &image);
+        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
         assert!(jt.targets.is_empty());
         assert_eq!(jt.unresolved, vec![TEXT_VA + 14]);
     }
@@ -799,7 +1028,7 @@ mod tests {
             bytes: data,
         };
         let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
-        let jt = resolve_jump_tables(&swept, &region(&code), &image);
+        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
         assert!(jt.unresolved.is_empty());
         assert_eq!(
             jt.targets.iter().copied().collect::<Vec<_>>(),
@@ -816,7 +1045,7 @@ mod tests {
             base: 0,
             bytes: Vec::new(),
         };
-        let jt = resolve_jump_tables(&swept, &region(&code), &image);
+        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
         assert!(jt.unresolved.is_empty());
         assert!(jt.targets.is_empty());
     }
@@ -884,7 +1113,7 @@ mod tests {
             bytes: code.clone(),
         };
         let swept = sweep(&code, TEXT_VA, 32, &no_seeds());
-        let jt = resolve_jump_tables(&swept, &region(&code), &image);
+        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
         assert!(jt.unresolved.is_empty());
         assert_eq!(
             jt.targets.iter().copied().collect::<Vec<_>>(),
@@ -901,7 +1130,7 @@ mod tests {
         elsewhere.extend_from_slice(&0x2000u32.to_le_bytes());
         elsewhere.extend_from_slice(&code[7..19]);
         let swept = sweep(&elsewhere, TEXT_VA, 64, &no_seeds());
-        let jt = resolve_jump_tables(&swept, &region(&elsewhere), &outside);
+        let jt = resolve_jump_tables(&swept, &region(&elsewhere), &outside, &[]);
         assert_eq!(jt.targets.len(), 2);
         assert!(jt.in_text.is_empty());
     }
