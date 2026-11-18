@@ -653,6 +653,17 @@ cargo test -- --test-threads=1   # everything; ten to fifteen minutes
 cargo build --release    # optimised build
 ```
 
+The suite crashes some forty programs on purpose (the sanitiser tests, hooks that go wrong, a
+crash a fuzzer has to find). Where the kernel hands a crash to a helper, as it does on a system
+with systemd-coredump, every one of them is recorded, and a desktop's crash reporter may show
+it. With a core limit of exactly one byte the kernel does not start the helper:
+
+```sh
+prlimit --core=1:1 cargo test -- --test-threads=1
+```
+
+`ulimit -c 1` does not do the same in bash: it counts in kilobytes.
+
 ### Test suites
 
 | Suite | What it covers |
