@@ -435,6 +435,11 @@ Things to know:
   C libraries and seven statically linked programs. A hook or a persistent address whose
   patch would reach into the routine is refused on x86-64. The AArch64 half follows the
   sources of the two libraries and was not run on hardware.
+- The signal return trampoline of a C library keeps its bytes (x86-64). A signal handler
+  returns into `mov $15, %rax; syscall`, and a debugger or the unwinder of GCC knows the
+  signal frame by exactly those nine bytes when nothing else tells them (a stripped file;
+  musl has no unwind information for the routine). With the patch that used to go over them, a
+  debugger's backtrace out of a signal handler of a stripped static program went astray.
 - An instruction that the loader relocates stays where it is. Code that is not
   position-independent has addresses in its instructions (`movabs $table, %rdx`). A library or
   a position-independent program made of such code carries the mark `DT_TEXTREL`, and the
@@ -830,6 +835,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `tracing_probe_e2e` | A tracing probe (SDT) is traced by hand, the breakpoint written over it as the kernel does for a tracer: the probe is hit as often after the rewrite as before, and is the NOP it was |
 | `cancellation_e2e` | A thread is cancelled at every instruction on its way into a system call (it single-steps itself, x86-64): the request is lost at none, in programs linked statically with glibc and with musl, with and without symbols; the routine that makes cancellable system calls is unchanged in the output |
 | `text_relocations_e2e` | A library and a position-independent program whose code holds addresses that the loader fills in (`DT_TEXTREL`) work after the rewrite; a hook over such an instruction is refused |
+| `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |
 | `validate_e2e` | `--validate`: the time limit, the shared-memory segment being removed after a normal exit, a crash and a timeout, and a program with a handler from a library |

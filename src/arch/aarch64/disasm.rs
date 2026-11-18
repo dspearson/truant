@@ -613,8 +613,8 @@ impl Disassembler for AArch64Disassembler {
                 .flat_map(|s| s.kept_as_they_are())
                 .map(|(from, to)| (from & !3, to)),
         );
-        // So has the cancellable system call of a C library, for the handler of its
-        // cancellation signal.
+        // The cancellable system call of a C library stays where it is too, for the
+        // handler of its cancellation signal.
         exclusive.extend(cancellable.iter().copied());
         // And a word that the loader puts an address into is no place for a patch.
         exclusive.extend(relocated.iter().map(|&(from, to)| (from & !3, to)));

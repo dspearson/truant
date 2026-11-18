@@ -283,6 +283,15 @@ pub fn find_basic_blocks(
             restartable.len()
         );
     }
+    // The signal return trampoline is known to stack walkers by its bytes.
+    let trampolines = x86_blocks::signal_return_trampolines(&swept.instructions);
+    excluded.extend(trampolines.iter().copied());
+    if !trampolines.is_empty() {
+        tracing::debug!(
+            "{} signal return trampoline(s) are left as they are",
+            trampolines.len()
+        );
+    }
     // An instruction that the loader puts an address into stays where it is as well.
     let relocated = elf_targets::relocated_by_the_loader(&elf, region.va, region.end());
     excluded.extend(relocated.iter().copied());
@@ -293,8 +302,8 @@ pub fn find_basic_blocks(
             relocated.len()
         );
     }
-    // So has the cancellable system call of a C library, for the handler of its
-    // cancellation signal: see `x86_blocks::cancellable_syscalls`.
+    // The cancellable system call of a C library stays where it is too, for the handler
+    // of its cancellation signal: see `x86_blocks::cancellable_syscalls`.
     let mut cancellable = elf_targets::cancellable_syscalls(&elf);
     cancellable.retain(|&(start, end)| region.va <= start && end <= region.end());
     cancellable.extend(x86_blocks::cancellable_syscalls(&swept.instructions));

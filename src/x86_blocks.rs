@@ -184,6 +184,37 @@ pub fn cancellable_syscalls(instructions: &[Instruction]) -> Vec<(u64, u64)> {
     found
 }
 
+/// The signal return trampolines among `instructions` (64-bit code in ascending order),
+/// as `[start, end)` ranges: `mov $15, %rax; syscall`, the `__restore_rt` of a C library.
+///
+/// A signal handler returns into this code, and that return address is how a stack
+/// walker knows that the frame above is a signal frame: a debugger and the unwinder of
+/// GCC compare the bytes at the address with exactly these nine when nothing else tells
+/// them (a stripped file; musl has no unwind information for the routine). With a patch
+/// over them the frame is not recognised, and a backtrace out of a signal handler stops
+/// there or goes astray.
+pub fn signal_return_trampolines(instructions: &[Instruction]) -> Vec<(u64, u64)> {
+    /// `rt_sigreturn`.
+    const SIGRETURN: u64 = 15;
+    /// The length of `mov $imm32, %rax` in the form that is compared (`48 c7 c0`).
+    const MOV_LEN: usize = 7;
+    instructions
+        .windows(2)
+        .filter(|pair| {
+            let (mov, syscall) = (&pair[0], &pair[1]);
+            mov.mnemonic() == Mnemonic::Mov
+                && mov.len() == MOV_LEN
+                && mov.op0_kind() == OpKind::Register
+                && mov.op0_register() == Register::RAX
+                && mov.op1_kind() == OpKind::Immediate32to64
+                && mov.immediate(1) == SIGRETURN
+                && syscall.mnemonic() == Mnemonic::Syscall
+                && mov.next_ip() == syscall.ip()
+        })
+        .map(|pair| (pair[0].ip(), pair[1].next_ip()))
+        .collect()
+}
+
 /// Decode `code` (mapped at `text_va`) and collect leaders.
 ///
 /// `seeds` are addresses known to be entered from elsewhere. Those inside the text
@@ -1185,6 +1216,25 @@ mod tests {
             ("no moves", no_moves),
         ] {
             assert!(found(&code).is_empty(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_signal_return_trampoline_is_known_by_its_bytes() {
+        let found = |code: &[u8]| {
+            signal_return_trampolines(&sweep(code, TEXT_VA, 64, &no_seeds()).instructions)
+        };
+        // `ret`, then `mov $15, %rax; syscall` as glibc and musl have it.
+        let restore_rt = [0xc3, 0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        assert_eq!(found(&restore_rt), [(TEXT_VA + 1, TEXT_VA + 10)]);
+
+        // Another system call, the number in the short form (`mov $15, %eax`) that no
+        // stack walker looks for, and the number without a system call behind it.
+        let exit = [0x48, 0xc7, 0xc0, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        let short = [0xb8, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        let no_syscall = [0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0xc3];
+        for code in [&exit[..], &short[..], &no_syscall[..]] {
+            assert!(found(code).is_empty(), "{code:02x?}");
         }
     }
 
