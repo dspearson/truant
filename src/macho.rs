@@ -867,9 +867,25 @@ impl MachOContext {
 
                         // __TEXT,__text
                         if seg_of_sect == "__TEXT" && sectname == "__text" {
+                            // The loader maps the segment, and what runs at an address
+                            // are the bytes the segment has there. The rewrite patches
+                            // the bytes the section header points at: they have to be
+                            // the same ones, or a program that runs is rewritten into
+                            // one that does not. (Offset 0 is refused further down.)
                             if !inside_segment {
                                 bail!(
                                     "section {seg_of_sect},{sectname}: its segment {segname} has no size in memory, so the code is not loaded"
+                                );
+                            }
+                            let in_segment = fileoff.checked_add(sect_addr - vmaddr);
+                            let in_file_part = u64::from(sect_offset)
+                                .checked_add(sect_size)
+                                .is_some_and(|end| end <= fileoff.saturating_add(filesize));
+                            if sect_offset != 0
+                                && (in_segment != Some(u64::from(sect_offset)) || !in_file_part)
+                            {
+                                bail!(
+                                    "section {seg_of_sect},{sectname}: its header puts address 0x{sect_addr:x} (0x{sect_size:x} bytes) at file offset 0x{sect_offset:x}, but its segment {segname} (file offset 0x{fileoff:x}, 0x{filesize:x} bytes, address 0x{vmaddr:x}) does not have those bytes of the file there. The loader goes by the segment"
                                 );
                             }
                             text_section = Some(TextSection {
@@ -1702,6 +1718,17 @@ mod tests {
         // Nor can it be in a segment that is not mapped.
         let e = parse_error(|d| put_u64(d, SEGMENT + 32, 0));
         assert!(e.contains("so the code is not loaded"), "{e}");
+        // The header of the code and its segment have to mean the same bytes of the file:
+        // the loader runs what the segment has at an address.
+        let good = build_minimal_macho();
+        let offset = u32::from_le_bytes(good[SECTION + 48..SECTION + 52].try_into().unwrap());
+        for wrong in [offset + 4, offset - 4, offset + 0x10] {
+            let e = parse_error(|d| put_u32(d, SECTION + 48, wrong));
+            assert!(
+                e.contains("The loader goes by the segment"),
+                "{wrong:#x}: {e}"
+            );
+        }
     }
 
     /// A segment that is not mapped (no size in memory) can have contents in the file: the
