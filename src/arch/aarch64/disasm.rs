@@ -141,6 +141,100 @@ fn is_not_code(insn: &capstone::Insn) -> bool {
     matches!(insn.mnemonic(), Some(".byte" | "udf")) || insn.id().0 == 0
 }
 
+/// What the sweep keeps of a word of the text: the kind of instruction capstone takes it
+/// for, as far as the block analysis tells instructions apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordKind {
+    /// No instruction: a word capstone cannot decode, or `udf`.
+    NotCode,
+    B,
+    Br,
+    Ret,
+    Eret,
+    Bl,
+    Blr,
+    /// `b.<cond>`, `bc.<cond>` (the ARMv8.8 branch-consistent form), `cbz`, `cbnz`, `tbz`,
+    /// `tbnz`.
+    Conditional,
+    Adrp,
+    /// Any load whose mnemonic starts with `ldr`.
+    Ldr,
+    Other,
+}
+
+impl WordKind {
+    fn of(insn: &capstone::Insn) -> Self {
+        if insn.bytes().len() != 4 || is_not_code(insn) {
+            return Self::NotCode;
+        }
+        match insn.mnemonic().unwrap_or("") {
+            "b" => Self::B,
+            "br" => Self::Br,
+            "ret" => Self::Ret,
+            "eret" => Self::Eret,
+            "bl" => Self::Bl,
+            "blr" => Self::Blr,
+            "cbz" | "cbnz" | "tbz" | "tbnz" => Self::Conditional,
+            m if m.starts_with("b.") || m.starts_with("bc.") => Self::Conditional,
+            "adrp" => Self::Adrp,
+            m if m.starts_with("ldr") => Self::Ldr,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// How many words of the text capstone decodes in one go.
+const SWEEP_CHUNK_WORDS: usize = 4096;
+
+/// The kind of every whole word of the text, in address order.
+///
+/// Capstone hands back an array of decoded instructions: 240 bytes for each, and about two
+/// kilobytes more with operand details. Decoded in one go, a text of 19 MB took 10 GB that
+/// way, and one of 100 MB more than a machine has. So the text is decoded piece by piece,
+/// without details, and one byte per word is kept.
+fn sweep_words(cs: &Capstone, text: &[u8], text_va: u64) -> Result<Vec<WordKind>> {
+    let whole = text.len() - text.len() % 4;
+    // A word capstone says nothing about is no instruction. (In skipdata mode it says
+    // something about every word: what it cannot decode comes back as a four-byte
+    // pseudo-instruction.)
+    let mut kinds = vec![WordKind::NotCode; whole / 4];
+    for (i, chunk) in text[..whole].chunks(SWEEP_CHUNK_WORDS * 4).enumerate() {
+        let first = i * SWEEP_CHUNK_WORDS;
+        let chunk_va = text_va.wrapping_add(first as u64 * 4);
+        let insns = cs
+            .disasm_all(chunk, chunk_va)
+            .context("capstone disassembly failed")?;
+        for insn in insns.iter() {
+            let offset = insn.address().wrapping_sub(chunk_va);
+            if offset % 4 == 0
+                && let Some(kind) = kinds.get_mut(first + (offset / 4) as usize)
+            {
+                *kind = WordKind::of(insn);
+            }
+        }
+    }
+    Ok(kinds)
+}
+
+/// Where the PC-relative branch `word` at `va` goes: `B`, `BL`, `B.cond`, `BC.cond`, `CBZ`,
+/// `CBNZ`, `TBZ` and `TBNZ`. `None` for every other word.
+fn branch_target(word: u32, va: u64) -> Option<u64> {
+    // The offsets count words; each is sign-extended from its field.
+    let offset = if word & 0x7C00_0000 == 0x1400_0000 {
+        // B, BL: imm26
+        ((word & 0x03FF_FFFF) as i64) << 38 >> 36
+    } else if word & 0xFF00_0000 == 0x5400_0000 || word & 0x7E00_0000 == 0x3400_0000 {
+        // B.cond, BC.cond; CBZ, CBNZ: imm19 from bit 5
+        (((word >> 5) & 0x7_FFFF) as i64) << 45 >> 43
+    } else if word & 0x7E00_0000 == 0x3600_0000 {
+        // TBZ, TBNZ: imm14 from bit 5
+        (((word >> 5) & 0x3FFF) as i64) << 50 >> 48
+    } else {
+        return None;
+    };
+    Some(va.wrapping_add_signed(offset))
+}
+
 impl Disassembler for AArch64Disassembler {
     fn find_basic_blocks(
         &self,
@@ -180,10 +274,11 @@ impl Disassembler for AArch64Disassembler {
         let text_end = text_va.saturating_add(text_size as u64);
 
         // Initialize capstone for AArch64.
+        // Without operand details: the sweep wants to know what kind of instruction a word
+        // is, and where a branch goes is read from the word itself.
         let mut cs = Capstone::new()
             .arm64()
             .mode(arch::arm64::ArchMode::Arm)
-            .detail(true)
             .build()
             .context("failed to init capstone for AArch64")?;
         // A word that is not an instruction (data in the text, or an instruction capstone
@@ -220,9 +315,7 @@ impl Disassembler for AArch64Disassembler {
         let is_data = |va: u64| data.overlaps(va, va.saturating_add(4));
 
         // Phase 1: Linear sweep to collect instructions and branch targets.
-        let insns = cs
-            .disasm_all(text_bytes, text_va)
-            .context("capstone disassembly failed")?;
+        let kinds = sweep_words(&cs, text_bytes, text_va)?;
 
         let mut block_starts: BTreeSet<u64> = BTreeSet::new();
         let mut forbidden: HashSet<u64> = HashSet::new();
@@ -243,35 +336,28 @@ impl Disassembler for AArch64Disassembler {
             }
         }
 
-        // Collect instructions as a Vec for jump-table detection (need look-ahead).
-        let insn_vec: Vec<_> = insns.iter().collect();
-
         // Exclusive load-store sequences: the index and address of the latest
         // load-exclusive that has no store-exclusive yet, and the ranges found.
         let mut open_exclusive: Option<usize> = None;
         let mut exclusive_start = 0u64;
         let mut exclusive: Vec<(u64, u64)> = Vec::new();
 
-        for (idx, insn) in insn_vec.iter().enumerate() {
-            let va = insn.address();
+        for (idx, &kind) in kinds.iter().enumerate() {
+            let va = text_va.wrapping_add(idx as u64 * 4);
             // Literal pools and jump tables are data: their words are not instructions,
             // whatever they happen to look like.
             if is_data(va) {
                 continue;
             }
-            if insn.bytes().len() != 4 || is_not_code(insn) {
+            if kind == WordKind::NotCode {
                 not_code.push(va);
                 continue;
             }
-            let mnemonic = insn.mnemonic().unwrap_or("");
-
-            // Exclusive sequences: from a load-exclusive to the store-exclusive that
-            // follows it in the straight-line code.
             let raw = u32::from_le_bytes([
-                insn.bytes()[0],
-                insn.bytes()[1],
-                insn.bytes()[2],
-                insn.bytes()[3],
+                text_bytes[idx * 4],
+                text_bytes[idx * 4 + 1],
+                text_bytes[idx * 4 + 2],
+                text_bytes[idx * 4 + 3],
             ]);
             if let Some((target, size)) = literal_load(raw, va) {
                 literals.extend(
@@ -280,6 +366,9 @@ impl Disassembler for AArch64Disassembler {
                         .filter(|&word| word >= text_va && word < text_end),
                 );
             }
+
+            // Exclusive sequences: from a load-exclusive to the store-exclusive that
+            // follows it in the straight-line code.
             if is_load_exclusive(raw) {
                 open_exclusive = Some(idx);
                 exclusive_start = va;
@@ -291,58 +380,53 @@ impl Disassembler for AArch64Disassembler {
                     // Everything behind the load, up to and including the store.
                     exclusive.push((exclusive_start.saturating_add(4), va.saturating_add(4)));
                 }
-            } else if matches!(mnemonic, "b" | "br" | "ret" | "eret") {
+            } else if matches!(
+                kind,
+                WordKind::B | WordKind::Br | WordKind::Ret | WordKind::Eret
+            ) {
                 // Control does not run on from here into the next word.
                 open_exclusive = None;
             }
 
             // Classify instructions for block-start propagation.
-            let is_unconditional_branch =
-                matches!(mnemonic, "b" | "br" | "bl" | "blr" | "ret" | "eret");
-            // "b.<cond>", and "bc.<cond>" (the ARMv8.8 branch-consistent form).
-            let is_conditional_branch = mnemonic.starts_with("b.")
-                || mnemonic.starts_with("bc.")
-                || matches!(mnemonic, "cbz" | "cbnz" | "tbz" | "tbnz");
-
-            if is_unconditional_branch || is_conditional_branch {
+            let is_branch = matches!(
+                kind,
+                WordKind::B
+                    | WordKind::Br
+                    | WordKind::Bl
+                    | WordKind::Blr
+                    | WordKind::Ret
+                    | WordKind::Eret
+                    | WordKind::Conditional
+            );
+            if is_branch {
                 // The instruction after any branch starts a new block.
                 let next_va = va.saturating_add(4);
                 if next_va >= text_va && next_va < text_end {
                     block_starts.insert(next_va);
                 }
-
-                // Extract branch target from operand detail.
-                if let Ok(detail) = cs.insn_detail(insn) {
-                    let arch_detail = detail.arch_detail();
-                    let arm64_detail = arch_detail
-                        .arm64()
-                        .expect("instruction should have ARM64 detail when disassembled as ARM64");
-                    for op in arm64_detail.operands() {
-                        use capstone::arch::arm64::Arm64OperandType;
-                        if let Arm64OperandType::Imm(target) = op.op_type {
-                            let target_va = target as u64;
-                            if target_va >= text_va && target_va < text_end {
-                                block_starts.insert(target_va);
-                            }
-                        }
-                    }
+                // And so does the instruction a branch goes to, where the branch says it.
+                if let Some(target_va) = branch_target(raw, va)
+                    && target_va >= text_va
+                    && target_va < text_end
+                {
+                    block_starts.insert(target_va);
                 }
             }
 
             // Jump table detection: ADRP+LDR+BR patterns use computed branch
             // targets that can't be statically resolved. Forbid all three.
-            if mnemonic == "adrp" && idx + 2 < insn_vec.len() {
-                let next_mnemonic = insn_vec[idx + 1].mnemonic().unwrap_or("");
-                let next2_mnemonic = insn_vec[idx + 2].mnemonic().unwrap_or("");
-                if next_mnemonic.starts_with("ldr") && next2_mnemonic == "br" {
-                    forbidden.insert(va);
-                    forbidden.insert(insn_vec[idx + 1].address());
-                    forbidden.insert(insn_vec[idx + 2].address());
-                    tracing::debug!(
-                        "AArch64: jump table at 0x{:x} (adrp+ldr+br), marking forbidden",
-                        va
-                    );
-                }
+            if kind == WordKind::Adrp
+                && kinds.get(idx + 1) == Some(&WordKind::Ldr)
+                && kinds.get(idx + 2) == Some(&WordKind::Br)
+            {
+                forbidden.insert(va);
+                forbidden.insert(va.wrapping_add(4));
+                forbidden.insert(va.wrapping_add(8));
+                tracing::debug!(
+                    "AArch64: jump table at 0x{:x} (adrp+ldr+br), marking forbidden",
+                    va
+                );
             }
         }
 
@@ -598,6 +682,178 @@ impl Disassembler for AArch64Disassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capstone_for_tests(detail: bool) -> Capstone {
+        let mut cs = Capstone::new()
+            .arm64()
+            .mode(arch::arm64::ArchMode::Arm)
+            .detail(detail)
+            .build()
+            .expect("capstone");
+        cs.set_skipdata(true).expect("skipdata");
+        cs
+    }
+
+    /// A fixed pseudo-random sequence.
+    fn xorshift(seed: u64) -> impl FnMut() -> u32 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as u32
+        }
+    }
+
+    /// The sweep reads the target of a branch from the word itself. Capstone's operand
+    /// details, from which the targets used to be taken, say the same for every form of
+    /// branch: random operands, at a low, an ordinary and a high address.
+    #[test]
+    fn a_branch_target_read_from_the_word_is_the_one_capstone_names() {
+        use capstone::arch::arm64::Arm64OperandType;
+        let cs = capstone_for_tests(true);
+        // (fixed bits, bits that are operands, mnemonic or its prefix)
+        let forms: [(u32, u32, &str); 8] = [
+            (0x1400_0000, 0x03FF_FFFF, "b"),
+            (0x9400_0000, 0x03FF_FFFF, "bl"),
+            (0x5400_0000, 0x00FF_FFEF, "b."),
+            (0x5400_0010, 0x00FF_FFEF, "bc."),
+            (0x3400_0000, 0x80FF_FFFF, "cbz"),
+            (0x3500_0000, 0x80FF_FFFF, "cbnz"),
+            (0x3600_0000, 0x80FF_FFFF, "tbz"),
+            (0x3700_0000, 0x80FF_FFFF, "tbnz"),
+        ];
+        let mut next = xorshift(0x9E37_79B9_7F4A_7C15);
+        let mut checked = [0usize; 8];
+        for va in [0x1000u64, 0x40_1000, 0x7FFF_F7C0_0000] {
+            for _ in 0..2000 {
+                for (form, &(fixed, operands, mnemonic)) in forms.iter().enumerate() {
+                    let word = fixed | (next() & operands);
+                    let insns = cs.disasm_all(&word.to_le_bytes(), va).expect("decode");
+                    let insn = insns.iter().next().expect("one entry");
+                    let kind = WordKind::of(insn);
+                    if kind == WordKind::NotCode {
+                        // A form this capstone does not know is no branch for the sweep.
+                        continue;
+                    }
+                    assert!(
+                        insn.mnemonic().is_some_and(|m| m.starts_with(mnemonic)),
+                        "0x{word:08x} is {:?}",
+                        insn.mnemonic()
+                    );
+                    let detail = cs.insn_detail(insn).expect("detail");
+                    let immediates: Vec<u64> = detail
+                        .arch_detail()
+                        .arm64()
+                        .expect("arm64")
+                        .operands()
+                        .filter_map(|op| match op.op_type {
+                            Arm64OperandType::Imm(value) => Some(value as u64),
+                            _ => None,
+                        })
+                        .collect();
+                    // The target is the last immediate (a test-bit branch has the number
+                    // of the bit in front of it).
+                    assert_eq!(
+                        branch_target(word, va),
+                        immediates.last().copied(),
+                        "0x{word:08x} at 0x{va:x}: {:?} {:?}",
+                        insn.mnemonic(),
+                        insn.op_str()
+                    );
+                    checked[form] += 1;
+                }
+            }
+        }
+        // Every form but the ARMv8.8 one is known to any capstone.
+        for (form, &n) in checked.iter().enumerate() {
+            assert!(n == 6000 || form == 3, "form {form}: {n} checked");
+        }
+
+        // No other word has a target: the branches through a register, and no branches.
+        for word in [
+            0xD61F_0200u32, // br x16
+            0xD63F_0200,    // blr x16
+            0xD65F_03C0,    // ret
+            0xD69F_03E0,    // eret
+            0xD503_201F,    // nop
+            0x9000_0010,    // adrp x16, 0
+            0x1000_0010,    // adr x16, 0
+            0x5800_0050,    // ldr x16, <literal>
+            0xF940_0211,    // ldr x17, [x16]
+            0x0000_0000,    // udf #0
+        ] {
+            assert_eq!(branch_target(word, 0x40_1000), None, "0x{word:08x}");
+        }
+    }
+
+    /// The text is decoded in pieces. A word is of the same kind as when it is decoded
+    /// alone, wherever the pieces end: a jump through a table whose three instructions lie
+    /// on both sides of a boundary, words that are no instructions, and bytes behind the
+    /// last whole word.
+    #[test]
+    fn the_sweep_in_pieces_sees_what_a_sweep_of_single_words_sees() {
+        let cs = capstone_for_tests(false);
+        let mut next = xorshift(0x2545_F491_4F6C_DD1D);
+        // Two pieces and a bit: random words (many of them are no instructions) among
+        // instructions of every kind the sweep tells apart.
+        let known = [
+            0xD503_201Fu32, // nop
+            0x1400_0010,    // b
+            0x9400_0010,    // bl
+            0xD61F_0200,    // br x16
+            0xD63F_0200,    // blr x16
+            0xD65F_03C0,    // ret
+            0xD69F_03E0,    // eret
+            0x5400_0041,    // b.ne
+            0xB400_0040,    // cbz x0
+            0x3600_0040,    // tbz w0, #0
+            0x9000_0010,    // adrp x16
+            0xF940_0211,    // ldr x17, [x16]
+            0x0000_0000,    // udf
+            0xFFFF_FFFF,    // nothing
+        ];
+        let mut text_words: Vec<u32> = (0..SWEEP_CHUNK_WORDS * 2 + 77)
+            .map(|i| {
+                if i % 3 == 0 {
+                    next()
+                } else {
+                    known[next() as usize % known.len()]
+                }
+            })
+            .collect();
+        let boundary = SWEEP_CHUNK_WORDS;
+        text_words[boundary - 1] = 0x9000_0010; // adrp x16, 0
+        text_words[boundary] = 0xF940_0211; // ldr x17, [x16]
+        text_words[boundary + 1] = 0xD61F_0220; // br x17
+        let mut text: Vec<u8> = text_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        text.extend_from_slice(&[0x1F, 0x20, 0x03]); // three bytes of a fourth
+
+        let kinds = sweep_words(&cs, &text, 0x40_1000).expect("sweep");
+        assert_eq!(kinds.len(), text_words.len());
+        assert_eq!(
+            kinds[boundary - 1..boundary + 2],
+            [WordKind::Adrp, WordKind::Ldr, WordKind::Br]
+        );
+        let mut seen = std::collections::HashSet::new();
+        for (i, &word) in text_words.iter().enumerate() {
+            let va = 0x40_1000 + i as u64 * 4;
+            let insns = cs.disasm_all(&word.to_le_bytes(), va).expect("decode");
+            let alone = insns.iter().next().map_or(WordKind::NotCode, WordKind::of);
+            assert_eq!(kinds[i], alone, "word {i}: 0x{word:08x}");
+            seen.insert(format!("{alone:?}"));
+        }
+        // Every kind occurred.
+        assert_eq!(seen.len(), 11, "{seen:?}");
+
+        // Nothing to sweep: no words.
+        assert!(sweep_words(&cs, &[], 0x40_1000).expect("sweep").is_empty());
+        assert!(
+            sweep_words(&cs, &[0x1F, 0x20], 0x40_1000)
+                .expect("sweep")
+                .is_empty()
+        );
+    }
 
     #[test]
     fn exclusive_accesses_are_told_from_their_look_alikes() {
