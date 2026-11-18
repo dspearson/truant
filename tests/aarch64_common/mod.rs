@@ -107,6 +107,29 @@ pub const DATA_VA: u64 = 0x60_0000;
 /// [`build_elf`] plus, when `data` is not empty, a second `PT_LOAD` (read + write) at
 /// [`DATA_VA`] holding `data` and zeroes up to 4 KiB.
 pub fn build_elf_with_data(text: &[u8], entry: u64, symbols: &[Sym], data: &[u8]) -> Vec<u8> {
+    build_elf_with_named_data(text, entry, symbols, None, data)
+}
+
+/// [`build_elf_with_data`] with a section header for the data: a section `name` (read +
+/// write) at [`DATA_VA`] that holds exactly `data`.
+pub fn build_elf_with_section(
+    text: &[u8],
+    entry: u64,
+    symbols: &[Sym],
+    name: &str,
+    data: &[u8],
+) -> Vec<u8> {
+    assert!(!data.is_empty(), "a section needs contents");
+    build_elf_with_named_data(text, entry, symbols, Some(name), data)
+}
+
+fn build_elf_with_named_data(
+    text: &[u8],
+    entry: u64,
+    symbols: &[Sym],
+    data_section: Option<&str>,
+    data: &[u8],
+) -> Vec<u8> {
     assert!(data.len() <= 0x1000, "the data segment is one page");
     // String tables.
     let mut strtab = vec![0u8];
@@ -116,7 +139,9 @@ pub fn build_elf_with_data(text: &[u8], entry: u64, symbols: &[Sym], data: &[u8]
         strtab.extend_from_slice(s.name.as_bytes());
         strtab.push(0);
     }
-    let shstr_names = ["", ".text", ".symtab", ".strtab", ".shstrtab"];
+    let mut shstr_names = vec!["", ".text", ".symtab", ".strtab", ".shstrtab"];
+    shstr_names.extend(data_section);
+    let shnum = shstr_names.len();
     let mut shstrtab = vec![0u8];
     let mut shname = vec![0u32];
     for n in &shstr_names[1..] {
@@ -156,8 +181,8 @@ pub fn build_elf_with_data(text: &[u8], entry: u64, symbols: &[Sym], data: &[u8]
     let shdr_off = (shstrtab_off + shstrtab.len()).next_multiple_of(8);
     let note_off = 0x100usize; // inside the first page, after the program headers
     let load_filesz = text_end as u64;
-    // The data segment follows the five section headers, at a page boundary of the file.
-    let data_off = (shdr_off + 5 * 64).next_multiple_of(0x1000);
+    // The data segment follows the section headers, at a page boundary of the file.
+    let data_off = (shdr_off + shnum * 64).next_multiple_of(0x1000);
     let phnum: u16 = if data.is_empty() { 2 } else { 3 };
 
     let mut f: Vec<u8> = Vec::new();
@@ -175,7 +200,7 @@ pub fn build_elf_with_data(text: &[u8], entry: u64, symbols: &[Sym], data: &[u8]
     put16(&mut f, 56); // e_phentsize
     put16(&mut f, phnum); // e_phnum
     put16(&mut f, 64); // e_shentsize
-    put16(&mut f, 5); // e_shnum
+    put16(&mut f, shnum as u16); // e_shnum
     put16(&mut f, 4); // e_shstrndx
 
     // PT_LOAD: the headers and the text.
@@ -316,6 +341,23 @@ pub fn build_elf_with_data(text: &[u8], entry: u64, symbols: &[Sym], data: &[u8]
             entsize: 0,
         },
     );
+    if data_section.is_some() {
+        put_shdr(
+            &mut f,
+            Shdr {
+                name: shname[5],
+                ty: 1,
+                flags: 3, // SHF_WRITE | SHF_ALLOC
+                addr: DATA_VA,
+                off: data_off as u64,
+                size: data.len() as u64,
+                link: 0,
+                info: 0,
+                align: 8,
+                entsize: 0,
+            },
+        );
+    }
     if !data.is_empty() {
         f.resize(data_off, 0);
         f.extend_from_slice(data);

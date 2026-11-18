@@ -78,6 +78,9 @@ pub struct CodeFacts {
     pub function_starts: BTreeSet<u64>,
     /// Functions with an indirect jump whose targets are unknown, as `[start, end)`.
     pub tainted: Vec<(u64, u64)>,
+    /// What has to stay where it is because of a restartable sequence (see
+    /// [`elf_targets::RestartableSequence::kept_as_they_are`]), as `[start, end)`.
+    pub restartable: Vec<(u64, u64)>,
 }
 
 impl CodeFacts {
@@ -248,6 +251,16 @@ pub fn find_basic_blocks(
         elf_targets::between_functions(hints.function_ranges.clone(), region.va, region.end());
     let outside_functions = between.as_ref().map_or(0, Vec::len);
     excluded.extend(between.into_iter().flatten());
+    // A restartable sequence has to run where its descriptor says it is, and the signature
+    // in front of its abort handler is data: see `elf_targets::restartable_sequences`.
+    let restartable = elf_targets::restartable_sequences(&elf, data);
+    excluded.extend(restartable.iter().flat_map(|s| s.kept_as_they_are()));
+    if !restartable.is_empty() {
+        tracing::info!(
+            "{} restartable sequence(s) (rseq) are left as they are",
+            restartable.len()
+        );
+    }
 
     let allowed = match instrument_modules {
         Some(modules) => Some(Ranges::new(module_ranges(
@@ -299,6 +312,10 @@ pub fn find_basic_blocks(
         instruction_starts: swept.instructions.iter().map(|i| i.ip()).collect(),
         function_starts: hints.function_starts,
         tainted,
+        restartable: restartable
+            .iter()
+            .flat_map(|s| s.kept_as_they_are())
+            .collect(),
     });
     Ok(result)
 }

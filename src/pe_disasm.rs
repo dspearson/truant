@@ -531,6 +531,7 @@ pub fn find_basic_blocks_pe(
         instruction_starts: swept.instructions.iter().map(|i| i.ip()).collect(),
         function_starts,
         tainted,
+        restartable: Vec::new(),
     });
     Ok(result)
 }

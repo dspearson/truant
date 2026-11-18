@@ -401,6 +401,17 @@ Things to know:
   PE files of the system this was tried on has appended data.) The certificate table of a
   signed PE file is not repeated; the signature of a rewritten file is no longer valid anyway.
   Mach-O files are not treated: a signed one cannot have appended data.
+- Restartable sequences (`rseq(2)`) are left as they are. A program with a cache per CPU
+  (tcmalloc, anything built on librseq) updates it in short sequences that the kernel does not
+  let finish when it interrupts the thread inside one, and the kernel knows a sequence by its
+  addresses: the descriptors in the section `__rseq_cs` of an ELF file. Three things are
+  therefore not patched: the sequence, the instruction in front of it (it announces the
+  sequence, and the kernel takes the announcement back when it interrupts the thread outside
+  it), and the signature in front of the abort handler. The blocks of a sequence have no
+  coverage of their own. A hook or a persistent address whose patch would reach into one of
+  the three is refused on x86-64. On AArch64 it is not refused and must not be put there.
+  (None of the 10,629 ELF files of the system this was tried on has such a section; the test
+  program was written for it.)
 - The rewritten ELF file is no longer marked as compatible with the control-flow protections
   that its code can no longer run under: IBT and the shadow stack on x86-64, BTI and GCS on
   AArch64. The loader then leaves them off for the program. (A patched landing pad is a plain
@@ -762,6 +773,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, and what is said about code that is not instrumented |
 | `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry in front of the loadable segments or without a spare dynamic entry, a program that looks up its own build ID, rewriting an already rewritten binary, command-line behaviour |
 | `appended_data_e2e` | A program that reads data appended to its own file (from the end of the file and behind its image) finds it after the rewrite: ELF natively, PE under Wine |
+| `restartable_sequence_e2e` | A restartable sequence (`rseq(2)`) that waits for a signal is aborted by the kernel every time, before and after the rewrite; the sequence, the instruction that announces it and the signature of its abort handler are the bytes they were; a hook that would reach into them is refused |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |
 | `validate_e2e` | `--validate`: the time limit, the shared-memory segment being removed after a normal exit, a crash and a timeout, and a program with a handler from a library |
@@ -774,7 +786,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads), symbol resolution, vector state, the C header |
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
-| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive sequences, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
+| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
 | `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
 

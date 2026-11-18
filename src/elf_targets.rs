@@ -157,6 +157,111 @@ pub fn other_code_sections(
     out
 }
 
+/// A restartable sequence of the file: its code is `[start, end)`, and `abort` is where
+/// the kernel sends the thread when it does not let the sequence finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartableSequence {
+    pub start: u64,
+    pub end: u64,
+    pub abort: u64,
+}
+
+impl RestartableSequence {
+    /// The bytes that have to stay where they are, as `[from, to)` ranges:
+    ///
+    /// * the sequence;
+    /// * the byte in front of it, which stands for the instruction it ends. That
+    ///   instruction announces the sequence: it stores the address of the descriptor. The
+    ///   kernel takes the announcement back when it interrupts the thread outside the
+    ///   sequence, so nothing may run between the two. Displaced, the store would be
+    ///   followed by the jump back to the sequence;
+    /// * the signature in front of the abort handler, which the kernel compares before it
+    ///   sends the thread there.
+    pub fn kept_as_they_are(&self) -> [(u64, u64); 2] {
+        [
+            (self.start.saturating_sub(1), self.end),
+            (self.abort.saturating_sub(4), self.abort),
+        ]
+    }
+}
+
+/// The restartable sequences of the file (`rseq(2)`), from the descriptors in its
+/// `__rseq_cs` section, which is where librseq, the kernel's own examples and tcmalloc put
+/// them.
+///
+/// A restartable sequence is a short stretch of code that the kernel restarts at its abort
+/// handler when the thread is preempted, migrated or gets a signal while its program
+/// counter is inside the stretch: per-CPU data is updated that way without a lock. The
+/// stretch is named by address in a descriptor, and the kernel takes the abort handler
+/// only if the four bytes in front of it are a signature that the thread has registered.
+///
+/// Neither survives a patch. An instruction that is moved to a trampoline runs outside the
+/// stretch, where the kernel no longer restarts anything: the sequence then finishes with
+/// data that is stale. And the signature, which the linear sweep takes for an instruction
+/// like every other, must not be overwritten: the kernel ends the program at the first
+/// abort when it is not there.
+pub fn restartable_sequences(elf: &Elf, data: &[u8]) -> Vec<RestartableSequence> {
+    use goblin::elf::header::{EM_AARCH64, EM_X86_64};
+    use goblin::elf::section_header::SHT_PROGBITS;
+    const R_AARCH64_RELATIVE: u32 = 1027;
+    let relative = match elf.header.e_machine {
+        EM_X86_64 => R_X86_64_RELATIVE,
+        EM_AARCH64 => R_AARCH64_RELATIVE,
+        _ => return Vec::new(),
+    };
+
+    let mut sequences = Vec::new();
+    for sh in &elf.section_headers {
+        if sh.sh_type != SHT_PROGBITS || elf.shdr_strtab.get_at(sh.sh_name) != Some("__rseq_cs") {
+            continue;
+        }
+        let Some(bytes) = section_bytes(data, sh.sh_offset, sh.sh_size) else {
+            continue;
+        };
+        // In a position-independent file the addresses are filled in when it is loaded.
+        // The relocation has the address then; the word in the file need not.
+        let section = sh.sh_addr..sh.sh_addr.saturating_add(sh.sh_size);
+        let relocated: HashMap<u64, u64> = elf
+            .dynrelas
+            .iter()
+            .filter(|r| r.r_type == relative && section.contains(&r.r_offset))
+            .map(|r| (r.r_offset, r.r_addend.unwrap_or(0) as u64))
+            .collect();
+        sequences.extend(described_sequences(sh.sh_addr, bytes, &relocated));
+    }
+    sequences
+}
+
+/// The sequences that the descriptors in `bytes` describe, a `__rseq_cs` section loaded at
+/// `section_va`. A descriptor is 32 bytes: version and flags (4 bytes each), the start of
+/// the sequence, its length, and its abort handler. `relocated` has the addresses that
+/// are filled in at load time, by the address of the word they go to.
+fn described_sequences(
+    section_va: u64,
+    bytes: &[u8],
+    relocated: &HashMap<u64, u64>,
+) -> Vec<RestartableSequence> {
+    const DESCRIPTOR: usize = 32;
+    let mut sequences = Vec::new();
+    for (i, descriptor) in bytes.as_chunks::<DESCRIPTOR>().0.iter().enumerate() {
+        let at = section_va.saturating_add((i * DESCRIPTOR) as u64);
+        let in_file = |field: usize| {
+            u64::from_le_bytes(descriptor[field..field + 8].try_into().expect("8 bytes"))
+        };
+        let address = |field: usize| {
+            relocated
+                .get(&at.saturating_add(field as u64))
+                .copied()
+                .unwrap_or_else(|| in_file(field))
+        };
+        let (start, len, abort) = (address(8), in_file(16), address(24));
+        if let Some(end) = start.checked_add(len).filter(|_| len > 0) {
+            sequences.push(RestartableSequence { start, end, abort });
+        }
+    }
+    sequences
+}
+
 /// Gather indirect-entry hints for the text region of `elf`.
 pub fn collect(
     ctx: &ElfContext,
@@ -777,6 +882,54 @@ mod tests {
         assert_eq!(r.pos, 4);
         // Omitted
         assert_eq!(read_encoded(&mut Reader::new(&[], 0), DW_EH_PE_OMIT), None);
+    }
+
+    /// A descriptor as the assembler writes it.
+    fn rseq_descriptor(start: u64, len: u64, abort: u64) -> Vec<u8> {
+        let mut bytes = vec![0u8; 8];
+        for field in [start, len, abort] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn restartable_sequences_are_read_from_their_descriptors() {
+        let seq = |start, end, abort| RestartableSequence { start, end, abort };
+        // Addresses in the file itself: a program at a fixed address, or a linker that
+        // writes them there as well (GNU ld).
+        let section = [
+            rseq_descriptor(0x1174, 0x12, 0x12e7),
+            rseq_descriptor(0x2000, 0x40, 0x2100),
+        ]
+        .concat();
+        let none = HashMap::new();
+        assert_eq!(
+            described_sequences(0x4040, &section, &none),
+            [seq(0x1174, 0x1186, 0x12e7), seq(0x2000, 0x2040, 0x2100)]
+        );
+        assert_eq!(
+            seq(0x1174, 0x1186, 0x12e7).kept_as_they_are(),
+            [(0x1173, 0x1186), (0x12e3, 0x12e7)]
+        );
+
+        // Addresses that only the relocations have (lld leaves the words empty). The
+        // length is a number and is in the file.
+        let empty = rseq_descriptor(0, 0x12, 0);
+        let relocated = HashMap::from([(0x4040 + 8, 0x1174), (0x4040 + 24, 0x12e7)]);
+        assert_eq!(
+            described_sequences(0x4040, &empty, &relocated),
+            [seq(0x1174, 0x1186, 0x12e7)]
+        );
+
+        // No length, a length that leaves the address space, and half a descriptor.
+        let odd = [
+            rseq_descriptor(0x1000, 0, 0x1100),
+            rseq_descriptor(u64::MAX - 4, 0x10, 0x1100),
+            rseq_descriptor(0x3000, 8, 0x3100)[..20].to_vec(),
+        ]
+        .concat();
+        assert!(described_sequences(0x4040, &odd, &none).is_empty());
     }
 
     #[test]

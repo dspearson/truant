@@ -370,6 +370,7 @@ pub fn find_basic_blocks_macho(
         instruction_starts: swept.instructions.iter().map(|i| i.ip()).collect(),
         function_starts: hints.function_starts,
         tainted,
+        restartable: Vec::new(),
     });
     Ok(result)
 }

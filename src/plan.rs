@@ -174,6 +174,20 @@ fn check_against_code(w: &Window, facts: &CodeFacts) -> Result<()> {
             w.len
         );
     }
+    if let Some(&(from, to)) = facts
+        .restartable
+        .iter()
+        .find(|&&(from, to)| w.va < to && from < w.end())
+    {
+        bail!(
+            "{} reaches into a restartable sequence (rseq) or what belongs to one \
+             (0x{from:x}..0x{to:x}). The kernel knows such a sequence by its addresses and \
+             does not let it finish when it interrupts the thread inside it; the part of it \
+             that would run in a trampoline is not inside it for the kernel. Choose a \
+             target outside the sequence",
+            w.describe()
+        );
+    }
     if facts.is_tainted(w.va) {
         tracing::warn!(
             "{} is inside a function with an indirect jump whose targets could not be \
@@ -487,6 +501,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("persistent"), "{err}");
+    }
+
+    #[test]
+    fn a_window_that_reaches_into_a_restartable_sequence_is_rejected() {
+        // The sequence is 0x1010..0x1020, announced by the instruction at 0x100c; the
+        // signature of its abort handler is 0x1030..0x1034.
+        let starts: Vec<u64> = (0x1000..0x1040).step_by(4).collect();
+        let mut f = facts(&starts, &[0x1000]);
+        f.restartable = vec![(0x100f, 0x1020), (0x1030, 0x1034)];
+        for target in [0x1008, 0x100c, 0x1010, 0x101c, 0x102c, 0x1030] {
+            let err = reconcile(vec![], &[hook(target, 8)], None, Some(&f)).unwrap_err();
+            assert!(err.to_string().contains("restartable sequence"), "{err}");
+            let persistent = Some(PersistentWindow { va: target, len: 8 });
+            let err = reconcile(vec![], &[], persistent, Some(&f)).unwrap_err();
+            assert!(err.to_string().contains("restartable sequence"), "{err}");
+        }
+        // In front of the instruction that announces it, behind the sequence, and at the
+        // abort handler itself.
+        for target in [0x1004, 0x1020, 0x1028, 0x1034] {
+            reconcile(vec![], &[hook(target, 8)], None, Some(&f))
+                .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
+        }
     }
 
     #[test]

@@ -373,13 +373,14 @@ impl Disassembler for AArch64Disassembler {
         let is_data = |va: u64| data.overlaps(va, va.saturating_add(4));
 
         // Code in other sections of an ELF file, and where it enters the text.
-        let other_code = match ctx
+        // And its restartable sequences (see `elf_targets::restartable_sequences`).
+        let (other_code, restartable) = match ctx
             .as_any()
             .downcast_ref::<crate::elf_impl::context::ElfBinaryContext>()
         {
             Some(elf_ctx) => goblin::elf::Elf::parse(binary_data)
                 .map(|elf| {
-                    crate::elf_targets::other_code_sections(
+                    let other_code = crate::elf_targets::other_code_sections(
                         elf_ctx.inner(),
                         &elf,
                         binary_data,
@@ -388,11 +389,19 @@ impl Disassembler for AArch64Disassembler {
                             file_offset: text_offset,
                             size: text_size,
                         },
-                    )
+                    );
+                    let restartable = crate::elf_targets::restartable_sequences(&elf, binary_data);
+                    (other_code, restartable)
                 })
                 .unwrap_or_default(),
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
+        if !restartable.is_empty() {
+            tracing::info!(
+                "{} restartable sequence(s) (rseq) are left as they are",
+                restartable.len()
+            );
+        }
         let entered = entered_from_other_code(binary_data, &other_code, text_va, text_end);
         crate::disasm::report_other_code(&other_code, text_size, entered.len());
 
@@ -517,6 +526,16 @@ impl Disassembler for AArch64Disassembler {
         // exclusive monitor on real cores, the store never succeeds, and the retry loop
         // never ends. Such starts are dropped: the sequence stays in the block around it
         // (the load-exclusive itself may still start a block: the trampoline runs it last).
+        // A restartable sequence must run where its descriptor says it is, the instruction
+        // in front of it has to stay there, and the word in front of its abort handler is
+        // a signature the kernel looks for: neither a block start nor a patch may fall
+        // into them either.
+        exclusive.extend(
+            restartable
+                .iter()
+                .flat_map(|s| s.kept_as_they_are())
+                .map(|(from, to)| (from & !3, to)),
+        );
         let exclusive = Ranges::new(exclusive);
         block_starts.retain(|&va| !exclusive.overlaps(va, va.saturating_add(1)));
 
@@ -635,7 +654,8 @@ impl Disassembler for AArch64Disassembler {
             // has to be code of the same text: an ADRP at the end of a stretch of code is
             // displaced alone, the data behind it stays where it is. It must not be a block
             // start either (something branches to it independently), nor a place that
-            // code in another section branches to.
+            // code in another section branches to, nor an instruction that has to stay
+            // where it is (the one in front of a restartable sequence).
             let window = |va: u64| -> (usize, bool) {
                 let raw = word_at(va).unwrap_or(0);
                 let next_va = va.saturating_add(4);
@@ -647,6 +667,7 @@ impl Disassembler for AArch64Disassembler {
                     && !is_data(next_va)
                     && !literals.contains(&next_va)
                     && !is_not_code_word(next_va)
+                    && !exclusive.overlaps(next_va, next_va.saturating_add(1))
                     && let Some(next) = word_at(next_va)
                 {
                     // What is read through the page address the ADRP computed is a
