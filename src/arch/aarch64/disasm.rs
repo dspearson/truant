@@ -373,11 +373,12 @@ impl Disassembler for AArch64Disassembler {
         let is_data = |va: u64| data.overlaps(va, va.saturating_add(4));
 
         // Code in other sections of an ELF file, and where it enters the text.
-        // And its restartable sequences (see `elf_targets::restartable_sequences`).
-        let (other_code, restartable) = match ctx
+        // And its restartable sequences (see `elf_targets::restartable_sequences`) and
+        // tracing probes (see `elf_targets::tracing_probes`).
+        let (other_code, restartable, probes) = match ctx
             .as_any()
-            .downcast_ref::<crate::elf_impl::context::ElfBinaryContext>()
-        {
+            .downcast_ref::<crate::elf_impl::context::ElfBinaryContext>(
+        ) {
             Some(elf_ctx) => goblin::elf::Elf::parse(binary_data)
                 .map(|elf| {
                     let other_code = crate::elf_targets::other_code_sections(
@@ -391,10 +392,14 @@ impl Disassembler for AArch64Disassembler {
                         },
                     );
                     let restartable = crate::elf_targets::restartable_sequences(&elf, binary_data);
-                    (other_code, restartable)
+                    let probes: HashSet<u64> =
+                        crate::elf_targets::tracing_probes(&elf, binary_data)
+                            .into_iter()
+                            .collect();
+                    (other_code, restartable, probes)
                 })
                 .unwrap_or_default(),
-            None => (Vec::new(), Vec::new()),
+            None => Default::default(),
         };
         if !restartable.is_empty() {
             tracing::info!(
@@ -655,7 +660,9 @@ impl Disassembler for AArch64Disassembler {
             // displaced alone, the data behind it stays where it is. It must not be a block
             // start either (something branches to it independently), nor a place that
             // code in another section branches to, nor an instruction that has to stay
-            // where it is (the one in front of a restartable sequence).
+            // where it is: the one in front of a restartable sequence, and a tracing probe
+            // (a tracer writes a breakpoint over that NOP, which has to be run for the
+            // probe to be seen; behind a patch of two instructions it is not).
             let window = |va: u64| -> (usize, bool) {
                 let raw = word_at(va).unwrap_or(0);
                 let next_va = va.saturating_add(4);
@@ -668,6 +675,7 @@ impl Disassembler for AArch64Disassembler {
                     && !literals.contains(&next_va)
                     && !is_not_code_word(next_va)
                     && !exclusive.overlaps(next_va, next_va.saturating_add(1))
+                    && !probes.contains(&next_va)
                     && let Some(next) = word_at(next_va)
                 {
                     // What is read through the page address the ADRP computed is a

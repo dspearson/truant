@@ -371,6 +371,7 @@ pub fn find_basic_blocks_macho(
         function_starts: hints.function_starts,
         tainted,
         restartable: Vec::new(),
+        probes: BTreeSet::new(),
     });
     Ok(result)
 }

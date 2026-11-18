@@ -262,6 +262,80 @@ fn described_sequences(
     sequences
 }
 
+/// The tracing probes of the file (SDT probes, USDT), from the notes of its
+/// `.note.stapsdt` section: the address of each.
+///
+/// A probe is a NOP in the code and a note that says where it is. `perf`, bpftrace and
+/// SystemTap put a breakpoint over the NOP while somebody traces the program. The address
+/// therefore has to stay the first byte of an instruction: a breakpoint that is written
+/// into the middle of a patch changes where its jump goes.
+pub fn tracing_probes(elf: &Elf, data: &[u8]) -> Vec<u64> {
+    use goblin::elf::section_header::SHT_NOTE;
+    let named = |name: &str| {
+        elf.section_headers
+            .iter()
+            .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(name))
+    };
+    let Some(bytes) = named(".note.stapsdt")
+        .filter(|sh| sh.sh_type == SHT_NOTE)
+        .and_then(|sh| section_bytes(data, sh.sh_offset, sh.sh_size))
+    else {
+        return Vec::new();
+    };
+    described_probes(bytes, named(".stapsdt.base").map(|sh| sh.sh_addr))
+}
+
+/// The addresses in the probe notes `notes`. A note says where its probe is and where the
+/// section `.stapsdt.base` was when it was written; `base` is where that section is now.
+/// A tool that moves the code of a finished file (prelink) leaves the notes as they are,
+/// and the difference of the two puts the address right.
+fn described_probes(notes: &[u8], base: Option<u64>) -> Vec<u64> {
+    const NT_STAPSDT: usize = 3;
+    let word = |at: usize| {
+        let bytes = notes.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().expect("4 bytes")) as usize)
+    };
+    let mut probes = Vec::new();
+    let mut at = 0usize;
+    // A note: the lengths of its name and of its description, its type, then the two,
+    // each padded to four bytes.
+    while let (Some(name_len), Some(desc_len), Some(kind)) = (
+        word(at),
+        at.checked_add(4).and_then(word),
+        at.checked_add(8).and_then(word),
+    ) {
+        let Some((name_at, desc_at, next)) = (|| {
+            let name_at = at.checked_add(12)?;
+            let desc_at = name_at.checked_add(name_len.checked_next_multiple_of(4)?)?;
+            let next = desc_at.checked_add(desc_len.checked_next_multiple_of(4)?)?;
+            Some((name_at, desc_at, next))
+        })() else {
+            break;
+        };
+        let name = notes.get(name_at..name_at.saturating_add(name_len));
+        let desc = notes.get(desc_at..desc_at.saturating_add(desc_len));
+        // The description: the address of the probe, the address of the base section, the
+        // address of a counter (or zero), then the names and the arguments as text.
+        if kind == NT_STAPSDT
+            && name == Some(b"stapsdt\0")
+            && let Some(desc) = desc
+            && let Some((addresses, _)) = desc.split_first_chunk::<16>()
+        {
+            let field =
+                |i: usize| u64::from_le_bytes(addresses[i..i + 8].try_into().expect("8 bytes"));
+            let (probe, written_base) = (field(0), field(8));
+            probes.push(match base {
+                Some(base) if written_base != 0 => {
+                    probe.wrapping_add(base.wrapping_sub(written_base))
+                }
+                _ => probe,
+            });
+        }
+        at = next;
+    }
+    probes
+}
+
 /// Gather indirect-entry hints for the text region of `elf`.
 pub fn collect(
     ctx: &ElfContext,
@@ -882,6 +956,63 @@ mod tests {
         assert_eq!(r.pos, 4);
         // Omitted
         assert_eq!(read_encoded(&mut Reader::new(&[], 0), DW_EH_PE_OMIT), None);
+    }
+
+    /// A probe note as `<sys/sdt.h>` writes it.
+    fn probe_note(probe: u64, base: u64, names: &[u8]) -> Vec<u8> {
+        let mut desc = Vec::new();
+        for field in [probe, base, 0] {
+            desc.extend_from_slice(&field.to_le_bytes());
+        }
+        desc.extend_from_slice(names);
+        let mut note = Vec::new();
+        for word in [8u32, desc.len() as u32, 3] {
+            note.extend_from_slice(&word.to_le_bytes());
+        }
+        note.extend_from_slice(b"stapsdt\0");
+        note.extend_from_slice(&desc);
+        note.resize(note.len().next_multiple_of(4), 0);
+        note
+    }
+
+    #[test]
+    fn tracing_probes_are_read_from_their_notes() {
+        let notes = [
+            probe_note(0x939e4, 0x1b6060, b"libc\0cond_broadcast\08@%rdi\0"),
+            probe_note(0xa26fc, 0x1b6060, b"libc\0memory_heap_more\0\0"),
+        ]
+        .concat();
+        assert_eq!(described_probes(&notes, Some(0x1b6060)), [0x939e4, 0xa26fc]);
+        assert_eq!(described_probes(&notes, None), [0x939e4, 0xa26fc]);
+        // The code was moved up by 0x1000 after the notes were written.
+        assert_eq!(described_probes(&notes, Some(0x1b7060)), [0x949e4, 0xa36fc]);
+
+        // A note of another kind or owner between two probes is passed over.
+        let mut other = probe_note(0x1000, 0, b"a\0b\0\0");
+        other[8] = 4;
+        let mut owner = probe_note(0x2000, 0, b"a\0b\0\0");
+        owner[12..19].copy_from_slice(b"another");
+        let mixed = [other, owner, probe_note(0x3000, 0, b"a\0b\0\0")].concat();
+        assert_eq!(described_probes(&mixed, None), [0x3000]);
+
+        // Half a note, a description shorter than its two addresses, and lengths that
+        // lead out of the section or out of the address space.
+        let whole = probe_note(0x4000, 0, b"a\0b\0\0");
+        assert!(described_probes(&whole[..whole.len() - 8], None).is_empty());
+        let mut short = probe_note(0x4000, 0, b"");
+        short[4..8].copy_from_slice(&12u32.to_le_bytes());
+        assert!(described_probes(&short, None).is_empty());
+        for (at, len) in [
+            (0, u32::MAX),
+            (4, u32::MAX),
+            (0, u32::MAX - 2),
+            (4, 0x8000_0000),
+        ] {
+            let mut odd = whole.clone();
+            odd[at..at + 4].copy_from_slice(&len.to_le_bytes());
+            assert!(described_probes(&odd, None).is_empty());
+        }
+        assert!(described_probes(&[], None).is_empty());
     }
 
     /// A descriptor as the assembler writes it.

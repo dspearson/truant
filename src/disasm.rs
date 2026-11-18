@@ -81,6 +81,8 @@ pub struct CodeFacts {
     /// What has to stay where it is because of a restartable sequence (see
     /// [`elf_targets::RestartableSequence::kept_as_they_are`]), as `[start, end)`.
     pub restartable: Vec<(u64, u64)>,
+    /// The tracing probes in the text (see [`elf_targets::tracing_probes`]).
+    pub probes: BTreeSet<u64>,
 }
 
 impl CodeFacts {
@@ -237,6 +239,20 @@ pub fn find_basic_blocks(
     // A block ends at any entry or boundary.
     let mut leaders = entries.clone();
     leaders.extend(swept.boundaries.iter().copied());
+    // And in front of a tracing probe: a tracer writes a breakpoint there, which must not
+    // fall into the middle of a patch. (The probe is a NOP, and what follows a NOP is an
+    // entry: the block that begins at the probe is that one byte, too short for a patch.)
+    let probes: BTreeSet<u64> = elf_targets::tracing_probes(&elf, data)
+        .into_iter()
+        .filter(|&probe| region.va <= probe && probe < region.end())
+        .collect();
+    if !probes.is_empty() {
+        tracing::info!(
+            "{} tracing probe(s) (SDT) stay usable: no coverage patch reaches over one",
+            probes.len()
+        );
+    }
+    leaders.extend(probes.iter().copied());
 
     // The PLT is not application code, and a jump table in the text is not code at all.
     let mut excluded: Vec<(u64, u64)> = ctx
@@ -316,6 +332,7 @@ pub fn find_basic_blocks(
             .iter()
             .flat_map(|s| s.kept_as_they_are())
             .collect(),
+        probes,
     });
     Ok(result)
 }

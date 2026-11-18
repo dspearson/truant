@@ -188,6 +188,14 @@ fn check_against_code(w: &Window, facts: &CodeFacts) -> Result<()> {
             w.describe()
         );
     }
+    if let Some(probe) = facts.probes.range(w.va + 1..w.end()).next() {
+        tracing::warn!(
+            "{} overwrites the tracing probe (SDT) at 0x{probe:x}. Do not trace that probe \
+             in the rewritten file: the breakpoint of the tracer would be written into the \
+             patch",
+            w.describe()
+        );
+    }
     if facts.is_tainted(w.va) {
         tracing::warn!(
             "{} is inside a function with an indirect jump whose targets could not be \

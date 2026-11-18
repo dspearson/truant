@@ -111,7 +111,8 @@ pub fn build_elf_with_data(text: &[u8], entry: u64, symbols: &[Sym], data: &[u8]
 }
 
 /// [`build_elf_with_data`] with a section header for the data: a section `name` (read +
-/// write) at [`DATA_VA`] that holds exactly `data`.
+/// write) at [`DATA_VA`] that holds exactly `data`. A name that begins with `.note` makes
+/// it a note section.
 pub fn build_elf_with_section(
     text: &[u8],
     entry: u64,
@@ -341,13 +342,13 @@ fn build_elf_with_named_data(
             entsize: 0,
         },
     );
-    if data_section.is_some() {
+    if let Some(name) = data_section {
         put_shdr(
             &mut f,
             Shdr {
                 name: shname[5],
-                ty: 1,
-                flags: 3, // SHF_WRITE | SHF_ALLOC
+                ty: if name.starts_with(".note") { 7 } else { 1 }, // SHT_NOTE, SHT_PROGBITS
+                flags: 3,                                          // SHF_WRITE | SHF_ALLOC
                 addr: DATA_VA,
                 off: data_off as u64,
                 size: data.len() as u64,
