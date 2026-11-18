@@ -942,6 +942,12 @@ pub fn patch(
                 file_end,
                 segment_size,
             )?;
+            if keep_loads_in_order(&mut data, ctx, entry.phdr_index)? {
+                tracing::info!(
+                    "the program header entry that was reused stood in front of other \
+                     loadable segments: moved the entry of the new segment behind them"
+                );
+            }
         }
         PhdrStrategy::AppendInPlace => {
             let new_phdr_offset = ctx.e_phoff + (ctx.e_phnum as u64) * ctx.phdr_entry_size;
@@ -1233,6 +1239,50 @@ fn choose_phdr_strategy(ctx: &ElfContext, file_len: u64) -> PhdrStrategy {
         PhdrStrategy::AppendInPlace
     } else {
         PhdrStrategy::Relocate
+    }
+}
+
+/// Put the entry of the new segment, which was written over entry `index` of the program
+/// header table, behind the last other `PT_LOAD` entry. Returns whether it had to move.
+///
+/// The new segment lies above every other one, and the loadable segments of a file have
+/// to stand in the table in the order of their addresses. The loader of glibc sizes the
+/// mapping of a library from the first and the last of them (a library whose highest
+/// segment stands first is refused: "failed to map segment from shared object"), and so
+/// did Linux before 5.18 for a position-independent program. Most linkers write the
+/// `PT_NOTE` entries behind the loadable segments, where turning one into the new segment
+/// keeps the order. Go's linker writes its note entry in front of them, and so may others.
+fn keep_loads_in_order(data: &mut [u8], ctx: &ElfContext, index: usize) -> Result<bool> {
+    let entry = ctx.phdr_entry_size as usize;
+    let count = usize::from(ctx.e_phnum);
+    let table = usize::try_from(ctx.e_phoff).ok().and_then(|start| {
+        let len = count.checked_mul(entry)?;
+        data.get_mut(start..start.checked_add(len)?)
+    });
+    match table {
+        Some(table) if entry >= 4 && index < count => {
+            Ok(move_behind_last_load(table, entry, index))
+        }
+        _ => bail!("program header entry {index} is not in the table of the file"),
+    }
+}
+
+/// [`keep_loads_in_order`] on the `table` itself, whose entries are `entry` bytes each.
+///
+/// The entries between the two places move up by one: their order among themselves, which
+/// is all that matters for them, stays as it was. Nothing refers to an entry by its place.
+fn move_behind_last_load(table: &mut [u8], entry: usize, index: usize) -> bool {
+    const PT_LOAD: u32 = 1;
+    let is_load = |i: usize| table[i * entry..i * entry + 4] == PT_LOAD.to_le_bytes();
+    let last_load = (0..table.len() / entry)
+        .rev()
+        .find(|&i| i != index && is_load(i));
+    match last_load {
+        Some(last) if last > index => {
+            table[index * entry..(last + 1) * entry].rotate_left(entry);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1693,6 +1743,96 @@ mod tests {
         elf.extend_from_slice(&lookalike);
         assert_eq!(strip_feature_marks(&mut elf, AARCH64_BTI_GCS), 0);
         assert_eq!(&elf[at..], &lookalike[..]);
+    }
+
+    /// A program header table: one entry for each (type, address).
+    fn phdr_table(entries: &[(u32, u64)]) -> Vec<u8> {
+        let mut table = Vec::new();
+        for &(p_type, vaddr) in entries {
+            let mut ph = [0u8; 56];
+            ph[..4].copy_from_slice(&p_type.to_le_bytes());
+            ph[16..24].copy_from_slice(&vaddr.to_le_bytes());
+            table.extend_from_slice(&ph);
+        }
+        table
+    }
+
+    /// The entries of `table` as (type, address).
+    fn phdr_entries(table: &[u8]) -> Vec<(u32, u64)> {
+        table
+            .as_chunks::<56>()
+            .0
+            .iter()
+            .map(|ph| {
+                (
+                    u32::from_le_bytes(ph[..4].try_into().unwrap()),
+                    u64::from_le_bytes(ph[16..24].try_into().unwrap()),
+                )
+            })
+            .collect()
+    }
+
+    /// The new segment is the highest one. When the entry it was written over stood in
+    /// front of other loadable segments (Go's linker writes its note entry first), the
+    /// table named the highest segment first, and glibc refused to load such a library.
+    #[test]
+    fn the_entry_of_the_new_segment_goes_behind_the_other_loadable_segments() {
+        const PHDR: u32 = 6;
+        const INTERP: u32 = 3;
+        const LOAD: u32 = 1;
+        const DYNAMIC: u32 = 2;
+        const STACK: u32 = 0x6474_e551;
+        let new = (LOAD, 0x9000);
+
+        // PHDR INTERP NOTE LOAD LOAD DYNAMIC STACK, the note already turned into the entry
+        // of the new segment.
+        let mut table = phdr_table(&[
+            (PHDR, 0x40),
+            (INTERP, 0x200),
+            new,
+            (LOAD, 0),
+            (LOAD, 0x2000),
+            (DYNAMIC, 0x2e00),
+            (STACK, 0),
+        ]);
+        assert!(move_behind_last_load(&mut table, 56, 2));
+        assert_eq!(
+            phdr_entries(&table),
+            [
+                (PHDR, 0x40),
+                (INTERP, 0x200),
+                (LOAD, 0),
+                (LOAD, 0x2000),
+                new,
+                (DYNAMIC, 0x2e00),
+                (STACK, 0),
+            ]
+        );
+
+        // Between two loadable segments, and with nothing behind the last one.
+        let mut table = phdr_table(&[(LOAD, 0), new, (STACK, 0), (LOAD, 0x2000)]);
+        assert!(move_behind_last_load(&mut table, 56, 1));
+        assert_eq!(
+            phdr_entries(&table),
+            [(LOAD, 0), (STACK, 0), (LOAD, 0x2000), new]
+        );
+
+        // Where linkers usually have their notes, behind the loadable segments, nothing
+        // moves; and neither does the only loadable segment of a table.
+        let usual = phdr_table(&[
+            (LOAD, 0),
+            (LOAD, 0x2000),
+            (DYNAMIC, 0x2e00),
+            new,
+            (STACK, 0),
+        ]);
+        let mut table = usual.clone();
+        assert!(!move_behind_last_load(&mut table, 56, 3));
+        assert_eq!(table, usual);
+        let alone = phdr_table(&[(PHDR, 0x40), new, (STACK, 0)]);
+        let mut table = alone.clone();
+        assert!(!move_behind_last_load(&mut table, 56, 1));
+        assert_eq!(table, alone);
     }
 
     const DT_NULL: i64 = goblin::elf::dynamic::DT_NULL as i64;

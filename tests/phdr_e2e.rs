@@ -91,6 +91,14 @@ fn check(name: &str, edit: fn(&[u8]) -> Vec<u8>, expected: Placement) {
             expected,
             "{name} {link:?}: unexpected table placement"
         );
+        // The new segment is the highest, so its entry has to be the last of the loadable
+        // ones, wherever the entry it was made from stood.
+        let loads = load_addresses(&after);
+        assert!(
+            loads.is_sorted(),
+            "{name} {link:?}: the loadable segments are not in the order of their addresses: \
+             {loads:x?}"
+        );
     }
 }
 
@@ -245,29 +253,122 @@ fn a_moved_table_says_where_a_moved_dynamic_section_is() {
     );
 
     // The loader takes the file, runs its init code, and the library works.
-    let host_source = dir.path().join("host.c");
+    let host = host_that_asks(dir.path());
+    for file in [&library, &rewritten] {
+        let out = output_retrying(Command::new(&host).arg(file));
+        assert_eq!(out.status.code(), Some(42), "{}", file.display());
+    }
+}
+
+/// A program that loads the library it is given, calls its `answer` and exits with what
+/// that returns (with 1 when the library cannot be loaded, and says why).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn host_that_asks(dir: &std::path::Path) -> std::path::PathBuf {
+    let source = dir.join("host.c");
     std::fs::write(
-        &host_source,
+        &source,
         "#include <dlfcn.h>\n\
+         #include <stdio.h>\n\
          int main(int argc, char **argv) {\n\
              void *lib = argc > 1 ? dlopen(argv[1], RTLD_NOW) : 0;\n\
              int (*answer)(void) = lib ? (int (*)(void))dlsym(lib, \"answer\") : 0;\n\
+             if (!answer) fprintf(stderr, \"%s\\n\", dlerror());\n\
              return answer ? answer() : 1;\n\
          }\n",
     )
     .unwrap();
-    let host = dir.path().join("host");
-    let compiled = Command::new("gcc")
+    let host = dir.join("host");
+    let compiled = std::process::Command::new("gcc")
         .arg("-o")
         .arg(&host)
-        .arg(&host_source)
+        .arg(&source)
         .arg("-ldl")
         .status()
         .expect("gcc");
     assert!(compiled.success(), "compile the host");
+    host
+}
+
+/// Go's linker writes its note entry in front of the loadable segments. The rewrite turns
+/// the first note entry into the entry of its new segment, which lies above all others:
+/// the table then named the highest segment first. Linux since 5.18 does not mind for a
+/// program (older kernels sized the mapping of a position-independent one from the first
+/// and the last entry and could not start it); the segments have to be in order all the
+/// same.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_note_entry_in_front_of_the_segments_leaves_them_in_order() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    check("notes first", notes_first, Placement::Spare);
+}
+
+/// The loader of glibc sizes the mapping of a library from its first and its last
+/// loadable segment, in the order of the table. A rewritten library whose note entry had
+/// stood in front of them was refused: "failed to map segment from shared object".
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_library_whose_note_entry_stands_first_still_loads() {
+    use std::process::Command;
+
+    const PT_LOAD: u32 = 1;
+    const PT_NOTE: u32 = 4;
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let source = dir.path().join("lib.c");
+    std::fs::write(&source, "int answer(void) { return 42; }\n").unwrap();
+    let built = dir.path().join("built.so");
+    let linked = Command::new("gcc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&built)
+        .arg(&source)
+        .status()
+        .expect("gcc");
+    assert!(linked.success(), "link the library");
+    let original = notes_first(&std::fs::read(&built).unwrap());
+    let place = |wanted: u32| {
+        phdr_types_and_addresses(&original)
+            .iter()
+            .position(|&(ty, _)| ty == wanted)
+    };
+    assert!(
+        place(PT_NOTE).is_some() && place(PT_NOTE) < place(PT_LOAD),
+        "the library was meant to have a note entry in front of its segments"
+    );
+    let library = dir.path().join("lib.so");
+    std::fs::write(&library, &original).unwrap();
+    let rewritten = dir.path().join("lib.rw.so");
+    rewrite_coverage(&library, &rewritten);
+
+    let image = std::fs::read(&rewritten).unwrap();
+    assert_eq!(placement(&original, &image), Placement::Spare);
+    let loads = load_addresses(&image);
+    assert!(
+        loads.is_sorted(),
+        "the loadable segments are not in the order of their addresses: {loads:x?}"
+    );
+    let host = host_that_asks(dir.path());
     for file in [&library, &rewritten] {
         let out = output_retrying(Command::new(&host).arg(file));
-        assert_eq!(out.status.code(), Some(42), "{}", file.display());
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "{}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
 

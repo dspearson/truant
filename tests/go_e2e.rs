@@ -76,6 +76,13 @@ fn a_go_program_runs_as_before() {
             result.blocks_instrumented
         );
         assert_same(&original, &rewritten, &[], name);
+        // Go's linker writes its note entry in front of the loadable segments. The entry of
+        // the new segment, which is made from it, must not stay there (see `phdr_e2e`).
+        let loads = load_addresses(&std::fs::read(&rewritten).unwrap());
+        assert!(
+            loads.is_sorted(),
+            "{name}: the loadable segments are not in the order of their addresses: {loads:x?}"
+        );
     }
 }
 
