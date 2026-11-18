@@ -102,7 +102,8 @@ const AT_FDCWD_U32: u32 = 0xFFFF_FF9C;
 
 use super::asm::{self, Asm, Label};
 use super::relocation::{
-    decode_call, emit_call_as_jump, is_pc_relative, relocate_pc_relative, sign_extend,
+    decode_call, emit_call_as_jump, is_mul_accumulate_64, is_pc_relative, relocate_pc_relative,
+    sign_extend,
 };
 
 /// Extract the original branch target VA from a conditional branch instruction that can
@@ -191,6 +192,7 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
     ///   LDP x11, xzr, [sp], #16      ; restore x11
     ///   LDP x9, x10, [sp], #16       ; restore scratch registers
     ///   ADD sp, sp, #below_sp        ; only with the SUB above
+    ///   NOP                          ; only in front of a 64-bit multiply-accumulate
     ///   <displaced original instruction>
     ///   B return_va                  ; back to original code
     fn generate_trampoline(
@@ -312,6 +314,17 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         // (past the return B), where we place an unconditional B to the original target.
         // This covers TBZ/TBNZ (±32 KiB), CBZ/CBNZ (±256 KiB), and B.cond (±256 KiB).
         let mut island_target: Option<u64> = None;
+
+        // The displaced instruction would stand directly behind the load that restores x9
+        // and x10. A 64-bit multiply-accumulate must not (erratum 835769 of the Cortex-A53,
+        // see `is_mul_accumulate_64`): where it came from the compiler saw to that.
+        if block
+            .displaced_bytes
+            .first_chunk::<4>()
+            .is_some_and(|first| is_mul_accumulate_64(u32::from_le_bytes(*first)))
+        {
+            code.extend_from_slice(&asm::encode_nop());
+        }
 
         if block.displaced_len == 4 {
             let bytes = &block.displaced_bytes;
@@ -1907,6 +1920,65 @@ mod tests {
             .iter()
             .map(|c| u32::from_le_bytes(*c))
             .collect()
+    }
+
+    /// A load or a store, as far as the trampoline has them: any instruction of the
+    /// load/store encoding group.
+    fn is_load_or_store(word: u32) -> bool {
+        word & 0x0A00_0000 == 0x0800_0000
+    }
+
+    /// Erratum 835769 of the Cortex-A53: a 64-bit multiply-accumulate directly behind a
+    /// load or a store can give a wrong result, and the compiler of a program never puts
+    /// one there. The trampoline put the displaced instruction directly behind the load
+    /// that restores its registers: of the 21 such instructions that were displaced in a
+    /// busybox built for Debian, 20 stood behind it.
+    #[test]
+    fn a_multiply_accumulate_does_not_follow_a_load_directly() {
+        const NOP: u32 = 0xD503_201F;
+        const MADD: u32 = 0x9B02_0C20; // madd x0, x1, x2, x3
+        const MSUB: u32 = 0x9B02_8C20; // msub x0, x1, x2, x3
+        const UMADDL: u32 = 0x9BA2_0C20; // umaddl x0, w1, w2, x3
+        const SMSUBL: u32 = 0x9B22_8C20; // smsubl x0, w1, w2, x3
+        for raw in [MADD, MSUB, UMADDL, SMSUBL] {
+            assert!(is_mul_accumulate_64(raw), "{raw:#010x}");
+            for generator in [
+                AArch64TrampolineGenerator::new(),
+                AArch64TrampolineGenerator::keeping_below_sp(64),
+            ] {
+                let block = make_block(0x40_1000, raw, 7);
+                let code = generator
+                    .generate_trampoline(0x50_0000, 0x50_2000, &block)
+                    .unwrap()
+                    .code;
+                let words = words_of(&code);
+                let at = words
+                    .iter()
+                    .position(|&w| w == raw)
+                    .expect("the instruction");
+                assert!(
+                    !is_load_or_store(words[at - 1]),
+                    "{raw:#010x} stands behind {:#010x}",
+                    words[at - 1]
+                );
+                assert_eq!(words[at - 1], NOP);
+            }
+        }
+
+        // A plain multiply (it adds to the zero register), a 32-bit multiply-accumulate
+        // and a multiply for the high half are not affected, and get no NOP.
+        const MUL: u32 = 0x9B02_7C20; // mul x0, x1, x2
+        const MADD_32: u32 = 0x1B02_0C20; // madd w0, w1, w2, w3
+        const UMULH: u32 = 0x9BC2_7C20; // umulh x0, x1, x2
+        for raw in [MUL, MADD_32, UMULH] {
+            assert!(!is_mul_accumulate_64(raw), "{raw:#010x}");
+            let words = words_of(&gen_trampoline(0x40_1000, raw, 0x50_0000).code);
+            let at = words
+                .iter()
+                .position(|&w| w == raw)
+                .expect("the instruction");
+            assert!(is_load_or_store(words[at - 1]), "{raw:#010x}");
+        }
     }
 
     #[test]

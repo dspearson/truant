@@ -11,6 +11,22 @@ use anyhow::Result;
 
 use super::asm;
 
+/// Whether `raw` is a 64-bit multiply-accumulate: MADD, MSUB, SMADDL, SMSUBL, UMADDL or
+/// UMSUBL with a register that is added to or subtracted from (a plain multiply names the
+/// zero register there).
+///
+/// Erratum 835769 of the Cortex-A53: such an instruction directly behind a load or a
+/// store can give a wrong result. Compilers keep the two apart with a NOP
+/// (`-mfix-cortex-a53-835769`, which the GCC of Debian and the Android toolchain have
+/// switched on), so in the code of a program the one never follows the other. Code that
+/// moves such an instruction has to keep it that way.
+pub(crate) fn is_mul_accumulate_64(raw: u32) -> bool {
+    const ZERO_REGISTER: u32 = 31;
+    raw & 0xFF00_0000 == 0x9B00_0000
+        && matches!((raw >> 21) & 7, 0 | 1 | 5)
+        && (raw >> 10) & 31 != ZERO_REGISTER
+}
+
 /// Sign-extend a value from `bits` width to i64.
 pub(crate) fn sign_extend(val: u32, bits: u32) -> i64 {
     let shift = 64 - bits;
