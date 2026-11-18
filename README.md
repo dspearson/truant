@@ -552,6 +552,15 @@ What is known not to work, or has not been run where it would have to run:
 - **One library handler per 32-bit PE file.** In a 32-bit image only the first handler that lives
   in a hook library would be called through the right address, so a second one is refused.
   `shellcode` handlers are not limited, and neither are 64-bit images.
+- **Library handlers in a Mach-O library that a program loads later, or in two rewritten Mach-O
+  libraries in one process.** The companion of a Mach-O file is inserted when the program starts
+  and looks for its image once, by the truant segment that contains its slots. A rewritten library
+  that the program loads later is not there yet, so its handlers stay unconnected and its first
+  hook calls address 0; and two rewritten libraries have their segments at similar addresses, so
+  both companions can take the same one. This is read from the code, not seen happen: ELF files
+  had both problems, and the Mach-O companion works the way the ELF one did. An ELF file now names
+  its companion, and the companion knows its object by a fingerprint; neither has been done for
+  Mach-O, where it could not be run.
 - **Vector state around handler calls.** On x86-64 the handler call saves and restores the vector
   registers with `xsave` (SSE, AVX and AVX-512 state, sized from CPUID). The AVX-512 part and the
   fallback for processors without `xsave` have not been run on such a processor.
