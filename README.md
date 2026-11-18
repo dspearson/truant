@@ -306,6 +306,14 @@ How persistent mode behaves:
   before. A rewritten DLL still leaves one view of the map behind at every `FreeLibrary`
   (300 rounds under Wine: 300 views more), which is 64 KiB of address space each time: a 32-bit
   process has room for some tens of thousands. Mach-O libraries were not looked at for this.
+- An ELF library learns which map to attach from `/proc/self/environ`, at the moment it is
+  loaded. Where it cannot read the variable there, it runs without coverage and says nothing:
+  without `/proc` (a chroot, a small container), in a process that is not dumpable
+  (`prctl(PR_SET_DUMPABLE, 0)`; the kernel also makes a process that changes its user
+  non-dumpable, and its `/proc` files root's), and after the program has overwritten its
+  environment, as the usual `setproctitle` replacement does. The first two and the last were
+  tried: no coverage in each. Libraries that are loaded when the program starts come before
+  all of that; it is a plug-in loaded later (`dlopen`) that is affected.
 
 To instrument part of a program only, name the functions:
 
