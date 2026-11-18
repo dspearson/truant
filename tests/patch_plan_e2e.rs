@@ -205,5 +205,11 @@ fn hook_data_follows_the_persistent_data_area() {
         persistent.hook_data_va,
         persistent.segment_va + DATA_SIZE + PERSISTENT_DATA_SIZE
     );
-    assert_eq!(persistent.toggle_data_va, persistent.hook_data_va + 8);
+    // The hook data is the slot of the one handler and, behind it, the word by which the
+    // companion library knows the object. The toggles follow.
+    assert_eq!(
+        persistent.hook_identity.map(|(va, _)| va),
+        Some(persistent.hook_data_va + 8)
+    );
+    assert_eq!(persistent.toggle_data_va, persistent.hook_data_va + 16);
 }

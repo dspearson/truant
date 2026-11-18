@@ -610,10 +610,11 @@ fn test_hook_preload_spec_elf() {
     let spec = hook_preload::build_preload_spec(
         &[hook],
         Path::new("/tmp/libhooks.so"),
-        0x60_0000, // hook_data_va
-        0x60_1000, // toggle_data_va
-        true,      // is_pie
-        false,     // is_macho (ELF)
+        0x60_0000,                 // hook_data_va
+        0x60_1000,                 // toggle_data_va
+        true,                      // is_pie
+        false,                     // is_macho (ELF)
+        Some((0x60_0008, 0x1dea)), // the identity word behind the slot
     );
 
     let spec = spec.expect("ELF preload spec should be Some for library hooks");
@@ -634,6 +635,7 @@ fn test_hook_preload_spec_macho() {
         0x60_1000,
         true, // is_pie
         true, // is_macho
+        None, // a Mach-O image is found by its segment names
     );
 
     let spec = spec.expect("Mach-O preload spec should be Some for library hooks");

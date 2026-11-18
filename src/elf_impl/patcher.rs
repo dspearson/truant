@@ -121,15 +121,19 @@ pub fn patch(
         None
     };
 
-    // Hook data area: N * 8 bytes for handler address slots (library symbol hooks).
+    // Hook data area: N * 8 bytes for handler address slots (library symbol hooks), and
+    // behind them the word that tells this object from other rewritten ones (see
+    // `PatchResult::hook_identity`).
     let num_hook_data_slots = hooks::count_library_hooks(resolved_hooks);
-    let hook_data_size = (num_hook_data_slots as u64) * 8;
 
     let hook_data_va = if persistent_data_va.is_some() {
         segment_va + DATA_SIZE + trampoline::PERSISTENT_DATA_SIZE
     } else {
         segment_va + DATA_SIZE
     };
+    let hook_identity_va =
+        (num_hook_data_slots > 0).then(|| hook_data_va + (num_hook_data_slots as u64) * 8);
+    let hook_data_size = (num_hook_data_slots as u64 + u64::from(hook_identity_va.is_some())) * 8;
 
     // Toggle area: one byte per hook (aligned up to 8).
     let toggle_area_size = if resolved_hooks.is_empty() {
@@ -1062,6 +1066,22 @@ pub fn patch(
         },
     );
 
+    // The identity of this object for the companion of its hooks: a value that depends on
+    // every byte of the output, stored in the output. Two rewrites give the same value only
+    // when they give the same file, and then the same handlers belong in both.
+    let hook_identity = match hook_identity_va {
+        Some(va) => {
+            let value = image_fingerprint(&data);
+            let at = usize::try_from(file_end + (va - segment_va))
+                .ok()
+                .filter(|at| at.checked_add(8).is_some_and(|end| end <= data.len()))
+                .context("the identity word of the hooked object lies outside the file")?;
+            data[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            Some((va, value))
+        }
+        None => None,
+    };
+
     // `hook_data_va` and `toggle_data_va` are the layout values computed at the top; with
     // persistent mode on they sit after the persistent data area.
     Ok(PatchResult {
@@ -1074,7 +1094,19 @@ pub fn patch(
         hooks_applied,
         hook_data_va,
         toggle_data_va,
+        hook_identity,
     })
+}
+
+/// A 64-bit value that depends on every byte of `image` (FNV-1a), and is never 0: the word
+/// it is stored in is 0 in a file that has none.
+fn image_fingerprint(image: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in image {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash.max(1)
 }
 
 /// How the program header entry for the new segment is obtained.

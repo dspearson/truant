@@ -1387,6 +1387,7 @@ fn patch_pe(
         hooks_applied,
         hook_data_va,
         toggle_data_va,
+        hook_identity: None,
     })
 }
 

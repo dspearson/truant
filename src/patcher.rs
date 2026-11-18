@@ -34,4 +34,9 @@ pub struct PatchResult {
     pub hook_data_va: u64,
     /// Virtual address where toggle bytes start (for preload companion).
     pub toggle_data_va: u64,
+    /// The address and the value of a word in the new segment that tells this rewritten
+    /// object from every other one: the companion library of its hooks connects the
+    /// handlers of the object that has this value at this address. Set for an ELF object
+    /// with handlers from a library.
+    pub hook_identity: Option<(u64, u64)>,
 }

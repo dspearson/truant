@@ -329,3 +329,102 @@ fn handler_names_must_be_c_identifiers() {
         "no companion files may be written"
     );
 }
+
+/// A handler library whose one handler writes `mark` to stderr.
+fn marking_handler(dir: &Path, name: &str, mark: char) -> PathBuf {
+    compile_so(
+        dir,
+        name,
+        &format!(
+            "#include <unistd.h>\nvoid mark(void *ctx) {{ (void)ctx; write(2, \"{mark}\", 1); }}\n"
+        ),
+    )
+}
+
+fn pre_hook_toml(library: &Path, target: &str) -> String {
+    format!(
+        "[hooks]\nlibrary = \"{}\"\n\n[[hook]]\ntarget = \"{target}\"\nmode = \"pre\"\nhandler = \"mark\"\n",
+        library.display()
+    )
+}
+
+/// A rewritten program and a rewritten library in one process, each with handlers of its
+/// own. The new segments of two small objects lie at the same address in their files, and
+/// so do their first slots: each companion took the first rewritten object it met (the
+/// program), the library's slot stayed empty and its hook called address 0.
+#[test]
+fn two_rewritten_objects_each_get_their_own_handlers() {
+    type Rewrite = fn(&Path, &Path, &Path) -> truant::RewriteResult;
+    let rewrites: [(&str, Rewrite); 2] =
+        [("hooks only", rewrite_no_cov), ("coverage", rewrite_hooked)];
+    for (how, rewrite) in rewrites {
+        let td = test_dir();
+        let dir = td.path();
+        let lib = compile_so(
+            dir,
+            "two",
+            "__attribute__((noinline)) int in_library(int x) {\n    int s = 0;\n    for (int i = 0; i < x + 3; i++) s += i * x;\n    return s * 2 + 1;\n}\n",
+        );
+        let driver_src = dir.join("drv.c");
+        std::fs::write(
+            &driver_src,
+            "#include <stdio.h>\nint in_library(int);\n__attribute__((noinline)) int in_program(int x) {\n    int s = 0;\n    for (int i = 0; i < x + 4; i++) s += i ^ x;\n    return s + 5;\n}\nint main(void) {\n    int a = in_program(1);\n    int b = in_library(2);\n    printf(\"%d %d\\n\", a, b);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let driver = dir.join("drv");
+        let status = Command::new("gcc")
+            .args(["-O1", "-o"])
+            .arg(&driver)
+            .arg(&driver_src)
+            .arg(format!("-L{}", dir.display()))
+            .args(["-l:two.so"])
+            .status()
+            .expect("gcc");
+        assert!(status.success(), "link driver");
+
+        let rewritten_dir = dir.join("rw");
+        std::fs::create_dir(&rewritten_dir).unwrap();
+        let for_program = write_hooks(
+            dir,
+            "p",
+            &pre_hook_toml(&marking_handler(dir, "hp", 'P'), "in_program"),
+        );
+        let for_library = write_hooks(
+            dir,
+            "l",
+            &pre_hook_toml(&marking_handler(dir, "hl", 'L'), "in_library"),
+        );
+        let program = rewrite(&driver, &rewritten_dir.join("drv"), &for_program);
+        let library = rewrite(&lib, &rewritten_dir.join("two.so"), &for_library);
+        let companions = [
+            program
+                .hook_preload_lib_path
+                .expect("the program's companion"),
+            library
+                .hook_preload_lib_path
+                .expect("the library's companion"),
+        ];
+
+        for order in [[0, 1], [1, 0]] {
+            let preload = std::env::join_paths(order.map(|i| &companions[i])).unwrap();
+            let mut cmd = Command::new(rewritten_dir.join("drv"));
+            cmd.env("LD_PRELOAD", &preload)
+                .env("LD_LIBRARY_PATH", &rewritten_dir);
+            let out = output_retrying(&mut cmd);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{how}, companions in order {order:?}: {:?}, stderr {stderr:?}",
+                out.status
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "16 41\n",
+                "{how}, {order:?}"
+            );
+            // Each function ran its own handler, once.
+            assert_eq!(stderr, "PL", "{how}, companions in order {order:?}");
+        }
+    }
+}

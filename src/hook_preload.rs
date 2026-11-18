@@ -33,6 +33,10 @@ pub struct HookPreloadSpec {
     pub is_pie: bool,
     /// Whether the target is a Mach-O binary (macOS).
     pub is_macho: bool,
+    /// The address and the value of the word that tells the rewritten object from every
+    /// other rewritten object in the process (`PatchResult::hook_identity`). Without it
+    /// the companion takes the first object whose new segment contains the first slot.
+    pub identity: Option<(u64, u64)>,
 }
 
 /// Whether an ELF with this `e_type` is loaded at a run-time chosen base address: PIE
@@ -63,6 +67,7 @@ pub fn build_preload_spec(
     toggle_data_va: u64,
     is_pie: bool,
     is_macho: bool,
+    identity: Option<(u64, u64)>,
 ) -> Option<HookPreloadSpec> {
     let mut handlers = Vec::new();
     let mut toggle_vas = Vec::new();
@@ -92,6 +97,7 @@ pub fn build_preload_spec(
         toggle_vas,
         is_pie,
         is_macho,
+        identity,
     })
 }
 
@@ -242,17 +248,30 @@ static int truant_find_image(uintptr_t slot_va, uintptr_t *base) {
 "#,
         );
     } else {
+        // Which object is this companion's? Its new segment carries truant's marker and
+        // contains the slots; that is true of every rewritten object with a similar
+        // layout, so the object also has to hold its identity word.
+        let is_mine = match spec.identity {
+            Some((va, value)) => format!(
+                " &&\n            0x{va:x}ULL >= ph->p_vaddr && 0x{va:x}ULL - ph->p_vaddr + 8 <= ph->p_filesz &&\n            *(const uint64_t *)(info->dlpi_addr + 0x{va:x}ULL) == 0x{value:x}ULL"
+            ),
+            None => String::new(),
+        };
         src.push_str(&format!(
             r#"
 #include <link.h>
 
 /* The rewritten object is the one with a PT_LOAD that carries truant's marker
- * (p_paddr) and contains the hook data slots. It may be the main executable (PIE or
- * not) or a shared object. Any other process that inherited LD_PRELOAD (system(),
- * fork + exec of another program) has no such object and is left alone. */
+ * (p_paddr), contains the hook data slots and holds the identity word this library
+ * was built for: another rewritten object in the same process is not it. It may be
+ * the main executable (PIE or not) or a shared object, and the same file can be
+ * loaded more than once. A process that inherited LD_PRELOAD (system(), fork + exec
+ * of another program) has no such object and is left alone. */
+#define TRUANT_MAX_OBJECTS 8
 struct truant_find {{
     uintptr_t slot_va;
-    uintptr_t base; /* load bias: slot address = base + VA (0 for a non-PIE executable) */
+    /* load bias: slot address = base + VA (0 for a non-PIE executable) */
+    uintptr_t base[TRUANT_MAX_OBJECTS];
     int found;
 }};
 
@@ -262,10 +281,10 @@ static int truant_find_cb(struct dl_phdr_info *info, size_t size, void *data) {{
     for (int i = 0; i < info->dlpi_phnum; i++) {{
         const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
         if (ph->p_type == PT_LOAD && ph->p_paddr == 0x{marker:x}ULL &&
-            f->slot_va >= ph->p_vaddr && f->slot_va - ph->p_vaddr < ph->p_memsz) {{
-            f->base = (uintptr_t)info->dlpi_addr;
-            f->found = 1;
-            return 1; /* stop iteration */
+            f->slot_va >= ph->p_vaddr && f->slot_va - ph->p_vaddr < ph->p_memsz{is_mine}) {{
+            if (f->found < TRUANT_MAX_OBJECTS)
+                f->base[f->found++] = (uintptr_t)info->dlpi_addr;
+            break;
         }}
     }}
     return 0;
@@ -285,7 +304,7 @@ static int truant_find_cb(struct dl_phdr_info *info, size_t size, void *data) {{
         ));
     } else {
         src.push_str(&format!(
-            "    struct truant_find f = {{ 0x{first_slot:x}ULL, 0, 0 }};\n    dl_iterate_phdr(truant_find_cb, &f);\n    uintptr_t base = f.base;\n    if (!f.found) {{\n"
+            "    struct truant_find f = {{ 0x{first_slot:x}ULL, {{ 0 }}, 0 }};\n    dl_iterate_phdr(truant_find_cb, &f);\n    if (!f.found) {{\n"
         ));
     }
     src.push_str("        /* Not the rewritten program (a child that inherited the preload). */\n");
@@ -330,7 +349,7 @@ static int truant_find_cb(struct dl_phdr_info *info, size_t size, void *data) {{
             src.push_str("    }\n\n");
         } else {
             src.push_str(&format!(
-                "    *(void **)(base + 0x{slot_va:x}ULL) = hook_ptr_{i};\n\n"
+                "    for (int k = 0; k < f.found; k++)\n        *(void **)(f.base[k] + 0x{slot_va:x}ULL) = hook_ptr_{i};\n\n"
             ));
         }
     }
@@ -454,6 +473,7 @@ mod tests {
             toggle_vas: vec![(0, 0x22100)],
             is_pie,
             is_macho,
+            identity: None,
         }
     }
 
@@ -480,6 +500,7 @@ mod tests {
             toggle_vas: vec![(0, 0x600200), (1, 0x600201)],
             is_pie: false,
             is_macho: false,
+            identity: None,
         };
         let src = generate_source(&spec);
         assert!(src.contains("dlopen(\"./my_hooks.so\""));
@@ -493,7 +514,39 @@ mod tests {
     fn test_generate_source_pie() {
         let src = generate_source(&spec(&[("handler_a", 0x22000)], true, false));
         assert!(src.contains("dl_iterate_phdr"));
-        assert!(src.contains("base + 0x22000"));
+        assert!(src.contains("f.base[k] + 0x22000"));
+    }
+
+    /// Two rewritten objects in one process have their new segments at similar addresses:
+    /// the companion takes the one that holds the identity word it was built for, and
+    /// looks at every object, since the same file can be loaded twice.
+    #[test]
+    fn the_companion_looks_for_the_identity_of_its_object() {
+        let mut with = spec(&[("handler_a", 0x22000)], true, false);
+        with.identity = Some((0x22008, 0xfeed_f00d_1234_5678));
+        let src = generate_source(&with);
+        assert!(
+            src.contains(
+                "*(const uint64_t *)(info->dlpi_addr + 0x22008ULL) == 0xfeedf00d12345678ULL"
+            ),
+            "{src}"
+        );
+        // The word is read only where the file has it.
+        assert!(
+            src.contains("0x22008ULL - ph->p_vaddr + 8 <= ph->p_filesz"),
+            "{src}"
+        );
+        let callback = &src[src.find("truant_find_cb").unwrap()..src.find("constructor").unwrap()];
+        assert!(
+            !callback.contains("return 1"),
+            "the search stops early:\n{callback}"
+        );
+
+        let without = generate_source(&spec(&[("handler_a", 0x22000)], true, false));
+        assert!(
+            !without.contains("uint64_t *)(info->dlpi_addr"),
+            "{without}"
+        );
     }
 
     /// The load base comes from the object that carries truant's marker, for a PIE
@@ -686,7 +739,8 @@ mod tests {
                 0x500000,
                 0x500100,
                 false,
-                false
+                false,
+                None
             )
             .is_none()
         );
@@ -716,6 +770,7 @@ mod tests {
             0x500100,
             false,
             false,
+            Some((0x500008, 0x1234)),
         );
         assert!(spec.is_some());
         let spec = spec.expect("hook library spec should be Some");

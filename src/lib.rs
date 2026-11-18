@@ -1190,6 +1190,7 @@ fn rewrite_impl(
                 toggle_data_va,
                 is_pie,
                 is_macho,
+                patch_result.hook_identity,
             );
             if let Some(spec) = spec {
                 let so_path =
