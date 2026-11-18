@@ -108,15 +108,17 @@ pub struct ElfContext {
     pub is_shared_object: bool,
     /// Whether the binary is dynamically linked (has PT_INTERP)
     pub is_dynamic: bool,
-    /// DT_INIT value for .so files (virtual address of init function)
+    /// `DT_INIT` of a shared object (virtual address of its init function): the entry a
+    /// loader goes by, which is the last one in front of the first `DT_NULL`.
     pub dt_init: Option<u64>,
-    /// File offset of the DT_INIT entry in .dynamic (for patching d_val)
+    /// File offset of the value of that entry.
     pub dt_init_offset: Option<u64>,
-    /// File offset of the first DT_NULL entry in .dynamic (for synthesising DT_INIT)
+    /// File offset of the first `DT_NULL` entry of the dynamic section.
     pub first_dt_null_offset: Option<u64>,
-    /// Number of DT_NULL entries in .dynamic (need >= 2 to repurpose one)
+    /// Number of `DT_NULL` entries in the dynamic section: its end and the spare entries.
     pub dt_null_count: usize,
-    /// File offset and size of the .dynamic section (for relocation when DT_NULL count < 2)
+    /// File offset and size of the dynamic section: the one a loader reads, which
+    /// `PT_DYNAMIC` names (a section header can say something else).
     pub dynamic_file_offset: Option<u64>,
     pub dynamic_size: Option<u64>,
     /// File offset of the PT_DYNAMIC program header entry (for updating after relocation)
@@ -260,7 +262,8 @@ impl ElfContext {
             .find(|(_, ph)| ph.p_type == program_header::PT_DYNAMIC)
             .map(|(i, _)| elf.header.e_phoff + (i as u64) * (elf.header.e_phentsize as u64));
         let dynamic_strings = elf.dynamic.as_ref().and_then(|d| {
-            let value_of = |tag| d.dyns.iter().find(|e| e.d_tag == tag).map(|e| e.d_val);
+            // Of two entries with the same tag a loader takes the last.
+            let value_of = |tag| d.dyns.iter().rfind(|e| e.d_tag == tag).map(|e| e.d_val);
             let va = value_of(goblin::elf::dynamic::DT_STRTAB)?;
             let size = value_of(goblin::elf::dynamic::DT_STRSZ)?;
             // The table is where a loaded segment holds it.
@@ -448,78 +451,64 @@ fn collect_func_symbols(elf: &Elf) -> Vec<u64> {
     addrs
 }
 
-/// Scan .dynamic for DT_INIT and DT_NULL entries.
+/// What the dynamic section of `data` says about init code, and how much room it has.
 ///
-/// goblin's parser stops at the first DT_NULL, so it misses padding NULLs
-/// left by strip_verneed or similar tools. We scan the raw bytes of the
-/// .dynamic section to find ALL DT_NULL entries.
+/// The section is read the way a loader reads it: the entries up to the first `DT_NULL`
+/// count, and of two entries with the same tag the last one. The `DT_NULL` entries are
+/// counted through the whole section: linkers leave spare ones behind the first (and
+/// tools that remove entries leave more).
 ///
-/// Returns (dt_init_va, dt_init_offset, first_dt_null_offset, dt_null_count).
+/// Returns (the `DT_INIT` address, the file offset of that value, the file offset of the
+/// first `DT_NULL`, the number of `DT_NULL` entries).
 fn find_dt_init(elf: &Elf, data: &[u8]) -> (Option<u64>, Option<u64>, Option<u64>, usize) {
     let mut dt_init: Option<u64> = None;
     let mut dt_init_offset: Option<u64> = None;
     let mut first_dt_null_offset: Option<u64> = None;
     let mut dt_null_count: usize = 0;
 
-    // Use goblin for DT_INIT (it parses entries until DT_NULL).
-    if let Some(ref dynamic) = elf.dynamic {
-        let dynamic_offset = find_dynamic_section_offset(elf);
-        for (i, dyn_entry) in dynamic.dyns.iter().enumerate() {
-            if dyn_entry.d_tag == goblin::elf::dynamic::DT_INIT && dt_init.is_none() {
-                dt_init = Some(dyn_entry.d_val);
-                dt_init_offset = dynamic_offset.map(|off| off + (i as u64) * 16 + 8);
-            }
-        }
-    }
-
-    // Scan raw .dynamic bytes for ALL DT_NULL entries (including padding
-    // after the first terminator that goblin doesn't report).
-    let (dyn_offset, dyn_size) = find_dynamic_section_offset_and_size(elf);
-    if let (Some(off), Some(sz)) = (dyn_offset, dyn_size) {
-        let off = off as usize;
-        let sz = sz as usize;
-        let end = (off + sz).min(data.len());
-        let mut pos = off;
-        while pos + 16 <= end {
-            let tag = i64::from_le_bytes(data[pos..pos + 8].try_into().expect("slice is 8 bytes"));
-            if tag == goblin::elf::dynamic::DT_NULL as i64 {
-                dt_null_count += 1;
-                if first_dt_null_offset.is_none() {
-                    first_dt_null_offset = Some(pos as u64);
-                }
-            }
-            pos += 16;
+    let (Some(offset), Some(size)) = find_dynamic_section_offset_and_size(elf) else {
+        return (None, None, None, 0);
+    };
+    // What of the section is in the file. Every offset below lies inside it.
+    let section = usize::try_from(offset)
+        .ok()
+        .zip(usize::try_from(size).ok())
+        .and_then(|(at, size)| data.get(at..at.checked_add(size)?.min(data.len())));
+    let Some(section) = section else {
+        return (None, None, None, 0);
+    };
+    for (i, entry) in section.as_chunks::<16>().0.iter().enumerate() {
+        let at = offset + (i as u64) * 16;
+        let tag = u64::from_le_bytes(entry[..8].try_into().expect("slice is 8 bytes"));
+        if tag == goblin::elf::dynamic::DT_NULL {
+            dt_null_count += 1;
+            first_dt_null_offset.get_or_insert(at);
+        } else if tag == goblin::elf::dynamic::DT_INIT && first_dt_null_offset.is_none() {
+            dt_init = Some(u64::from_le_bytes(
+                entry[8..].try_into().expect("slice is 8 bytes"),
+            ));
+            dt_init_offset = Some(at + 8);
         }
     }
 
     (dt_init, dt_init_offset, first_dt_null_offset, dt_null_count)
 }
 
-fn find_dynamic_section_offset(elf: &Elf) -> Option<u64> {
-    for sh in &elf.section_headers {
-        if sh.sh_type == section_header::SHT_DYNAMIC {
-            return Some(sh.sh_offset);
-        }
-    }
-    // Fallback: use PT_DYNAMIC program header
-    for ph in &elf.program_headers {
-        if ph.p_type == program_header::PT_DYNAMIC {
-            return Some(ph.p_offset);
-        }
-    }
-    None
-}
-
-/// Find the file offset AND size of the .dynamic section.
+/// Where the dynamic section is in the file, and how big it is.
+///
+/// It is the section a loader reads, and a loader finds it through `PT_DYNAMIC`. Section
+/// headers are there for tools: a file need not have any, and one that says something
+/// else than the program header describes bytes that no loader looks at. Only a file
+/// without `PT_DYNAMIC` is taken by its section header.
 fn find_dynamic_section_offset_and_size(elf: &Elf) -> (Option<u64>, Option<u64>) {
-    for sh in &elf.section_headers {
-        if sh.sh_type == section_header::SHT_DYNAMIC {
-            return (Some(sh.sh_offset), Some(sh.sh_size));
-        }
-    }
     for ph in &elf.program_headers {
         if ph.p_type == program_header::PT_DYNAMIC {
             return (Some(ph.p_offset), Some(ph.p_filesz));
+        }
+    }
+    for sh in &elf.section_headers {
+        if sh.sh_type == section_header::SHT_DYNAMIC {
+            return (Some(sh.sh_offset), Some(sh.sh_size));
         }
     }
     (None, None)
@@ -2060,6 +2049,60 @@ mod tests {
         if let Some(entry) = syms.get("free") {
             assert_eq!(entry.kind, AllocEntryKind::GotPlt);
             assert!(entry.patch_offset > 0);
+        }
+    }
+
+    /// A section header is input like everything else. One that puts the dynamic section
+    /// at the end of the address space, or makes it that big, made the offsets of its
+    /// entries overflow. And it is not what says where the section is: a loader goes by
+    /// `PT_DYNAMIC`.
+    #[test]
+    fn a_section_header_does_not_say_where_the_dynamic_section_is() {
+        let good = std::fs::read("tests/fixtures/elf_entries_behind_dynamic_end.so").unwrap();
+        let elf = goblin::elf::Elf::parse(&good).unwrap();
+        let index = elf
+            .section_headers
+            .iter()
+            .position(|sh| sh.sh_type == goblin::elf::section_header::SHT_DYNAMIC)
+            .expect("the fixture has a .dynamic section header");
+        let header = elf.header.e_shoff as usize + index * 64;
+        let dynamic = elf
+            .program_headers
+            .iter()
+            .find(|ph| ph.p_type == goblin::elf::program_header::PT_DYNAMIC)
+            .expect("PT_DYNAMIC");
+        let view = |ctx: &ElfContext| {
+            (
+                ctx.dynamic_file_offset,
+                ctx.dynamic_size,
+                ctx.first_dt_null_offset,
+                ctx.dt_null_count,
+                ctx.dt_init,
+            )
+        };
+        let expected = view(&ElfContext::parse(&good).unwrap());
+        assert_eq!(expected.0, Some(dynamic.p_offset));
+        assert_eq!(expected.1, Some(dynamic.p_filesz));
+
+        // sh_offset is at 24, sh_size at 32.
+        for field in [24, 32] {
+            for value in [
+                0,
+                8,
+                good.len() as u64,
+                1 << 63,
+                u64::MAX - 15,
+                u64::MAX - 7,
+                u64::MAX,
+            ] {
+                let mut data = good.clone();
+                data[header + field..header + field + 8].copy_from_slice(&value.to_le_bytes());
+                // Whether such a file is taken at all is the parser's business. One that is
+                // taken has its dynamic section where the loader finds it.
+                if let Ok(ctx) = ElfContext::parse(&data) {
+                    assert_eq!(view(&ctx), expected, "field at {field} = {value:#x}");
+                }
+            }
         }
     }
 }

@@ -145,3 +145,128 @@ fn without_the_variable_the_library_still_loads_and_runs() {
         assert_eq!(out.code, Some(0), "pad {pad:?}: {}", out.describe());
     }
 }
+
+/// Run the host against `library` with a coverage map: the number of edges that were
+/// recorded, and what the run wrote to stderr.
+fn edges_and_stderr(host: &Path, library: &Path) -> (usize, String) {
+    let shm = Shm::new();
+    let mut cmd = Command::new(host);
+    cmd.arg(library)
+        .env_clear()
+        .env("__AFL_SHM_ID", shm.id().to_string());
+    let out = run_command_with_limit(cmd, Duration::from_secs(10));
+    assert!(!out.timed_out, "hung");
+    assert_eq!(out.code, Some(0), "{}", out.describe());
+    (
+        shm.edges(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The section header of the dynamic section points somewhere else than the program
+/// header does (here: at nothing, behind the end of the file's contents). A loader goes by
+/// the program header, and the library loads. The rewrite went by the section header:
+/// the address of the init code was written to where that pointed, the entry the loader
+/// reads was left as it was, and the library recorded nothing.
+#[test]
+fn the_init_code_is_entered_in_the_dynamic_section_the_loader_reads() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let library = compile_so(dir.path(), "libwork", LIBRARY);
+    let host = compile_bin_flags(dir.path(), "host", HOST, &["-ldl"]);
+
+    let mut image = std::fs::read(&library).unwrap();
+    let elf = goblin::elf::Elf::parse(&image).unwrap();
+    let index = elf
+        .section_headers
+        .iter()
+        .position(|sh| sh.sh_type == goblin::elf::section_header::SHT_DYNAMIC)
+        .expect(".dynamic");
+    let header = elf.header.e_shoff as usize + index * 64;
+    let elsewhere = image.len();
+    const NOTHING: [u8; 512] = [0; 512];
+    image.extend_from_slice(&NOTHING);
+    // sh_offset is at 24, sh_size at 32.
+    image[header + 24..header + 32].copy_from_slice(&(elsewhere as u64).to_le_bytes());
+    image[header + 32..header + 40].copy_from_slice(&(NOTHING.len() as u64).to_le_bytes());
+    let odd = dir.path().join("libodd.so");
+    std::fs::write(&odd, &image).unwrap();
+    assert_eq!(
+        edges_and_stderr(&host, &odd),
+        (0, String::new()),
+        "it loads"
+    );
+
+    let rewritten = dir.path().join("libodd.rewritten.so");
+    rewrite_coverage(&odd, &rewritten);
+    let (edges, _) = edges_and_stderr(&host, &rewritten);
+    assert!(edges > 0, "the init code found the map");
+    let output = std::fs::read(&rewritten).unwrap();
+    assert_eq!(
+        output[elsewhere..elsewhere + NOTHING.len()],
+        NOTHING,
+        "what the section header points at was not the rewrite's to change"
+    );
+}
+
+/// A dynamic section with two entries for init code. A loader takes the last entry of a
+/// kind, so the function of the second one is what runs when the library is loaded. The
+/// rewritten library has to run it as well, after its own init code: taking the first
+/// entry for the one that counts either leaves the loader with the function it had (and
+/// the library records nothing), or sends it to the wrong function afterwards.
+#[test]
+fn of_two_init_entries_the_one_the_loader_takes_counts() {
+    if !require_tools(&["gcc", "nm"]) {
+        return;
+    }
+    let dir = test_dir();
+    let source = format!(
+        "{LIBRARY}\n#include <unistd.h>\nvoid said_at_load(void) {{ write(2, \"I\", 1); }}\n"
+    );
+    let library = compile_so(dir.path(), "libwork", &source);
+    let host = compile_bin_flags(dir.path(), "host", HOST, &["-ldl"]);
+    let said_at_load = find_symbol_va(&library, "said_at_load").expect("the symbol");
+
+    // A second DT_INIT where the section ended, and the end in the spare entry behind it.
+    let mut image = std::fs::read(&library).unwrap();
+    let elf = goblin::elf::Elf::parse(&image).unwrap();
+    let dynamic = elf
+        .program_headers
+        .iter()
+        .find(|ph| ph.p_type == goblin::elf::program_header::PT_DYNAMIC)
+        .expect("PT_DYNAMIC")
+        .file_range();
+    let tag_at = |image: &[u8], entry: usize| {
+        let at = dynamic.start + entry * 16;
+        (at + 16 <= dynamic.end).then(|| u64::from_le_bytes(image[at..at + 8].try_into().unwrap()))
+    };
+    let end = (0..)
+        .find(|&entry| tag_at(&image, entry).is_none_or(|tag| tag == 0))
+        .unwrap();
+    if tag_at(&image, end) != Some(0) || tag_at(&image, end + 1) != Some(0) {
+        eprintln!("SKIP: no spare entry in the dynamic section to put a second DT_INIT in");
+        return;
+    }
+    assert!(
+        (0..end).any(|entry| tag_at(&image, entry) == Some(goblin::elf::dynamic::DT_INIT)),
+        "the library has a DT_INIT of its own"
+    );
+    let at = dynamic.start + end * 16;
+    image[at..at + 8].copy_from_slice(&goblin::elf::dynamic::DT_INIT.to_le_bytes());
+    image[at + 8..at + 16].copy_from_slice(&said_at_load.to_le_bytes());
+    let two = dir.path().join("libtwo.so");
+    std::fs::write(&two, &image).unwrap();
+    assert_eq!(
+        edges_and_stderr(&host, &two),
+        (0, "I".to_string()),
+        "the loader runs the function of the last entry"
+    );
+
+    let rewritten = dir.path().join("libtwo.rewritten.so");
+    rewrite_coverage(&two, &rewritten);
+    let (edges, stderr) = edges_and_stderr(&host, &rewritten);
+    assert!(edges > 0, "the init code found the map");
+    assert_eq!(stderr, "I", "and the function the loader ran still runs");
+}
