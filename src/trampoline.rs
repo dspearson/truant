@@ -187,7 +187,7 @@ pub fn generate_trampoline(
     // jz_offset_pos points to the rel8 byte. jz is 2 bytes (74 rel8).
     // IP after jz = jz_offset_pos + 1. rel8 = skip_target - (jz_offset_pos + 1)
     let skip_target = stub.len();
-    let jz_rel = (skip_target as isize - (jz_offset_pos as isize + 1)) as u8;
+    let jz_rel = short_jump(skip_target - (jz_offset_pos + 1));
     stub[jz_offset_pos] = jz_rel;
 
     // pop rcx
@@ -393,12 +393,12 @@ pub fn generate_init_code(
     // inc rbx
     code.extend_from_slice(&[0x48, 0xFF, 0xC3]);
     // jmp .parse_loop
-    let jmp_parse_rel = (parse_loop_start as isize - (code.len() as isize + 2)) as i8;
-    code.extend_from_slice(&[0xEB, jmp_parse_rel as u8]);
+    let jmp_parse_rel = short_jump_to(parse_loop_start, code.len() + 2);
+    code.extend_from_slice(&[0xEB, jmp_parse_rel]);
 
     // .parse_done:
     let parse_done = code.len();
-    code[ja_parse_done_pos + 1] = (parse_done - (ja_parse_done_pos + 2)) as u8;
+    code[ja_parse_done_pos + 1] = short_jump(parse_done - (ja_parse_done_pos + 2));
 
     // --- SYS_shmat(r13, NULL, 0) ---
     // mov eax, 30 (SYS_shmat)
@@ -430,9 +430,9 @@ pub fn generate_init_code(
 
     // .next_env:
     let next_env = code.len();
-    code[jne_next_pos + 1] = (next_env - (jne_next_pos + 2)) as u8;
-    code[jne2_next_pos + 1] = (next_env - (jne2_next_pos + 2)) as u8;
-    code[jne3_next_pos + 1] = (next_env - (jne3_next_pos + 2)) as u8;
+    code[jne_next_pos + 1] = short_jump(next_env - (jne_next_pos + 2));
+    code[jne2_next_pos + 1] = short_jump(next_env - (jne2_next_pos + 2));
+    code[jne3_next_pos + 1] = short_jump(next_env - (jne3_next_pos + 2));
 
     // add rbx, 8                           ; next envp pointer
     code.extend_from_slice(&[0x48, 0x83, 0xC3, 0x08]);
@@ -566,7 +566,7 @@ pub fn generate_init_code(
 
             // .do_fork:
             let do_fork = code.len();
-            code[je_do_fork_pos + 1] = (do_fork - (je_do_fork_pos + 2)) as u8;
+            code[je_do_fork_pos + 1] = short_jump(do_fork - (je_do_fork_pos + 2));
         } else {
             jmp_past_sigcont_pos = None;
         }
@@ -669,7 +669,7 @@ pub fn generate_init_code(
 
             // .not_stopped: set child_stopped = 0
             let not_stopped = code.len();
-            code[jne_not_stopped_pos + 1] = (not_stopped - (jne_not_stopped_pos + 2)) as u8;
+            code[jne_not_stopped_pos + 1] = short_jump(not_stopped - (jne_not_stopped_pos + 2));
 
             // mov byte [rip+child_stopped], 0
             let mov_cs2_ip = init_va + code.len() as u64 + 7;
@@ -792,10 +792,18 @@ pub fn generate_init_code(
     })
 }
 
-/// A forward distance for a short (rel8) jump. The generators are deterministic, so a
-/// distance that does not fit is a bug in the generator, caught by its tests.
+/// The displacement byte of a short (rel8) jump over `distance` bytes forwards. Such a jump
+/// reaches 127 bytes. Every one in this file spans code of a fixed size, so a distance
+/// that does not fit is a bug in the generator; it stops the generator, and with it every
+/// test that generates the code, instead of becoming a jump backwards.
 fn short_jump(distance: usize) -> u8 {
-    u8::try_from(distance).expect("short jump out of range")
+    i8::try_from(distance).expect("short jump out of range") as u8
+}
+
+/// The displacement byte of a short jump whose two bytes end at offset `end` of the code,
+/// to the offset `target` in front of or behind it (128 bytes back, 127 forwards).
+fn short_jump_to(target: usize, end: usize) -> u8 {
+    i8::try_from(target as isize - end as isize).expect("short jump out of range") as u8
 }
 
 /// Generate the SHM init code for shared objects (.so files).
@@ -976,8 +984,8 @@ pub fn generate_so_init_code(
     // inc rbx
     code.extend_from_slice(&[0x48, 0xFF, 0xC3]);
     // jmp .parse_loop
-    let jmp_parse_rel = (parse_loop as isize - (code.len() as isize + 2)) as i8;
-    code.extend_from_slice(&[0xEB, jmp_parse_rel as u8]);
+    let jmp_parse_rel = short_jump_to(parse_loop, code.len() + 2);
+    code.extend_from_slice(&[0xEB, jmp_parse_rel]);
 
     // .parse_done:
     let parse_done = code.len();
@@ -1020,8 +1028,8 @@ pub fn generate_so_init_code(
     // inc rbx
     code.extend_from_slice(&[0x48, 0xFF, 0xC3]);
     // jmp .scan_loop
-    let jmp_scan_rel = (scan_loop as isize - (code.len() as isize + 2)) as i8;
-    code.extend_from_slice(&[0xEB, jmp_scan_rel as u8]);
+    let jmp_scan_rel = short_jump_to(scan_loop, code.len() + 2);
+    code.extend_from_slice(&[0xEB, jmp_scan_rel]);
 
     // .tail: fewer than r10 bytes left from rbx on.
     let tail = code.len();
@@ -1349,7 +1357,7 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
 
         // .do_fork:
         let do_fork = code.len();
-        code[je_do_fork_pos + 1] = (do_fork - (je_do_fork_pos + 2)) as u8;
+        code[je_do_fork_pos + 1] = short_jump(do_fork - (je_do_fork_pos + 2));
 
         // SYS_fork()
         code.extend_from_slice(&[0xB8]);
@@ -1424,7 +1432,7 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
 
         // .not_stopped:
         let not_stopped = code.len();
-        code[jne_not_stopped_pos + 1] = (not_stopped - (jne_not_stopped_pos + 2)) as u8;
+        code[jne_not_stopped_pos + 1] = short_jump(not_stopped - (jne_not_stopped_pos + 2));
 
         // mov byte [rip+child_stopped], 0
         let mov_cs2_ip = wrapper_va + code.len() as u64 + 7;
@@ -1434,7 +1442,7 @@ pub fn generate_persistent_wrapper(params: &PersistentWrapperParams) -> Result<P
 
         // .report_status:
         let report_status = code.len();
-        code[jmp_report_pos + 1] = (report_status - (jmp_report_pos + 2)) as u8;
+        code[jmp_report_pos + 1] = short_jump(report_status - (jmp_report_pos + 2));
 
         // SYS_write(199, [rsp], 4)
         code.extend_from_slice(&[0xB8]);
@@ -2030,9 +2038,9 @@ fn emit_malloc_wrapper(code: &mut Vec<u8>, _base_va: u64, _wrappers: &BTreeMap<&
 
     // .fail:
     let fail_label = code.len();
-    let js_rel = (fail_label - (js_fail_pos + 2)) as u8;
+    let js_rel = short_jump(fail_label - (js_fail_pos + 2));
     code[js_fail_pos + 1] = js_rel;
-    let jae_rel = (fail_label - (jae_fail_pos + 2)) as u8;
+    let jae_rel = short_jump(fail_label - (jae_fail_pos + 2));
     code[jae_fail_pos + 1] = jae_rel;
     patch_jcc_rel32(code, jae_too_big_pos, fail_label);
 
@@ -2098,9 +2106,9 @@ fn emit_free_wrapper(code: &mut Vec<u8>, _base_va: u64, _wrappers: &BTreeMap<&'s
 
     // .ret:
     let ret_label = code.len();
-    code[jz_ret_pos + 1] = (ret_label - (jz_ret_pos + 2)) as u8;
-    code[jb_ret_pos + 1] = (ret_label - (jb_ret_pos + 2)) as u8;
-    code[jne_ret_pos + 1] = (ret_label - (jne_ret_pos + 2)) as u8;
+    code[jz_ret_pos + 1] = short_jump(ret_label - (jz_ret_pos + 2));
+    code[jb_ret_pos + 1] = short_jump(ret_label - (jb_ret_pos + 2));
+    code[jne_ret_pos + 1] = short_jump(ret_label - (jne_ret_pos + 2));
 
     // ret
     code.push(0xC3);
@@ -2156,7 +2164,7 @@ fn emit_calloc_wrapper(code: &mut Vec<u8>, base_va: u64, wrappers: &BTreeMap<&'s
 
     // .done:
     let done_label = code.len();
-    code[jz_done_pos + 1] = (done_label - (jz_done_pos + 2)) as u8;
+    code[jz_done_pos + 1] = short_jump(done_label - (jz_done_pos + 2));
 
     // pop r12; pop rbp; ret
     code.extend_from_slice(&[0x41, 0x5C]);
@@ -2165,10 +2173,10 @@ fn emit_calloc_wrapper(code: &mut Vec<u8>, base_va: u64, wrappers: &BTreeMap<&'s
 
     // .overflow: count * size wrapped; return NULL through the epilogue above
     let overflow_label = code.len();
-    code[jo_overflow_pos + 1] = (overflow_label - (jo_overflow_pos + 2)) as u8;
+    code[jo_overflow_pos + 1] = short_jump(overflow_label - (jo_overflow_pos + 2));
     code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
-    let jmp_done_rel = (done_label as isize - (code.len() as isize + 2)) as i8;
-    code.extend_from_slice(&[0xEB, jmp_done_rel as u8]); // jmp .done
+    let jmp_done_rel = short_jump_to(done_label, code.len() + 2);
+    code.extend_from_slice(&[0xEB, jmp_done_rel]); // jmp .done
 }
 
 /// Emit realloc wrapper: realloc(ptr, new_size) = malloc(new_size) + copy + free(old_ptr).
@@ -2244,7 +2252,7 @@ fn emit_realloc_wrapper(code: &mut Vec<u8>, base_va: u64, wrappers: &BTreeMap<&'
 
     // .has_size:
     let has_size = code.len();
-    code[jnz_has_size_pos + 1] = (has_size - (jnz_has_size_pos + 2)) as u8;
+    code[jnz_has_size_pos + 1] = short_jump(has_size - (jnz_has_size_pos + 2));
 
     // malloc(new_size)
     // mov rdi, r12
@@ -2477,9 +2485,9 @@ fn emit_memalign_wrapper(
 
     // .fail:
     let fail_label = code.len();
-    let js_rel = (fail_label - (js_fail_pos + 2)) as u8;
+    let js_rel = short_jump(fail_label - (js_fail_pos + 2));
     code[js_fail_pos + 1] = js_rel;
-    let jae_rel = (fail_label - (jae_fail_pos + 2)) as u8;
+    let jae_rel = short_jump(fail_label - (jae_fail_pos + 2));
     code[jae_fail_pos + 1] = jae_rel;
     for pos in bad_input_jumps {
         patch_jcc_rel32(code, pos, fail_label);
@@ -2566,7 +2574,7 @@ fn emit_posix_memalign_wrapper(
 
     // .fail:
     let fail_label = code.len();
-    code[jz_fail_pos + 1] = (fail_label - (jz_fail_pos + 2)) as u8;
+    code[jz_fail_pos + 1] = short_jump(fail_label - (jz_fail_pos + 2));
     // mov eax, 12                ; ENOMEM
     code.extend_from_slice(&[0xB8, 0x0C, 0x00, 0x00, 0x00]);
     // pop rbx; pop rbp; ret
@@ -2999,6 +3007,34 @@ mod tests {
             &[0xFF, 0xE0],
             "persistent init should end with jmp rax",
         );
+    }
+
+    #[test]
+    fn a_short_jump_reaches_127_bytes_forwards_and_128_back() {
+        assert_eq!(short_jump(0), 0x00);
+        assert_eq!(short_jump(127), 0x7F);
+        assert_eq!(short_jump_to(300, 173), 0x7F);
+        assert_eq!(short_jump_to(100, 102), 0xFE); // a jump to itself
+        assert_eq!(short_jump_to(100, 228), 0x80);
+    }
+
+    /// 128 as a displacement byte is a jump of 128 bytes backwards.
+    #[test]
+    #[should_panic(expected = "short jump out of range")]
+    fn a_short_jump_of_128_bytes_forwards_is_refused() {
+        short_jump(128);
+    }
+
+    #[test]
+    #[should_panic(expected = "short jump out of range")]
+    fn a_short_jump_to_a_place_128_bytes_ahead_is_refused() {
+        short_jump_to(301, 173);
+    }
+
+    #[test]
+    #[should_panic(expected = "short jump out of range")]
+    fn a_short_jump_of_129_bytes_back_is_refused() {
+        short_jump_to(100, 229);
     }
 
     #[test]
