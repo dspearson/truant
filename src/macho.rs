@@ -132,6 +132,7 @@ pub struct MachOContext {
 // Mach-O constants
 const MH_MAGIC_64: u32 = 0xFEEDFACF;
 const MH_CIGAM_64: u32 = 0xCFFAEDFE;
+const MH_EXECUTE: u32 = 2;
 const MH_DYLIB: u32 = 6;
 const MH_BUNDLE: u32 = 8;
 
@@ -640,6 +641,29 @@ impl MachOContext {
         let ncmds_offset = 16u64;
         let sizeofcmds_offset = 20u64;
 
+        // A program, a library and a bundle (a plug-in) run in a process, which is where
+        // the code that a rewrite adds can run. Mach-O is also the format of files that do
+        // not: an object file was only refused for what it lacks, and a kernel extension
+        // has everything a library has.
+        let other = match filetype {
+            MH_EXECUTE | MH_DYLIB | MH_BUNDLE => None,
+            1 => Some("an object file, which is not linked yet"),
+            4 => Some("a core dump"),
+            5 => Some("a firmware image"),
+            7 => Some("a dynamic linker"),
+            9 => Some("a library stub, which has no code"),
+            10 => Some("a file of debug symbols"),
+            11 => Some("a kernel extension"),
+            12 => Some("a kernel collection"),
+            _ => Some("neither a program nor a library"),
+        };
+        if let Some(other) = other {
+            bail!(
+                "this Mach-O file is {other} (file type {filetype} in its header). What a \
+                 rewrite can work on is a program, a library or a bundle: something that \
+                 runs in a process"
+            );
+        }
         let is_dylib = filetype == MH_DYLIB || filetype == MH_BUNDLE;
 
         // The load commands lie between the header and `lc_area_end`, inside the file.

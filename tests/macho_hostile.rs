@@ -487,6 +487,36 @@ fn the_undamaged_files_are_rewritten_into_valid_files() {
 /// A command the rewrite does not know is passed over, however its `cmd` field reads. The
 /// walks of the command list used to stop at a zero `cmd`, which dropped every command
 /// behind it when the new segment was inserted.
+/// Mach-O is also the format of object files, core dumps, debug symbol files and kernel
+/// extensions. An object file used to be refused for a segment it lacks, and a kernel
+/// extension, which lacks nothing a library has, was rewritten like one.
+#[test]
+fn a_file_that_does_not_run_in_a_process_is_refused_with_what_it_is() {
+    /// Offset of the file type in the header.
+    const FILETYPE: usize = 12;
+    for (name, base) in bases() {
+        for (filetype, kind) in [
+            (1u32, "an object file"),
+            (4, "a core dump"),
+            (5, "a firmware image"),
+            (7, "a dynamic linker"),
+            (9, "a library stub"),
+            (10, "a file of debug symbols"),
+            (11, "a kernel extension"),
+            (12, "a kernel collection"),
+            (77, "neither a program nor a library"),
+        ] {
+            let mut bytes = base.clone();
+            bytes[FILETYPE..FILETYPE + 4].copy_from_slice(&filetype.to_le_bytes());
+            let message = rewrite_bytes(&bytes).expect_err("not a program or a library");
+            assert!(
+                message.contains(kind) && message.contains("runs in a process"),
+                "{name}, file type {filetype}: {message}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_unknown_load_command_does_not_cut_the_command_list_short() {
     // The commands the rewrite may drop: the signature always, the others to make room.

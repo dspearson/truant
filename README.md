@@ -616,7 +616,9 @@ operating system, the code that a rewrite adds calls Windows, and it is refused 
 an ordinary process. An ELF file can be a program for FreeBSD, NetBSD, OpenBSD or Solaris
 (packages ship native modules for every system): the code that a rewrite adds makes the system
 calls of Linux, so such a file is refused when its header or the interpreter it names says what
-it is for. A statically linked NetBSD or OpenBSD program says neither and is not recognised.
+it is for. A statically linked NetBSD or OpenBSD program says neither and is not recognised. A
+Mach-O file that is an object file, a core dump, a file of debug symbols or a kernel extension
+is refused with what it is: only a program, a library and a bundle run in a process.
 
 ## Known limitations
 
