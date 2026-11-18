@@ -467,6 +467,10 @@ pub fn find_basic_blocks_pe(
         let end = back_in_step(&swept, code, &region, bitness, next_function);
         excluded.push((table, end));
     }
+    // Nor may what the code reads as data out of its own text, whatever it decodes as.
+    let read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &[]);
+    excluded.extend(read_as_data.iter().copied());
+    crate::disasm::report_read_as_data(&read_as_data);
     let excluded_lookup = crate::ranges::Ranges::new(excluded.clone());
     let is_excluded = |va: u64| excluded_lookup.contains(va);
 
@@ -535,6 +539,7 @@ pub fn find_basic_blocks_pe(
         cancellable: Vec::new(),
         relocated: Vec::new(),
         replicated: Vec::new(),
+        read_as_data,
         probes: BTreeSet::new(),
     });
     Ok(result)

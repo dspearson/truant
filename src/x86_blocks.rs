@@ -242,6 +242,57 @@ pub fn trampoline_pages(
         .collect()
 }
 
+/// The bytes of the text that its own code reads as data, as `[start, end)` ranges in
+/// ascending order: what an instruction addresses relative to itself
+/// (`mov table(%rip), %rax`) or by a plain address, when that lies in the text.
+///
+/// A compiler keeps its constants out of the code, but not everything is written by a
+/// compiler. The code generator of V8 takes a 64-bit constant that an earlier instruction
+/// of the same function has as its operand from there: `movabs $constant, %r12` first,
+/// and further down `mov -0xcdf(%rip), %r12`, which reads the last eight bytes of that
+/// `movabs`. The builtins it generates are part of every program that has V8 in it.
+/// Hand-written code keeps tables beside the routine that uses them. Such bytes have to
+/// stay what they are: under a patch the read gets the bytes of a jump.
+///
+/// The instructions in `elsewhere` are not asked: the trampolines of a table that is
+/// mapped again at other addresses (see [`trampoline_pages`]) read what lies behind that
+/// mapping, not what lies behind the table in the text.
+pub fn read_as_data(
+    instructions: &[Instruction],
+    text: &TextRegion,
+    elsewhere: &[(u64, u64)],
+) -> Vec<(u64, u64)> {
+    let elsewhere = Ranges::new(elsewhere.to_vec());
+    let mut read: Vec<(u64, u64)> = instructions
+        .iter()
+        .filter(|i| !elsewhere.contains(i.ip()))
+        .filter_map(|i| {
+            // `lea` takes the address and reads nothing; how much is read from it later
+            // is not known here.
+            let size = i.memory_size().size() as u64;
+            if size == 0 || i.mnemonic() == Mnemonic::Lea {
+                return None;
+            }
+            let address = if i.is_ip_rel_memory_operand() {
+                i.ip_rel_memory_address()
+            } else if (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
+                && i.memory_base() == Register::None
+                && i.memory_index() == Register::None
+                && !matches!(i.memory_segment(), Register::FS | Register::GS)
+            {
+                i.memory_displacement64()
+            } else {
+                return None;
+            };
+            (text.va <= address && address < text.end())
+                .then(|| (address, address.saturating_add(size).min(text.end())))
+        })
+        .collect();
+    read.sort_unstable();
+    read.dedup();
+    read
+}
+
 /// Decode `code` (mapped at `text_va`) and collect leaders.
 ///
 /// `seeds` are addresses known to be entered from elsewhere. Those inside the text
@@ -1309,6 +1360,71 @@ mod tests {
         ] {
             let code = [&other[..], &page(piece), &other].concat();
             assert!(found(&code).is_empty(), "a page of {what}");
+        }
+    }
+
+    #[test]
+    fn what_the_code_reads_out_of_its_own_text_is_found() {
+        const VA: u64 = 0x40_1000;
+        let read = |code: &[u8], elsewhere: &[(u64, u64)]| {
+            let text = TextRegion {
+                va: VA,
+                file_offset: 0,
+                size: code.len(),
+            };
+            read_as_data(
+                &sweep(code, VA, 64, &no_seeds()).instructions,
+                &text,
+                elsewhere,
+            )
+        };
+        // movabs $0x7800000012345678, %rax; add %rdi, %rax; <the instruction under test>; ret
+        let with = |instruction: &[u8]| {
+            [
+                &[0x48, 0xB8, 0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x78][..],
+                &[0x48, 0x01, 0xF8],
+                instruction,
+                &[0xC3],
+            ]
+            .concat()
+        };
+        // The instruction under test begins 13 bytes into the code; `to(len, target)` is
+        // the displacement that makes one of `len` bytes address `target` bytes in.
+        let to = |len: i32, target: i32| (target - 13 - len).to_le_bytes();
+        let instruction = |opcode: &[u8], len: i32, target: i32| {
+            let mut bytes = opcode.to_vec();
+            bytes.extend(to(len, target));
+            bytes
+        };
+
+        // mov 2(%rip-relative), %rdx: the eight bytes of the constant.
+        let load = instruction(&[0x48, 0x8B, 0x15], 7, 2);
+        assert_eq!(read(&with(&load), &[]), [(VA + 2, VA + 10)]);
+        // Not when the load is one of a table of trampolines that is mapped elsewhere.
+        assert!(read(&with(&load), &[(VA, VA + 0x1000)]).is_empty());
+        // cmp %eax, <there>: four bytes. movdqa <there>, %xmm0: sixteen. jmp *<there>:
+        // eight.
+        let compare = instruction(&[0x39, 0x05], 6, 2);
+        assert_eq!(read(&with(&compare), &[]), [(VA + 2, VA + 6)]);
+        let vector = instruction(&[0x66, 0x0F, 0x6F, 0x05], 8, 2);
+        assert_eq!(read(&with(&vector), &[]), [(VA + 2, VA + 18)]);
+        let jump = instruction(&[0xFF, 0x25], 6, 2);
+        assert_eq!(read(&with(&jump), &[]), [(VA + 2, VA + 10)]);
+        // mov 0x401002, %edx: the address itself, without a register.
+        let absolute = [&[0x8B, 0x14, 0x25][..], &(VA as u32 + 2).to_le_bytes()].concat();
+        assert_eq!(read(&with(&absolute), &[]), [(VA + 2, VA + 6)]);
+
+        // What reads nothing out of the text: an address that is only taken (`lea`), a
+        // read behind the text, and a read relative to the thread (`%fs:0x28`).
+        let taken = instruction(&[0x48, 0x8D, 0x15], 7, 2);
+        let outside = instruction(&[0x48, 0x8B, 0x15], 7, 0x10_0000);
+        let thread = [0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00];
+        for (what, code) in [
+            ("lea", with(&taken)),
+            ("a read behind the text", with(&outside)),
+            ("a read relative to the thread", with(&thread)),
+        ] {
+            assert!(read(&code, &[]).is_empty(), "{what}");
         }
     }
 

@@ -315,13 +315,17 @@ pub fn find_basic_blocks_macho(
     leaders.extend(swept.boundaries.iter().copied());
 
     // Stubs are not application code, and data in the text is not code at all.
-    let excluded: Vec<(u64, u64)> = ctx
+    let mut excluded: Vec<(u64, u64)> = ctx
         .stubs_ranges
         .iter()
         .map(|s| (s.va, s.va.saturating_add(s.size)))
         .chain(hints.data_regions.iter().copied())
         .chain(tables.in_text.iter().copied())
         .collect();
+    // Nor is what the code reads as data out of its own text, whatever it decodes as.
+    let read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &[]);
+    excluded.extend(read_as_data.iter().copied());
+    crate::disasm::report_read_as_data(&read_as_data);
 
     let allowed = match instrument_modules {
         Some(modules) => Some(Ranges::new(module_ranges(
@@ -374,6 +378,7 @@ pub fn find_basic_blocks_macho(
         cancellable: Vec::new(),
         relocated: Vec::new(),
         replicated: Vec::new(),
+        read_as_data,
         probes: BTreeSet::new(),
     });
     Ok(result)

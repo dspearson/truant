@@ -488,3 +488,43 @@ fn the_trampoline_table_of_libffi_in_an_arm64_file_is_left_as_it_is() {
     assert_ne!(word(&out, 0), NOP, "_main");
     assert_ne!(word(&out, before_table + TABLE_WORDS), NOP, "_next");
 }
+
+/// A constant that the code reads out of one of its own instructions, as the builtins of
+/// V8 do (`constants_in_code_e2e` tells the story and runs such code on Linux and under
+/// Wine): the instruction that holds it gets no patch.
+#[test]
+fn an_instruction_whose_operand_the_code_reads_is_not_patched() {
+    // _main:  movabs $0x7800000012345678, %rax
+    //         add %rdi, %rax
+    //         mov <where>(%rip), %rdx
+    //         add %rdx, %rax
+    //         ret
+    let function = |displacement: i32| {
+        code(&[
+            &[0x48, 0xB8, 0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x78],
+            &[0x48, 0x01, 0xF8],
+            &[0x48, 0x8B, 0x15],
+            &displacement.to_le_bytes(),
+            &[0x48, 0x01, 0xD0],
+            &[RET],
+        ])
+    };
+    // The load ends 20 bytes into the function, and the constant begins at its third byte.
+    let b = exe(&function(2 - 20));
+    let t = b.text_va();
+    let (_, result) = analyse(&b.symbol("_main", t).build());
+    assert!(
+        !block_vas(&result).contains(&t),
+        "{:x?}",
+        block_vas(&result)
+    );
+    assert_eq!(result.facts.expect("facts").read_as_data, [(t + 2, t + 10)]);
+
+    // The same function reading something outside the text: its first instruction is the
+    // start of a block like any other.
+    let b = exe(&function(0x10_0000));
+    let t = b.text_va();
+    let (_, result) = analyse(&b.symbol("_main", t).build());
+    assert!(block_vas(&result).contains(&t), "{:x?}", block_vas(&result));
+    assert!(result.facts.expect("facts").read_as_data.is_empty());
+}

@@ -90,6 +90,9 @@ pub struct CodeFacts {
     /// The pages of the text that are a table of trampolines which the program maps again
     /// at other addresses (see [`x86_blocks::trampoline_pages`]), as `[start, end)`.
     pub replicated: Vec<(u64, u64)>,
+    /// The bytes of the text that its own code reads as data (see
+    /// [`x86_blocks::read_as_data`]), as `[start, end)` in ascending order.
+    pub read_as_data: Vec<(u64, u64)>,
     /// The tracing probes in the text (see [`elf_targets::tracing_probes`]).
     pub probes: BTreeSet<u64>,
 }
@@ -324,6 +327,10 @@ pub fn find_basic_blocks(
     let replicated = x86_blocks::trampoline_pages(code, region.va, &swept.instructions);
     excluded.extend(replicated.iter().copied());
     report_trampoline_pages(&replicated);
+    // And what the code reads as data out of its own text stays what it is.
+    let read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &replicated);
+    excluded.extend(read_as_data.iter().copied());
+    report_read_as_data(&read_as_data);
 
     let allowed = match instrument_modules {
         Some(modules) => Some(Ranges::new(module_ranges(
@@ -382,9 +389,21 @@ pub fn find_basic_blocks(
         cancellable,
         relocated,
         replicated,
+        read_as_data,
         probes,
     });
     Ok(result)
+}
+
+/// Say that places in the code are left alone because the code reads them as data.
+pub(crate) fn report_read_as_data(read: &[(u64, u64)]) {
+    if let Some(&(first, _)) = read.first() {
+        tracing::info!(
+            "the code reads {} place(s) of its own text as data (the first at 0x{first:x}): \
+             constants that lie in the code, which are left as they are",
+            read.len()
+        );
+    }
 }
 
 /// Say that pages of the code are left alone because they are a table of trampolines.

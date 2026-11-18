@@ -472,6 +472,29 @@ Things to know:
   A hook or a persistent address whose patch would reach into the table is refused on x86-64.
   A single piece of code that a program copies to another place at run time has no such
   shape and is not recognised.
+- A constant that the code reads out of its own text stays what it is (x86). A compiler
+  keeps its constants out of the code; the code generator of V8 does not. A 64-bit constant
+  that an earlier instruction of a builtin has as its operand is read from there by the
+  later ones (`movabs $constant, %r12` first, and further down a load of the last eight
+  bytes of that `movabs`), and the builtins are part of every program with V8 in it.
+  Hand-written code keeps tables beside the routine that uses them. Under a patch such a
+  read gets the bytes of a jump. The builtins are instrumented when the file names them as
+  functions, which the Node of nodejs.org does and the stripped library of a distribution
+  does not: with the 2,384 names of the official build put on the builtins of Debian's
+  library (they are the same bytes), the rewritten Node died at start-up, and it runs now,
+  with its builtins instrumented. An instruction that reads from the text, at an address
+  relative to itself or at a plain one, marks what it reads as data: no patch covers it, and
+  a hook or a persistent address whose patch would is refused. That is so for ELF, PE and
+  Mach-O. On AArch64 a constant that an instruction loads from the text was kept out of
+  patches already. On the system this was tried on, 23 of the 11,143 ELF files have code
+  that reads its own text, and in 17 of them a patch lay over what is read: Chromium (165
+  patches; the renderer of the rewritten browser crashed, and now it renders the page it is
+  given as the original does), Qt's WebEngine and an Electron application, which have V8
+  inside as well (111 and 161), the runtime of .NET (7), libx265 (6), the library of Firefox
+  and of Thunderbird (3 each) and the ten tools of Valgrind (1 each). Not everything that is
+  read is a constant: in Valgrind and in libx265 an instruction that is never run reads the
+  first bytes of a function, and that function start gets no patch now. The reads of the
+  .NET runtime are of another kind and it does not start after a rewrite: see the limits.
 - Tracing probes (SDT, USDT) stay usable. A probe is a NOP in the code and a note in
   `.note.stapsdt` that says where it is; `perf`, bpftrace and SystemTap put a breakpoint over
   the NOP while the program is traced. No coverage patch reaches over a probe: on x86-64 a
@@ -671,6 +694,14 @@ What is known not to work, or has not been run where it would have to run:
   libz, liblzma and libbz2 ran underneath their programs; AFL++ accepted the output and saw
   stable coverage. Not run: kernels with 16 or 64 KiB pages, a processor with GCS, and the AFL++
   campaign that looks for a planted crash.
+- **The runtime of .NET does not start after a rewrite.** `libcoreclr.so` keeps templates
+  of code in its text (the write barriers of the garbage collector, the stubs through which
+  methods are called), copies them to other places when it starts, and looks for placeholder
+  constants in the copies. A copy of a template with a patch in it leads nowhere, and where
+  the patch lies over a placeholder the runtime stops with a failed assertion
+  (`0xf0f0f0f0f0f0f0f0 == *(UINT64*)m_pRegionToGenTableImmediate`). The templates are not
+  recognised. The native libraries that a .NET program calls can be rewritten; the runtime
+  itself cannot.
 - **A backtrace that starts in the added code of an ELF file ends there.** The trampolines
   have no unwind information. A crash at an instruction that was displaced into one (one of
   the first instructions of a block) happens at an address in the added segment, and what
@@ -868,6 +899,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `other_systems_e2e` | An ELF file that its header or its interpreter marks as a program for FreeBSD, NetBSD, OpenBSD, Solaris or no operating system is refused with the reason |
 | `text_relocations_e2e` | A library and a position-independent program whose code holds addresses that the loader fills in (`DT_TEXTREL`) work after the rewrite; a hook over such an instruction is refused |
 | `trampoline_table_e2e` | A program that maps a page of trampolines from its own file at other addresses, as libffi does for its closures, and calls through every one of them: the same result after the rewrite, with symbols and stripped, and the table is the bytes it was; a hook that would reach into the table is refused |
+| `constants_in_code_e2e` | A function that reads a constant out of one of its own instructions, as the builtins of V8 do, and one with a constant behind its `ret`: the same results after the rewrite, natively and as a Windows program under Wine; a hook over such a constant is refused |
 | `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |

@@ -228,6 +228,18 @@ fn check_against_code(w: &Window, facts: &CodeFacts) -> Result<()> {
             w.describe()
         );
     }
+    if let Some(&(from, to)) = facts
+        .read_as_data
+        .iter()
+        .find(|&&(from, to)| w.va < to && from < w.end())
+    {
+        bail!(
+            "{} overwrites 0x{from:x}..0x{to:x}, which the code itself reads as data (a \
+             constant that lies in the code): the read would get the bytes of the patch. \
+             Choose a target whose first instructions hold no such constant",
+            w.describe()
+        );
+    }
     if let Some(probe) = facts.probes.range(w.va + 1..w.end()).next() {
         tracing::warn!(
             "{} overwrites the tracing probe (SDT) at 0x{probe:x}. Do not trace that probe \
@@ -618,6 +630,23 @@ mod tests {
             assert!(err.to_string().contains("table of trampolines"), "{err}");
         }
         for target in [0x1ff8, 0x3000] {
+            reconcile(vec![], &[hook(target, 8)], None, Some(&f))
+                .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_window_over_bytes_that_the_code_reads_as_data_is_rejected() {
+        let starts: Vec<u64> = (0x1000..0x1040).step_by(4).collect();
+        let mut f = facts(&starts, &[0x1000]);
+        // `movabs $constant, %r12` at 0x1010: the constant is its last eight bytes, and
+        // another instruction loads it from there.
+        f.read_as_data = vec![(0x1012, 0x101a)];
+        for target in [0x100c, 0x1010, 0x1014, 0x1018] {
+            let err = reconcile(vec![], &[hook(target, 8)], None, Some(&f)).unwrap_err();
+            assert!(err.to_string().contains("reads as data"), "{err}");
+        }
+        for target in [0x1008, 0x101c] {
             reconcile(vec![], &[hook(target, 8)], None, Some(&f))
                 .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
         }
