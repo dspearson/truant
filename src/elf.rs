@@ -83,6 +83,17 @@ impl AllocatorSymbols {
     }
 }
 
+/// Where the dynamic string table of a file is: the names that entries of the dynamic
+/// section (`DT_NEEDED`, `DT_SONAME`, ...) and the dynamic symbols refer to by offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicStrings {
+    /// `DT_STRTAB`
+    pub va: u64,
+    /// `DT_STRSZ`
+    pub size: u64,
+    pub file_offset: u64,
+}
+
 /// Extracted ELF context needed for rewriting.
 #[derive(Debug)]
 pub struct ElfContext {
@@ -110,6 +121,9 @@ pub struct ElfContext {
     pub dynamic_size: Option<u64>,
     /// File offset of the PT_DYNAMIC program header entry (for updating after relocation)
     pub pt_dynamic_phdr_offset: Option<u64>,
+    /// The dynamic string table (`DT_STRTAB`, `DT_STRSZ`), when the file has one that lies
+    /// in the file.
+    pub dynamic_strings: Option<DynamicStrings>,
     /// PLT section ranges to skip during instrumentation
     pub plt_ranges: Vec<PltRange>,
     /// Total size of the program header table entry
@@ -227,26 +241,43 @@ impl ElfContext {
             && elf.header.e_entry < text.va + text.size;
         let is_shared_object = is_et_dyn_no_interp && !is_static_pie;
 
-        // Extract DT_INIT, DT_NULL info for .so files
-        let (dt_init, dt_init_offset, first_dt_null_offset, dt_null_count) = if is_shared_object {
-            find_dt_init(&elf, data)
-        } else {
-            (None, None, None, 0usize)
+        // The dynamic section: where it is, its spare entries, and (a shared object's)
+        // DT_INIT. A shared object gets its init code through DT_INIT; any dynamically
+        // linked file can get an entry that names the companion library of its hooks.
+        let (dt_init, dt_init_offset, first_dt_null_offset, dt_null_count) = {
+            let (init, init_offset, first_null, nulls) = find_dt_init(&elf, data);
+            if is_shared_object {
+                (init, init_offset, first_null, nulls)
+            } else {
+                (None, None, first_null, nulls)
+            }
         };
-
-        // Extract .dynamic section location and PT_DYNAMIC phdr offset for .so relocation
-        let (dynamic_file_offset, dynamic_size, pt_dynamic_phdr_offset) = if is_shared_object {
-            let (doff, dsz) = find_dynamic_section_offset_and_size(&elf);
-            let pt_dyn_off = elf
-                .program_headers
-                .iter()
-                .enumerate()
-                .find(|(_, ph)| ph.p_type == program_header::PT_DYNAMIC)
-                .map(|(i, _)| elf.header.e_phoff + (i as u64) * (elf.header.e_phentsize as u64));
-            (doff, dsz, pt_dyn_off)
-        } else {
-            (None, None, None)
-        };
+        let (dynamic_file_offset, dynamic_size) = find_dynamic_section_offset_and_size(&elf);
+        let pt_dynamic_phdr_offset = elf
+            .program_headers
+            .iter()
+            .enumerate()
+            .find(|(_, ph)| ph.p_type == program_header::PT_DYNAMIC)
+            .map(|(i, _)| elf.header.e_phoff + (i as u64) * (elf.header.e_phentsize as u64));
+        let dynamic_strings = elf.dynamic.as_ref().and_then(|d| {
+            let value_of = |tag| d.dyns.iter().find(|e| e.d_tag == tag).map(|e| e.d_val);
+            let va = value_of(goblin::elf::dynamic::DT_STRTAB)?;
+            let size = value_of(goblin::elf::dynamic::DT_STRSZ)?;
+            // The table is where a loaded segment holds it.
+            let file_offset = elf.program_headers.iter().find_map(|ph| {
+                let inside = ph.p_type == program_header::PT_LOAD
+                    && va >= ph.p_vaddr
+                    && va.checked_add(size)? <= ph.p_vaddr.checked_add(ph.p_filesz)?;
+                inside
+                    .then(|| ph.p_offset.checked_add(va - ph.p_vaddr))
+                    .flatten()
+            })?;
+            (file_offset.checked_add(size)? <= data.len() as u64).then_some(DynamicStrings {
+                va,
+                size,
+                file_offset,
+            })
+        });
 
         // Find PLT ranges
         let plt_ranges = find_plt_ranges(&elf, data.len());
@@ -332,6 +363,7 @@ impl ElfContext {
             dynamic_file_offset,
             dynamic_size,
             pt_dynamic_phdr_offset,
+            dynamic_strings,
             plt_ranges,
             phdr_entry_size,
             e_entry_offset,

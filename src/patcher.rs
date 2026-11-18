@@ -9,6 +9,11 @@ pub struct InstrumentationOptions {
     pub persistent_count: u32,
     pub defer: bool,
     pub no_coverage: bool,
+    /// ELF: the path of a library that the rewritten file is to name as one it needs
+    /// (`DT_NEEDED`), so that the dynamic loader brings it in whenever it loads the file.
+    /// It is the companion library that connects the handlers of library hooks; without
+    /// such hooks nothing is added.
+    pub needed_library: Option<Vec<u8>>,
 }
 
 /// Result of the patching operation.

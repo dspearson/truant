@@ -804,9 +804,9 @@ impl HookResolver for ElfResolver<'_> {
 
     fn library_handler_problem(&self) -> Option<&'static str> {
         (!self.ctx.is_dynamic && !self.ctx.is_shared_object).then_some(
-            "the binary is statically linked, and the handler library is loaded into the \
-             program through LD_PRELOAD, which a statically linked executable ignores (the \
-             hook would call address 0); use 'shellcode' for this binary",
+            "the binary is statically linked, and the handler library is brought into the \
+             program by the dynamic loader, which a statically linked executable does not \
+             have (the hook would call address 0); use 'shellcode' for this binary",
         )
     }
 

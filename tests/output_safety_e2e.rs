@@ -64,25 +64,55 @@ fn a_hook_that_cannot_be_applied_is_an_error_not_a_warning() {
     assert_eq!(std::fs::read(&out).unwrap(), b"previous contents");
 }
 
-/// An input whose patched image fails validation: the rewrite is refused and a previous
-/// output is neither replaced nor accompanied by temporary files.
+/// The dynamic section of this input ends at its first entry, and more entries lie behind
+/// that end. A loader does not read them in the input, and it does not read them in the
+/// output: the output's own entry does not go where the end was. (It did, and brought them
+/// to life: the image that came of it was refused, because nothing could load it.) The
+/// previous output is replaced, with no temporary files left next to it.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
-fn an_invalid_rewritten_image_is_not_written() {
+fn entries_behind_the_end_of_a_dynamic_section_stay_dead() {
+    use goblin::elf::dynamic::{DT_INIT, DT_NULL};
+
     let dir = test_dir();
     let input = dir.path().join("hostile.so");
-    std::fs::copy("tests/fixtures/elf_output_fails_validation.so", &input).unwrap();
+    std::fs::copy("tests/fixtures/elf_entries_behind_dynamic_end.so", &input).unwrap();
     let out = dir.path().join("out.so");
     std::fs::write(&out, b"previous contents").unwrap();
     let before = dir_entries(dir.path());
 
-    let result = truant::rewrite(&coverage_config(&input, &out));
-    assert!(result.is_err(), "the hostile input must not be accepted");
-    assert_eq!(std::fs::read(&out).unwrap(), b"previous contents");
+    truant::rewrite(&coverage_config(&input, &out)).expect("the input can be rewritten");
     assert_eq!(before, dir_entries(dir.path()), "no stray temporary files");
+
+    let original = std::fs::read(&input).unwrap();
+    let rewritten = std::fs::read(&out).unwrap();
+    let section = |image: &[u8]| {
+        let elf = goblin::elf::Elf::parse(image).unwrap();
+        let header = elf
+            .program_headers
+            .iter()
+            .find(|ph| ph.p_type == goblin::elf::program_header::PT_DYNAMIC)
+            .expect("a dynamic section");
+        let tags: Vec<u64> = elf.dynamic.unwrap().dyns.iter().map(|d| d.d_tag).collect();
+        (header.file_range(), tags)
+    };
+    let (was_at, was) = section(&original);
+    assert_eq!(was, [DT_NULL], "the input: nothing before the end");
+    let (is_at, is) = section(&rewritten);
+    assert_eq!(
+        is,
+        [DT_INIT, DT_NULL],
+        "the output: its own entry, and the end"
+    );
+    assert_ne!(is_at, was_at, "the section the loader reads is another one");
+    assert_eq!(
+        rewritten[was_at.clone()],
+        original[was_at],
+        "the entries of the input are where they were, and as they were"
+    );
 }
 
 /// The counts in the result describe what was patched.

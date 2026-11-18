@@ -121,10 +121,29 @@ handler = "my_post_handler"
 ```
 
 For an ELF or Mach-O target truant also generates a small companion library next to the output
-(`<output>.hook_preload.so`) that connects the handlers to the hooks when the program starts, and
-prints the command line to run it with (`LD_PRELOAD=...`, `DYLD_INSERT_LIBRARIES=...` on macOS). A
-PE target loads the handler library itself. Library handlers need a dynamically linked target: on a
-static ELF use `shellcode`.
+(`<output>.hook_preload.so`) that connects the handlers to the hooks. A PE target loads the handler
+library itself. Library handlers need a dynamically linked target: on a static ELF use `shellcode`.
+
+A rewritten ELF file names its companion as a library it needs, so it is run like the original: the
+loader brings the companion in whenever it loads the file, which is at program start, when a
+program loads a rewritten plug-in with `dlopen`, and again after the plug-in was unloaded. Three
+things follow from that:
+
+- The file names the companion by the absolute path it was written to, and the companion names your
+  handler library the same way. Both have to stay where they are: without its companion the file is
+  not loaded at all, and the loader says which file it misses. Whoever can replace one of the two
+  decides what every process that loads the rewritten file runs.
+- Nothing has to be preloaded, and for a file that a program loads later (a plug-in) nothing may be:
+  a companion that is already in the process is not started a second time when the plug-in arrives,
+  the handlers stay unconnected, and the first hook calls address 0. (With `LD_PRELOAD` alone, as it
+  used to be, this was the fate of every plug-in.) For a program, and for a library the program is
+  linked against, preloading the companion as well changes nothing.
+- A dynamic section in which the linker left no spare entry (lld leaves none) has no room for the
+  name. It is then copied into the new segment, and so is the table of names it refers to; the
+  program header and the section headers point at the copies.
+
+On macOS the companion is put into the process from outside: truant prints the command line
+(`DYLD_INSERT_LIBRARIES=...`).
 
 Your handler receives a pointer to the saved register context (`include/truant_regctx.h` declares
 it as a struct for each architecture, with compile-time checks of the layout), and is called with

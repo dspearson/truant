@@ -1049,6 +1049,18 @@ fn rewrite_impl(
         BinaryFormat::Fat => unreachable!("fat binaries handled above"),
     };
 
+    // An ELF file with handlers from a library names the companion library that connects
+    // them as a library it needs. The companion is built further down, when the patcher
+    // has said where the handler slots are; its path is known now. An image that is only
+    // handed back in memory has no file for a companion to stand next to.
+    let elf_hook_companion = (binary_format == BinaryFormat::Elf
+        && capture.is_none()
+        && hooks::count_library_hooks(&resolved_hooks) > 0)
+        .then(|| {
+            let path = hook_preload::hook_preload_lib_path(&config.output, false);
+            std::path::absolute(&path).unwrap_or(path)
+        });
+
     let instrumentation_opts = crate::patcher::InstrumentationOptions {
         enable_forkserver: config.forkserver,
         enable_heap_san: inline_heap_san,
@@ -1056,6 +1068,7 @@ fn rewrite_impl(
         persistent_count: config.persistent_count,
         defer: config.defer,
         no_coverage: config.no_coverage,
+        needed_library: elf_hook_companion.as_deref().map(path_bytes),
     };
 
     // Only the PE companion-DLL step below changes the patched image.
@@ -1115,10 +1128,71 @@ fn rewrite_impl(
         None
     };
 
-    // Validate the patched image, and only then put it in place (atomically), so that a
-    // failed rewrite never leaves a corrupt file behind or destroys a previous output. A
-    // Mach-O file is signed on the way (required on Apple Silicon, helpful on x86_64).
-    finish_output(&config.output, binary_format, &patch_result.data)?;
+    // Nothing is built or written for an image that is not sound.
+    validate_image(binary_format, &patch_result.data).map_err(TruantError::InvalidOutput)?;
+
+    // What the companion library of library hooks has to do.
+    // PE binaries don't need a companion DLL — hook resolution is embedded
+    // directly in the PE init code via LoadLibraryA + GetProcAddress.
+    let is_macho = binary_format == BinaryFormat::MachO;
+    let hook_companion_spec = if binary_format == BinaryFormat::Pe {
+        None
+    } else if let Some(ref hooks_path) = config.hooks {
+        let hook_config = hooks::parse_hook_config(hooks_path)?;
+        hooks::library_path(&hook_config).and_then(|lib_path| {
+            let is_pie = if is_macho {
+                // All modern macOS executables (and dylibs) are PIE.
+                true
+            } else {
+                // PIE executables and shared objects are both ET_DYN; `is_shared_object`
+                // is only true for the latter.
+                ctx.as_any()
+                    .downcast_ref::<ElfBinaryContext>()
+                    .map(|e| hook_preload::elf_is_pie(e.inner().e_type))
+                    .unwrap_or(false)
+            };
+            hook_preload::build_preload_spec(
+                &resolved_hooks,
+                lib_path,
+                patch_result.hook_data_va,
+                patch_result.toggle_data_va,
+                is_pie,
+                is_macho,
+                patch_result.hook_identity,
+            )
+        })
+    } else {
+        None
+    };
+
+    // An ELF file names its companion as a library it needs, and cannot be loaded without
+    // it: the companion is built before the file is put in place. It is built under another
+    // name, so that a rewrite that fails from here on leaves a previous output and that
+    // output's companion as they were.
+    let pending_hook_companion = match (&elf_hook_companion, &hook_companion_spec) {
+        (Some(path), Some(spec)) => Some(
+            hook_preload::PendingHookPreloadLib::build(path, spec)
+                .context("failed to generate hook companion library")?,
+        ),
+        (Some(path), None) => {
+            return Err(anyhow::anyhow!(
+                "the rewritten file names the hook companion library {}, which has nothing \
+                 to connect",
+                path.display()
+            )
+            .into());
+        }
+        (None, _) => None,
+    };
+
+    // The image is validated (above, before anything was built for it), and only now put
+    // in place (atomically), so that a failed rewrite never leaves a corrupt file behind or
+    // destroys a previous output. A Mach-O file is signed on the way (required on Apple
+    // Silicon, helpful on x86_64).
+    put_in_place(&config.output, binary_format, &patch_result.data)?;
+    let placed_hook_companion = pending_hook_companion
+        .map(hook_preload::PendingHookPreloadLib::put_in_place)
+        .transpose()?;
 
     tracing::info!(
         "wrote {} ({} bytes, {} blocks instrumented, {} hooks applied)",
@@ -1161,50 +1235,15 @@ fn rewrite_impl(
     #[cfg(not(feature = "coverage"))]
     let sidecar_san_lib_path: Option<PathBuf> = None;
 
-    // Generate companion hook preload library for library-based hooks.
-    // PE binaries don't need a companion DLL — hook resolution is embedded
-    // directly in the PE init code via LoadLibraryA + GetProcAddress.
-    let is_macho = binary_format == BinaryFormat::MachO;
-    let hook_preload_lib_path = if binary_format == BinaryFormat::Pe {
-        None
-    } else if let Some(ref hooks_path) = config.hooks {
-        let hook_config = hooks::parse_hook_config(hooks_path)?;
-        if let Some(lib_path) = hooks::library_path(&hook_config) {
-            let is_pie = if is_macho {
-                // All modern macOS executables (and dylibs) are PIE.
-                true
-            } else {
-                // PIE executables and shared objects are both ET_DYN; `is_shared_object`
-                // is only true for the latter.
-                ctx.as_any()
-                    .downcast_ref::<ElfBinaryContext>()
-                    .map(|e| hook_preload::elf_is_pie(e.inner().e_type))
-                    .unwrap_or(false)
-            };
-            let hook_data_va = patch_result.hook_data_va;
-            let toggle_data_va = patch_result.toggle_data_va;
-            let spec = hook_preload::build_preload_spec(
-                &resolved_hooks,
-                lib_path,
-                hook_data_va,
-                toggle_data_va,
-                is_pie,
-                is_macho,
-                patch_result.hook_identity,
-            );
-            if let Some(spec) = spec {
-                let so_path =
-                    hook_preload::generate_hook_preload_lib(&config.output, &spec, is_macho)
-                        .context("failed to generate hook companion preload library")?;
-                Some(so_path)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
+    // The companion library of library hooks: an ELF file's is in place with the file; any
+    // other is built now.
+    let hook_preload_lib_path = match (placed_hook_companion, &hook_companion_spec) {
+        (Some(path), _) => Some(path),
+        (None, Some(spec)) => Some(
+            hook_preload::generate_hook_preload_lib(&config.output, spec, is_macho)
+                .context("failed to generate hook companion preload library")?,
+        ),
+        (None, None) => None,
     };
 
     Ok(RewriteResult {
@@ -1221,6 +1260,19 @@ fn rewrite_impl(
         hook_preload_lib_path,
         hook_plan: None,
     })
+}
+
+/// A path as the bytes the operating system knows it by.
+fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 /// The code the persistent-mode entry at `addr` overwrites, worked out the same way the
@@ -1317,9 +1369,8 @@ fn validate_image(format: BinaryFormat, data: &[u8]) -> std::result::Result<(), 
     }
 }
 
-/// Validate `data` and, only if it is sound, store it at `path` (a Mach-O file signed).
-fn finish_output(path: &Path, format: BinaryFormat, data: &[u8]) -> error::Result<()> {
-    validate_image(format, data).map_err(TruantError::InvalidOutput)?;
+/// Store an image that was validated at `path` (a Mach-O file signed).
+fn put_in_place(path: &Path, format: BinaryFormat, data: &[u8]) -> error::Result<()> {
     if format == BinaryFormat::MachO {
         write_signed_output(path, data)?;
     } else {
@@ -1606,15 +1657,16 @@ mod tests {
         write_output(Path::new("/dev/null"), b"discarded").unwrap();
     }
 
+    /// The check every image passes before anything is built or written for it.
     #[test]
-    fn finish_output_rejects_an_invalid_image_without_touching_the_destination() {
-        let td = tempfile::tempdir().unwrap();
-        let out = td.path().join("out");
-        std::fs::write(&out, b"previous").unwrap();
-        let err = finish_output(&out, BinaryFormat::Elf, b"not an elf at all").unwrap_err();
-        assert!(matches!(err, TruantError::InvalidOutput(_)), "{err:?}");
-        assert_eq!(std::fs::read(&out).unwrap(), b"previous");
-        assert_eq!(dir_listing(td.path()), vec!["out".to_string()]);
+    fn an_image_that_no_loader_would_take_is_not_valid() {
+        let message = validate_image(BinaryFormat::Elf, b"not an elf at all").unwrap_err();
+        assert!(!message.is_empty());
+        let elf = std::fs::read("tests/fixtures/elf_entries_behind_dynamic_end.so").unwrap();
+        validate_image(BinaryFormat::Elf, &elf).unwrap();
+        assert!(validate_image(BinaryFormat::Elf, &elf[..elf.len() / 2]).is_err());
+        assert!(validate_image(BinaryFormat::Pe, &elf).is_err());
+        assert!(validate_image(BinaryFormat::MachO, &elf).is_err());
     }
 
     #[cfg(all(

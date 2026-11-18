@@ -1,7 +1,14 @@
-//! B9: the companion LD_PRELOAD library that resolves library hook handlers.
+//! B9: the companion library that resolves library hook handlers.
 //!
 //! The companion's constructor dlopen()s the user's handler library and stores the
-//! handler addresses into data slots of the rewritten binary. It used to
+//! handler addresses into data slots of the rewritten binary. A rewritten ELF file names
+//! its companion as a library it needs, so the loader brings the companion in with the
+//! file. It used to be put into the process with LD_PRELOAD, and the handlers were only
+//! connected when the rewritten object was already there as the companion's constructor
+//! ran: a plug-in that a program loaded later called address 0 at its first hook, and so
+//! did every hooked program that was started without LD_PRELOAD.
+//!
+//! The companion also used to
 //!
 //! * treat PIE executables as non-PIE (`is_pie` came from "is a shared object") and write
 //!   to the unrelocated address, so the hooked program crashed at start-up (R12);
@@ -73,18 +80,43 @@ struct Run {
     stderr: String,
 }
 
+fn run_command(cmd: &mut Command) -> Run {
+    let out = output_retrying(cmd);
+    Run {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// Run `binary` the way anything is run: the loader finds the companion by itself.
+fn run_as_is(binary: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Run {
+    let mut cmd = Command::new(binary);
+    cmd.args(args).env_remove("LD_PRELOAD");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    run_command(&mut cmd)
+}
+
+/// Run `binary` with the companion preloaded as well, as it had to be once.
 fn run_preloaded(binary: &Path, preload: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Run {
     let mut cmd = Command::new(binary);
     cmd.args(args).env("LD_PRELOAD", preload);
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let out = output_retrying(&mut cmd);
-    Run {
-        code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    }
+    run_command(&mut cmd)
+}
+
+/// The names in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 fn count_loaded(stderr: &str) -> usize {
@@ -109,8 +141,8 @@ fn hooked_target(td: &Path, pie: bool) -> (PathBuf, PathBuf) {
 #[test]
 fn library_handler_on_a_non_pie_executable() {
     let td = test_dir();
-    let (output, preload) = hooked_target(td.path(), false);
-    let r = run_preloaded(&output, &preload, &[], &[]);
+    let (output, _) = hooked_target(td.path(), false);
+    let r = run_as_is(&output, &[], &[]);
     assert_eq!(r.code, Some(77), "stderr: {}", r.stderr);
     assert_eq!(count_loaded(&r.stderr), 1);
 }
@@ -120,10 +152,42 @@ fn library_handler_on_a_non_pie_executable() {
 #[test]
 fn library_handler_on_a_pie_executable() {
     let td = test_dir();
-    let (output, preload) = hooked_target(td.path(), true);
-    let r = run_preloaded(&output, &preload, &[], &[]);
+    let (output, _) = hooked_target(td.path(), true);
+    let r = run_as_is(&output, &[], &[]);
     assert_eq!(r.code, Some(77), "stderr: {}", r.stderr);
     assert_eq!(count_loaded(&r.stderr), 1);
+}
+
+/// What had to be done once still works: a companion that is preloaded is the library
+/// the file names, the loader has it once, and the handlers are connected once.
+#[test]
+fn preloading_the_companion_as_well_changes_nothing() {
+    for pie in [false, true] {
+        let td = test_dir();
+        let (output, preload) = hooked_target(td.path(), pie);
+        let r = run_preloaded(&output, &preload, &[], &[]);
+        assert_eq!(r.code, Some(77), "pie={pie}, stderr: {}", r.stderr);
+        assert_eq!(count_loaded(&r.stderr), 1, "pie={pie}");
+    }
+}
+
+/// The file cannot do without its companion, and the loader says which file is missing.
+/// (Without it the program used to start, and to call address 0 at its first hook.)
+#[test]
+fn a_missing_companion_is_named_by_the_loader() {
+    let td = test_dir();
+    let (output, preload) = hooked_target(td.path(), true);
+    std::fs::remove_file(&preload).unwrap();
+    let r = run_as_is(&output, &[], &[]);
+    assert_eq!(
+        r.code,
+        Some(127),
+        "stdout {:?} stderr {:?}",
+        r.stdout,
+        r.stderr
+    );
+    let name = preload.file_name().unwrap().to_string_lossy();
+    assert!(r.stderr.contains(&*name), "stderr: {}", r.stderr);
 }
 
 /// A child that inherits LD_PRELOAD (`system()` starts /bin/sh) must be left alone: no
@@ -188,13 +252,11 @@ fn library_handler_on_a_shared_object_target() {
     assert_eq!(result.hooks_applied, 1);
     let preload = result.hook_preload_lib_path.expect("companion library");
 
-    let r = run_preloaded(
-        &driver,
-        &preload,
-        &[],
-        &[("LD_LIBRARY_PATH", rewritten_dir.as_path())],
-    );
+    let library_path = [("LD_LIBRARY_PATH", rewritten_dir.as_path())];
+    let r = run_as_is(&driver, &[], &library_path);
     assert_eq!(r.code, Some(77), "stderr: {}", r.stderr);
+    let r = run_preloaded(&driver, &preload, &[], &library_path);
+    assert_eq!(r.code, Some(77), "preloaded as well; stderr: {}", r.stderr);
 }
 
 /// Two hooks that name the same handler used to define `my_handler_ptr` twice.
@@ -222,25 +284,56 @@ fn two_hooks_may_share_a_handler() {
     let hooks = write_hooks(td.path(), "two", &toml);
     let result = rewrite_no_cov(&input, &output, &hooks);
     assert_eq!(result.hooks_applied, 2);
-    let preload = result.hook_preload_lib_path.expect("companion library");
-    let r = run_preloaded(&output, &preload, &[], &[]);
+    assert!(result.hook_preload_lib_path.is_some(), "companion library");
+    let r = run_as_is(&output, &[], &[]);
     assert_eq!(r.code, Some(154), "77 + 77; stderr: {}", r.stderr);
 }
 
-/// The generated C source is a build intermediate: it must not be left next to the output.
+/// The generated C source and the directory the companion is built in are build
+/// intermediates: nothing of them may be left next to the output.
 #[test]
 fn the_generated_source_file_is_removed() {
     let td = test_dir();
     let (output, preload) = hooked_target(td.path(), false);
-    let mut leftovers: Vec<_> = std::fs::read_dir(td.path())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "c"))
-        .collect();
-    leftovers.sort();
-    assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
+    assert_eq!(
+        names_in(td.path()),
+        [
+            "h.toml",
+            "handler.so",
+            "target_prog",
+            "target_prog_out",
+            "target_prog_out.hook_preload.so",
+        ]
+    );
     assert!(preload.exists() && output.exists());
     assert!(preload.is_absolute(), "companion path {preload:?}");
+}
+
+/// A rewrite that fails when the companion is already built (here: the output is a
+/// directory) leaves a companion from before as it was. A file from before names that
+/// companion, and would be left with one that is not its own, or with none.
+#[test]
+fn a_failed_rewrite_leaves_the_companion_from_before_alone() {
+    let td = test_dir();
+    let handler = compile_so(td.path(), "handler", HANDLER_SRC);
+    let input = compile(td.path(), "target_prog", TARGET_SRC, true);
+    let hooks = write_hooks(td.path(), "h", &replace_hook_toml(&handler, "target"));
+    let output = td.path().join("out");
+    std::fs::create_dir(&output).unwrap();
+    let companion = td.path().join("out.hook_preload.so");
+    std::fs::write(&companion, b"the companion from before").unwrap();
+    let before = names_in(td.path());
+
+    let mut config = coverage_config(&input, &output);
+    config.hooks = Some(hooks);
+    let err = truant::rewrite(&config).expect_err("a directory cannot be written as a file");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("failed to write"), "{msg}");
+    assert_eq!(
+        std::fs::read(&companion).unwrap(),
+        b"the companion from before"
+    );
+    assert_eq!(names_in(td.path()), before, "nothing new, nothing gone");
 }
 
 /// The hook library is named relative to the directory truant ran in, but the hooked
@@ -273,10 +366,11 @@ fn a_relative_library_path_works_from_another_directory() {
     );
     let _ = input;
     let elsewhere = test_dir();
+    // The output was named relative to that directory as well, and so was its companion:
+    // the name of the companion in the file is absolute too.
     let r = {
         let mut cmd = Command::new(td.path().join("rel_out"));
-        cmd.current_dir(elsewhere.path())
-            .env("LD_PRELOAD", td.path().join("rel_out.hook_preload.so"));
+        cmd.current_dir(elsewhere.path()).env_remove("LD_PRELOAD");
         let out = cmd.output().expect("run");
         (
             out.status.code(),
@@ -323,9 +417,9 @@ fn handler_names_must_be_c_identifiers() {
     let msg = format!("{err:#}");
     assert!(msg.contains("C identifier"), "{msg}");
     assert!(!output.exists(), "no output may be written");
-    assert!(
-        !td.path().join("ident_out.hook_preload.so").exists()
-            && !td.path().join("ident_out.hook_preload.c").exists(),
+    assert_eq!(
+        names_in(td.path()),
+        ["handler.so", "ident", "ident.toml"],
         "no companion files may be written"
     );
 }
@@ -354,10 +448,7 @@ fn pre_hook_toml(library: &Path, target: &str) -> String {
 /// program), the library's slot stayed empty and its hook called address 0.
 #[test]
 fn two_rewritten_objects_each_get_their_own_handlers() {
-    type Rewrite = fn(&Path, &Path, &Path) -> truant::RewriteResult;
-    let rewrites: [(&str, Rewrite); 2] =
-        [("hooks only", rewrite_no_cov), ("coverage", rewrite_hooked)];
-    for (how, rewrite) in rewrites {
+    for (how, rewrite) in REWRITES {
         let td = test_dir();
         let dir = td.path();
         let lib = compile_so(
@@ -405,17 +496,23 @@ fn two_rewritten_objects_each_get_their_own_handlers() {
                 .expect("the library's companion"),
         ];
 
-        for order in [[0, 1], [1, 0]] {
-            let preload = std::env::join_paths(order.map(|i| &companions[i])).unwrap();
+        // As the loader brings them in, and preloaded as well, in either order.
+        let orders: [&[usize]; 3] = [&[], &[0, 1], &[1, 0]];
+        for order in orders {
             let mut cmd = Command::new(rewritten_dir.join("drv"));
-            cmd.env("LD_PRELOAD", &preload)
-                .env("LD_LIBRARY_PATH", &rewritten_dir);
+            cmd.env("LD_LIBRARY_PATH", &rewritten_dir);
+            if order.is_empty() {
+                cmd.env_remove("LD_PRELOAD");
+            } else {
+                let preload = std::env::join_paths(order.iter().map(|&i| &companions[i]));
+                cmd.env("LD_PRELOAD", preload.unwrap());
+            }
             let out = output_retrying(&mut cmd);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert_eq!(
                 out.status.code(),
                 Some(0),
-                "{how}, companions in order {order:?}: {:?}, stderr {stderr:?}",
+                "{how}, companions preloaded {order:?}: {:?}, stderr {stderr:?}",
                 out.status
             );
             assert_eq!(
@@ -424,7 +521,313 @@ fn two_rewritten_objects_each_get_their_own_handlers() {
                 "{how}, {order:?}"
             );
             // Each function ran its own handler, once.
-            assert_eq!(stderr, "PL", "{how}, companions in order {order:?}");
+            assert_eq!(stderr, "PL", "{how}, companions preloaded {order:?}");
         }
+    }
+}
+
+const PLUGIN_SRC: &str = "__attribute__((noinline)) int in_plugin(int x) {\n    int s = 0;\n    for (int i = 0; i < x + 3; i++) s += i * x;\n    return s * 2 + 1;\n}\n";
+
+/// Loads the plug-in named on its command line, calls it, and lets go of it: three times.
+const HOST_SRC: &str = r#"
+#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    for (int round = 0; round < 3; round++) {
+        void *plugin = dlopen(argv[1], RTLD_NOW);
+        if (!plugin) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
+        int (*in_plugin)(int) = (int (*)(int))dlsym(plugin, "in_plugin");
+        if (!in_plugin) return 3;
+        printf("%d\n", in_plugin(2));
+        fflush(stdout);
+        if (dlclose(plugin) != 0) return 4;
+    }
+    return 0;
+}
+"#;
+
+/// Compile `src` to `name` in `dir` with these further arguments, or say why not.
+fn gcc(dir: &Path, name: &str, src: &str, args: &[&str]) -> Result<PathBuf, String> {
+    let src_path = dir.join(format!("{name}.c"));
+    let out_path = dir.join(name);
+    std::fs::write(&src_path, src).unwrap();
+    let out = Command::new("gcc")
+        .arg("-O1")
+        .args(args)
+        .arg("-o")
+        .arg(&out_path)
+        .arg(&src_path)
+        .arg("-ldl")
+        .output()
+        .expect("gcc");
+    let _ = std::fs::remove_file(&src_path);
+    if out.status.success() {
+        Ok(out_path)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+/// Run the host on `plugin` and check that all three rounds ran the function and its
+/// handler.
+fn assert_three_rounds(host: &Path, plugin: &Path, what: &str) {
+    let mut cmd = Command::new(host);
+    cmd.arg(plugin).env_remove("LD_PRELOAD");
+    let r = run_command(&mut cmd);
+    assert_eq!(
+        (r.code, r.stdout.as_str(), r.stderr.as_str()),
+        (Some(0), "41\n41\n41\n", "MMM"),
+        "{what}"
+    );
+}
+
+type Rewrite = fn(&Path, &Path, &Path) -> truant::RewriteResult;
+const REWRITES: [(&str, Rewrite); 2] =
+    [("hooks only", rewrite_no_cov), ("coverage", rewrite_hooked)];
+
+/// A program loads a rewritten plug-in when it is already running, lets go of it, and loads
+/// it again. No companion that is preloaded can connect the handlers of an object that is
+/// not there yet: its constructor ran when the program started. The first hook of the
+/// plug-in called address 0.
+#[test]
+fn a_plugin_that_is_loaded_later_gets_its_handlers_every_time() {
+    for (how, rewrite) in REWRITES {
+        let td = test_dir();
+        let dir = td.path();
+        let host = gcc(dir, "host", HOST_SRC, &[]).expect("compile the host");
+        let plugin = gcc(dir, "plugin.so", PLUGIN_SRC, &["-shared", "-fPIC"]).expect("plug-in");
+        assert_three_rounds_unhooked(&host, &plugin);
+
+        let hooks = write_hooks(
+            dir,
+            "h",
+            &pre_hook_toml(&marking_handler(dir, "handler", 'M'), "in_plugin"),
+        );
+        let rewritten = dir.join("plugin.rw.so");
+        let result = rewrite(&plugin, &rewritten, &hooks);
+        assert_eq!(result.hooks_applied, 1, "{how}");
+        assert_three_rounds(&host, &rewritten, how);
+    }
+}
+
+/// The original plug-in: what the function returns, and no handler.
+fn assert_three_rounds_unhooked(host: &Path, plugin: &Path) {
+    let mut cmd = Command::new(host);
+    cmd.arg(plugin).env_remove("LD_PRELOAD");
+    let r = run_command(&mut cmd);
+    assert_eq!(
+        (r.code, r.stdout.as_str(), r.stderr.as_str()),
+        (Some(0), "41\n41\n41\n", "")
+    );
+}
+
+/// Where the loader finds the dynamic section of `file`, and the libraries it names.
+fn dynamic_of(file: &Path) -> (u64, Vec<String>) {
+    let data = std::fs::read(file).unwrap();
+    let elf = goblin::elf::Elf::parse(&data).unwrap();
+    let at = elf
+        .program_headers
+        .iter()
+        .find(|ph| ph.p_type == goblin::elf::program_header::PT_DYNAMIC)
+        .expect("PT_DYNAMIC")
+        .p_vaddr;
+    (at, elf.libraries.iter().map(|l| l.to_string()).collect())
+}
+
+/// Whether the dynamic section of `file` ends with its last entry: no spare one behind it.
+fn dynamic_section_is_full(file: &Path) -> bool {
+    let data = std::fs::read(file).unwrap();
+    let elf = goblin::elf::Elf::parse(&data).unwrap();
+    let section = elf
+        .section_headers
+        .iter()
+        .find(|sh| sh.sh_type == goblin::elf::section_header::SHT_DYNAMIC)
+        .expect(".dynamic");
+    let bytes = &data[section.file_range().expect("in the file")];
+    let entries: Vec<u64> = bytes
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|e| u64::from_le_bytes(e[..8].try_into().unwrap()))
+        .collect();
+    entries.iter().position(|&tag| tag == 0) == Some(entries.len() - 1)
+}
+
+/// Compile `src` with `args` so that its dynamic section ends with its last entry. How
+/// many entries GNU ld leaves behind the end for a number it is given depends on the file
+/// (it counts the end among them, and a program at a fixed address gets one more): the
+/// first number that leaves none is taken. `None`, with a note, when this linker leaves
+/// some whatever it is asked: there is then nothing here to show.
+fn without_spare_entries(dir: &Path, name: &str, src: &str, args: &[&str]) -> Option<PathBuf> {
+    let mut why = String::new();
+    for spare in ["-Wl,--spare-dynamic-tags=1", "-Wl,--spare-dynamic-tags=0"] {
+        let mut all = args.to_vec();
+        all.push(spare);
+        match gcc(dir, name, src, &all) {
+            Ok(built) if dynamic_section_is_full(&built) => return Some(built),
+            Ok(_) => why.push_str(&format!("{spare}: spare entries all the same; ")),
+            Err(e) => why.push_str(&format!("{spare}: {e}; ")),
+        }
+    }
+    eprintln!("SKIP: no dynamic section without spare entries from this linker: {why}");
+    None
+}
+
+/// A dynamic section in which the linker left no spare entry (lld leaves none; GNU ld is
+/// asked not to here) has no room for the name of the companion, or for the init code of
+/// a library. It is copied into the new segment with the new entries, and the program
+/// header the loader goes by points at the copy. `strip` writes the file anew from its
+/// sections: the copy and the string table with the companion's name have to be among
+/// them.
+#[test]
+fn a_dynamic_section_without_a_spare_entry_moves_and_survives_strip() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    for (how, rewrite) in REWRITES {
+        let td = test_dir();
+        let dir = td.path();
+        let host = gcc(dir, "host", HOST_SRC, &[]).expect("compile the host");
+        let Some(plugin) =
+            without_spare_entries(dir, "plugin.so", PLUGIN_SRC, &["-shared", "-fPIC"])
+        else {
+            return;
+        };
+        let (was_at, needed_before) = dynamic_of(&plugin);
+
+        let hooks = write_hooks(
+            dir,
+            "h",
+            &pre_hook_toml(&marking_handler(dir, "handler", 'M'), "in_plugin"),
+        );
+        let rewritten = dir.join("plugin.rw.so");
+        let result = rewrite(&plugin, &rewritten, &hooks);
+        let companion = result.hook_preload_lib_path.expect("companion library");
+        let (is_at, needed) = dynamic_of(&rewritten);
+        assert_ne!(is_at, was_at, "{how}: the section moved");
+        assert!(is_at >= result.segment_va, "{how}: into the new segment");
+        let mut expected = needed_before.clone();
+        expected.push(companion.to_string_lossy().into_owned());
+        assert_eq!(
+            needed, expected,
+            "{how}: what it needed, then the companion"
+        );
+        assert_three_rounds(&host, &rewritten, how);
+
+        let stripped = dir.join("plugin.stripped.so");
+        let status = Command::new("strip")
+            .arg("-o")
+            .arg(&stripped)
+            .arg(&rewritten)
+            .status()
+            .expect("strip");
+        assert!(status.success(), "{how}: strip");
+        assert_eq!(dynamic_of(&stripped), (is_at, expected), "{how}: stripped");
+        assert_three_rounds(&host, &stripped, &format!("{how}, stripped"));
+    }
+}
+
+/// A file with neither a spare dynamic entry nor a spare program header: the dynamic
+/// section moves, and so does the program header table. The table that the loader reads
+/// has to be the one that says where the dynamic section is now. It was copied before
+/// that was written into it: the loader read the section the file came with, which names
+/// no companion (and, for a library, has no entry for the code that finds the coverage
+/// map).
+#[test]
+fn a_moved_dynamic_section_is_found_through_a_moved_program_header_table() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    for (how, rewrite) in REWRITES {
+        let td = test_dir();
+        let dir = td.path();
+        let host = gcc(dir, "host", HOST_SRC, &[]).expect("compile the host");
+        let Some(built) = without_spare_entries(dir, "built.so", PLUGIN_SRC, &["-shared", "-fPIC"])
+        else {
+            return;
+        };
+        let plugin = dir.join("plugin.so");
+        std::fs::write(&plugin, notes_to_unknown(&std::fs::read(&built).unwrap())).unwrap();
+        assert_three_rounds_unhooked(&host, &plugin);
+
+        let hooks = write_hooks(
+            dir,
+            "h",
+            &pre_hook_toml(&marking_handler(dir, "handler", 'M'), "in_plugin"),
+        );
+        let rewritten = dir.join("plugin.rw.so");
+        let result = rewrite(&plugin, &rewritten, &hooks);
+        let companion = result.hook_preload_lib_path.expect("companion library");
+        assert_ne!(
+            phoff(&std::fs::read(&rewritten).unwrap()),
+            phoff(&std::fs::read(&plugin).unwrap()),
+            "{how}: the program header table was meant to move"
+        );
+        let (is_at, needed) = dynamic_of(&rewritten);
+        assert_ne!(is_at, dynamic_of(&plugin).0, "{how}: the section moved");
+        assert_eq!(
+            needed.last().map(String::as_str),
+            Some(&*companion.to_string_lossy()),
+            "{how}: the loader reads the name of the companion"
+        );
+        assert_three_rounds(&host, &rewritten, how);
+
+        // Without hooks: the entry for the code that finds the coverage map is one the
+        // loader reads.
+        let covered = dir.join("plugin.cov.so");
+        let result = rewrite_coverage(&plugin, &covered);
+        let data = std::fs::read(&covered).unwrap();
+        let elf = goblin::elf::Elf::parse(&data).unwrap();
+        let init = elf
+            .dynamic
+            .as_ref()
+            .and_then(|d| {
+                d.dyns
+                    .iter()
+                    .find(|e| e.d_tag == goblin::elf::dynamic::DT_INIT)
+            })
+            .map(|e| e.d_val)
+            .expect("DT_INIT in the dynamic section the loader reads");
+        assert!(
+            (result.segment_va..result.segment_va + result.segment_size).contains(&init),
+            "{how}: DT_INIT 0x{init:x} is the init code in the new segment"
+        );
+        assert_three_rounds_unhooked(&host, &covered);
+    }
+}
+
+/// The same for a program, position independent or not: its companion is named in a
+/// dynamic section that had to move, and the program runs its handler, stripped or not.
+#[test]
+fn a_program_without_a_spare_dynamic_entry_names_its_companion() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    for pie in ["-pie", "-no-pie"] {
+        let td = test_dir();
+        let dir = td.path();
+        let handler = compile_so(dir, "handler", HANDLER_SRC);
+        let Some(input) = without_spare_entries(dir, "prog", TARGET_SRC, &[pie]) else {
+            continue;
+        };
+        let output = bin_path(dir, "prog_out");
+        let hooks = write_hooks(dir, "h", &replace_hook_toml(&handler, "target"));
+        let result = rewrite_hooked(&input, &output, &hooks);
+        assert_eq!(result.hooks_applied, 1, "{pie}");
+        assert_ne!(dynamic_of(&output).0, dynamic_of(&input).0, "{pie}: moved");
+        let r = run_as_is(&output, &[], &[]);
+        assert_eq!(r.code, Some(77), "{pie}, stderr: {}", r.stderr);
+
+        let stripped = dir.join("prog_stripped");
+        let status = Command::new("strip")
+            .arg("-o")
+            .arg(&stripped)
+            .arg(&output)
+            .status()
+            .expect("strip");
+        assert!(status.success(), "{pie}: strip");
+        let r = run_as_is(&stripped, &[], &[]);
+        assert_eq!(r.code, Some(77), "{pie}, stripped, stderr: {}", r.stderr);
     }
 }

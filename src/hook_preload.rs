@@ -1,13 +1,19 @@
-//! Companion LD_PRELOAD .so for resolving hook handler addresses at runtime.
+//! The companion library that connects hook handlers at run time.
 //!
 //! When hooks reference handler functions in a user-supplied .so (via `handler`
-//! in the hook config), the rewritten binary needs a companion preload library
+//! in the hook config), the rewritten binary needs a companion library
 //! that dlopen()s the user's .so, dlsym()s each handler, and writes the resolved
 //! function pointers to the data slots in the rewritten binary's new segment.
 //!
 //! This module generates the C source for that companion .so and compiles it.
 //!
-//! The companion is preloaded into every process the hooked program starts
+//! A rewritten ELF file names its companion as a library it needs, so the loader brings
+//! the companion in whenever it loads the file: at program start, with a later `dlopen`,
+//! and again after the file was unloaded. A Mach-O file does not name it; there the
+//! companion is put into the process with `DYLD_INSERT_LIBRARIES`.
+//!
+//! A companion that is put into a process from outside (`LD_PRELOAD`,
+//! `DYLD_INSERT_LIBRARIES`) is also in every process the hooked program starts
 //! (`system()`, `fork` + `exec`), so its constructor first looks for the rewritten
 //! object in the process and does nothing when there is none.
 
@@ -404,6 +410,73 @@ pub fn generate_hook_preload_lib(
     spec: &HookPreloadSpec,
     is_macho: bool,
 ) -> Result<PathBuf> {
+    let lib_path = hook_preload_lib_path(output_path, is_macho);
+    let lib_path = std::path::absolute(&lib_path).unwrap_or(lib_path);
+    let src_path = lib_path.with_extension("c");
+    compile(spec, &src_path, &lib_path, is_macho)?;
+    tracing::info!(
+        "hook preload: compiled companion library {} ({} bytes)",
+        lib_path.display(),
+        std::fs::metadata(&lib_path).map(|m| m.len()).unwrap_or(0),
+    );
+    Ok(lib_path)
+}
+
+/// A companion library that is built and waits, under another name, to take its place.
+///
+/// An ELF file names its companion, so the companion has to exist before the file is
+/// written; and a rewrite that fails has to leave a previous output, with its companion,
+/// as it was. The library is therefore built in a directory of its own next to where it
+/// is going to be, and [`put_in_place`](Self::put_in_place) renames it. Dropped before
+/// that, it leaves nothing behind.
+pub struct PendingHookPreloadLib {
+    /// Holds the built library; removed, with whatever is left in it, when this is dropped.
+    dir: tempfile::TempDir,
+    built: PathBuf,
+    path: PathBuf,
+}
+
+impl PendingHookPreloadLib {
+    /// Build the companion library that is going to be at `lib_path` (ELF).
+    pub fn build(lib_path: &Path, spec: &HookPreloadSpec) -> Result<Self> {
+        let parent = lib_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = tempfile::Builder::new()
+            .prefix(".truant-")
+            .tempdir_in(parent)
+            .with_context(|| format!("failed to create a directory in {}", parent.display()))?;
+        let built = dir.path().join("hook_preload.so");
+        compile(spec, &dir.path().join("hook_preload.c"), &built, false)?;
+        Ok(Self {
+            dir,
+            built,
+            path: lib_path.to_path_buf(),
+        })
+    }
+
+    /// Give the library its name; a library that had it is replaced in one step.
+    pub fn put_in_place(self) -> Result<PathBuf> {
+        std::fs::rename(&self.built, &self.path).with_context(|| {
+            format!(
+                "failed to put the hook companion library in place at {}",
+                self.path.display()
+            )
+        })?;
+        tracing::info!(
+            "hook preload: compiled companion library {} ({} bytes)",
+            self.path.display(),
+            std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0),
+        );
+        drop(self.dir);
+        Ok(self.path)
+    }
+}
+
+/// Write the companion's C source to `src_path`, compile it to `lib_path`, and remove the
+/// source again.
+fn compile(spec: &HookPreloadSpec, src_path: &Path, lib_path: &Path, is_macho: bool) -> Result<()> {
     // Handler names are pasted into C source; refuse anything that is not an identifier.
     for (name, _) in &spec.handlers {
         if !is_c_identifier(name) {
@@ -414,29 +487,18 @@ pub fn generate_hook_preload_lib(
         }
     }
 
-    let lib_path = hook_preload_lib_path(output_path, is_macho);
-    let lib_path = std::path::absolute(&lib_path).unwrap_or(lib_path);
-    let src_path = lib_path.with_extension("c");
-
     let source = generate_source(spec);
-    std::fs::write(&src_path, &source)
+    std::fs::write(src_path, &source)
         .with_context(|| format!("failed to write {}", src_path.display()))?;
-    let _remove_source = RemoveOnDrop(&src_path);
+    let _remove_source = RemoveOnDrop(src_path);
 
     let compilers = ["cc", "gcc", "clang"];
     let mut errors = Vec::new();
-    let args = compiler_args(is_macho, &lib_path, &src_path);
+    let args = compiler_args(is_macho, lib_path, src_path);
 
     for compiler in &compilers {
         match std::process::Command::new(compiler).args(&args).output() {
-            Ok(output) if output.status.success() => {
-                tracing::info!(
-                    "hook preload: compiled companion library {} ({} bytes)",
-                    lib_path.display(),
-                    std::fs::metadata(&lib_path).map(|m| m.len()).unwrap_or(0),
-                );
-                return Ok(lib_path);
-            }
+            Ok(output) if output.status.success() => return Ok(()),
             Ok(output) => errors.push(format!(
                 "{compiler}: {}",
                 String::from_utf8_lossy(&output.stderr).trim()

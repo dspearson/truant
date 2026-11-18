@@ -2462,6 +2462,7 @@ mod tests {
             persistent_count: 0,
             defer: false,
             no_coverage: false,
+            needed_library: None,
         }
     }
 

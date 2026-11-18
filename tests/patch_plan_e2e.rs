@@ -184,6 +184,7 @@ fn hook_data_follows_the_persistent_data_area() {
         persistent_count: 10,
         defer: false,
         no_coverage: true,
+        needed_library: None,
     };
     let tramp = truant::X86_64TrampolineGenerator::new();
 

@@ -6,9 +6,12 @@
 //! the contents of its new segment. The tool reported success, and the program died at its
 //! first instruction.
 //!
-//! So the new segment gets a section header (`.truant`). When the dynamic section of a
-//! shared library was moved into the segment, the header of `.dynamic` is pointed at the
-//! copy the loader uses, for the same reason: `strip` writes `PT_DYNAMIC` from that header.
+//! So the new segment gets a section header (`.truant`). When the dynamic section was
+//! moved into the segment, the header of `.dynamic` is pointed at the copy the loader
+//! uses, for the same reason: `strip` writes `PT_DYNAMIC` from that header. The dynamic
+//! string table that was copied into the segment to take another name is described the
+//! same way: tools that print the names of the dynamic section read them through the
+//! header of `.dynstr`.
 //!
 //! The section header table and the table of section names both have to grow, and neither
 //! has room where it is. New copies of both are appended to the file and the ELF header is
@@ -16,7 +19,8 @@
 
 /// Name of the section that covers the new segment.
 pub const SECTION_NAME: &str = ".truant";
-/// Name of the part of the new segment behind a dynamic section that was moved into it.
+/// Name of the part of the new segment behind a section that was moved into it. The part
+/// behind a second such section is `.truant.2`.
 pub const SECTION_NAME_TAIL: &str = ".truant.1";
 
 const SHDR_SIZE: usize = 64;
@@ -50,6 +54,23 @@ pub struct Span {
     pub va: u64,
     pub file_offset: u64,
     pub size: u64,
+}
+
+/// A section of the input that the loader now finds in the new segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moved {
+    /// The dynamic section.
+    Dynamic(Span),
+    /// The dynamic string table, which was at the address `old_va`.
+    Strings { old_va: u64, now: Span },
+}
+
+impl Moved {
+    fn span(&self) -> Span {
+        match *self {
+            Moved::Dynamic(span) | Moved::Strings { now: span, .. } => span,
+        }
+    }
 }
 
 fn read_u16(data: &[u8], at: usize) -> Option<u16> {
@@ -95,19 +116,15 @@ fn progbits(name: u32, span: Span, align: u64) -> [u8; SHDR_SIZE] {
 }
 
 /// Describe the new segment (`segment`, already in `data`) in the section header table of
-/// the ELF64 file `data`, and point the header of the dynamic section at `moved_dynamic`
-/// when that section was moved into the segment.
+/// the ELF64 file `data`, and point the headers of the sections in `moved` at where those
+/// sections are now, inside the segment.
 ///
 /// Returns the number of section headers added. A file without a usable section header
 /// table (none at all, damaged, or with more sections than the ELF header can count) is
 /// left as it is and 0 is returned: such a file runs as before, there is just nothing in it
 /// for a tool to go by.
-pub fn describe_new_segment(
-    data: &mut Vec<u8>,
-    segment: Span,
-    moved_dynamic: Option<Span>,
-) -> usize {
-    let Some(new_tables) = build_tables(data, segment, moved_dynamic) else {
+pub fn describe_new_segment(data: &mut Vec<u8>, segment: Span, moved: &[Moved]) -> usize {
+    let Some(new_tables) = build_tables(data, segment, moved) else {
         return 0;
     };
     let NewTables {
@@ -146,7 +163,7 @@ struct NewTables {
 }
 
 /// The grown tables, or `None` when the file has no table that can be grown.
-fn build_tables(data: &[u8], segment: Span, moved_dynamic: Option<Span>) -> Option<NewTables> {
+fn build_tables(data: &[u8], segment: Span, moved: &[Moved]) -> Option<NewTables> {
     let table_offset = usize::try_from(read_u64(data, E_SHOFF)?).ok()?;
     let entry_size = usize::from(read_u16(data, E_SHENTSIZE)?);
     let count = usize::from(read_u16(data, E_SHNUM)?);
@@ -179,51 +196,77 @@ fn build_tables(data: &[u8], segment: Span, moved_dynamic: Option<Span>) -> Opti
         Some(at)
     };
 
-    // The dynamic section the loader uses, if it lies in the new segment and leaves room
-    // for the rest of the segment on both sides to be described.
+    // The moved sections that lie in the new segment, where the file has them, in the
+    // order of their addresses; each has a header of its own, and the rest of the segment
+    // on both sides of it is described without overlap. One that is somewhere else, or
+    // that overlaps the one before it, is left alone.
     let segment_end = segment.va.checked_add(segment.size)?;
-    let moved_dynamic = moved_dynamic.filter(|d| {
-        d.size > 0
-            && d.va >= segment.va
-            && d.va
-                .checked_add(d.size)
-                .is_some_and(|end| end <= segment_end)
-            && d.file_offset.checked_sub(segment.file_offset) == Some(d.va - segment.va)
+    let mut inside: Vec<Moved> = moved
+        .iter()
+        .copied()
+        .filter(|m| {
+            let s = m.span();
+            s.size > 0
+                && s.va >= segment.va
+                && s.va
+                    .checked_add(s.size)
+                    .is_some_and(|end| end <= segment_end)
+                && s.file_offset.checked_sub(segment.file_offset) == Some(s.va - segment.va)
+        })
+        .collect();
+    inside.sort_by_key(|m| m.span().va);
+    let mut covered = segment.va;
+    inside.retain(|m| {
+        let s = m.span();
+        let apart = s.va >= covered;
+        if apart {
+            covered = s.va + s.size;
+        }
+        apart
     });
 
     let mut new_headers: Vec<[u8; SHDR_SIZE]> = Vec::new();
-    match moved_dynamic {
-        Some(dynamic) => {
-            for entry in headers.as_chunks_mut::<SHDR_SIZE>().0 {
-                if read_u32(entry, SH_TYPE) == Some(SHT_DYNAMIC) {
-                    write_u64(entry, SH_ADDR, dynamic.va);
-                    write_u64(entry, SH_OFFSET, dynamic.file_offset);
-                    write_u64(entry, SH_SIZE, dynamic.size);
+    let part_names = [SECTION_NAME, SECTION_NAME_TAIL, ".truant.2"];
+    let mut part = |from: u64, to: u64, new_headers: &mut Vec<[u8; SHDR_SIZE]>| -> Option<()> {
+        if to > from {
+            let name = part_names.get(new_headers.len())?;
+            let span = Span {
+                va: from,
+                file_offset: segment.file_offset + (from - segment.va),
+                size: to - from,
+            };
+            let align = if new_headers.is_empty() { 16 } else { 1 };
+            new_headers.push(progbits(add_name(name)?, span, align));
+        }
+        Some(())
+    };
+    let mut at = segment.va;
+    for m in &inside {
+        let now = m.span();
+        let its_header = headers
+            .as_chunks_mut::<SHDR_SIZE>()
+            .0
+            .iter_mut()
+            .find(|entry| match *m {
+                Moved::Dynamic(_) => read_u32(&entry[..], SH_TYPE) == Some(SHT_DYNAMIC),
+                Moved::Strings { old_va, .. } => {
+                    read_u32(&entry[..], SH_TYPE) == Some(SHT_STRTAB)
+                        && read_u64(&entry[..], SH_ADDR) == Some(old_va)
+                        && read_u64(&entry[..], SH_FLAGS).is_some_and(|f| f & SHF_ALLOC != 0)
                 }
-            }
-            let head = Span {
-                size: dynamic.va - segment.va,
-                ..segment
-            };
-            if head.size > 0 {
-                new_headers.push(progbits(add_name(SECTION_NAME)?, head, 16));
-            }
-            let dynamic_end = dynamic.va + dynamic.size;
-            let tail = Span {
-                va: dynamic_end,
-                file_offset: dynamic.file_offset.checked_add(dynamic.size)?,
-                size: segment_end - dynamic_end,
-            };
-            if tail.size > 0 {
-                new_headers.push(progbits(add_name(SECTION_NAME_TAIL)?, tail, 1));
-            }
-        }
-        None => {
-            if segment.size > 0 {
-                new_headers.push(progbits(add_name(SECTION_NAME)?, segment, 16));
-            }
-        }
+            });
+        // A section the file has no header for stays part of what is around it: its
+        // bytes are described either way.
+        let Some(entry) = its_header else {
+            continue;
+        };
+        write_u64(entry, SH_ADDR, now.va);
+        write_u64(entry, SH_OFFSET, now.file_offset);
+        write_u64(entry, SH_SIZE, now.size);
+        part(at, now.va, &mut new_headers)?;
+        at = now.va + now.size;
     }
+    part(at, segment_end, &mut new_headers)?;
 
     if new_headers.is_empty() || count + new_headers.len() >= SHN_LORESERVE {
         return None;
@@ -244,7 +287,8 @@ mod tests {
     use super::*;
 
     /// An ELF64 header followed by a name table and `sections` headers behind section 0 and
-    /// in front of the header of the name table: (name, type, address, offset, size).
+    /// in front of the header of the name table: (name, type, address, offset, size). A
+    /// section with an address is one that is loaded.
     fn file_with_sections(sections: &[(&str, u32, u64, u64, u64)]) -> Vec<u8> {
         let mut data = vec![0u8; 0x200];
         data[..4].copy_from_slice(b"\x7fELF");
@@ -256,6 +300,7 @@ mod tests {
             names.extend_from_slice(name.as_bytes());
             names.push(0);
             entry[SH_TYPE..SH_TYPE + 4].copy_from_slice(&kind.to_le_bytes());
+            write_u64(&mut entry, SH_FLAGS, if va != 0 { SHF_ALLOC } else { 0 });
             write_u64(&mut entry, SH_ADDR, va);
             write_u64(&mut entry, SH_OFFSET, offset);
             write_u64(&mut entry, SH_SIZE, size);
@@ -319,7 +364,7 @@ mod tests {
             (".dynamic", SHT_DYNAMIC, 0x3000, 0x180, 0x60),
         ]);
         let before = sections_of(&data);
-        assert_eq!(describe_new_segment(&mut data, SEGMENT, None), 1);
+        assert_eq!(describe_new_segment(&mut data, SEGMENT, &[]), 1);
 
         let after = sections_of(&data);
         assert_eq!(after.len(), before.len() + 1);
@@ -350,7 +395,10 @@ mod tests {
             file_offset: 0x4240,
             size: 0x70,
         };
-        assert_eq!(describe_new_segment(&mut data, SEGMENT, Some(dynamic)), 2);
+        assert_eq!(
+            describe_new_segment(&mut data, SEGMENT, &[Moved::Dynamic(dynamic)]),
+            2
+        );
 
         let after = sections_of(&data);
         assert_eq!(after[2].0, ".dynamic");
@@ -374,7 +422,10 @@ mod tests {
             file_offset: 0x4290,
             size: 0x70,
         };
-        assert_eq!(describe_new_segment(&mut data, SEGMENT, Some(dynamic)), 1);
+        assert_eq!(
+            describe_new_segment(&mut data, SEGMENT, &[Moved::Dynamic(dynamic)]),
+            1
+        );
         let after = sections_of(&data);
         assert_eq!(after.len(), 4);
         assert_eq!((after[3].3, after[3].5), (0x6000, 0x290));
@@ -388,10 +439,128 @@ mod tests {
             file_offset: 0x4240,
             size: 0x70,
         };
-        assert_eq!(describe_new_segment(&mut data, SEGMENT, Some(elsewhere)), 1);
+        assert_eq!(
+            describe_new_segment(&mut data, SEGMENT, &[Moved::Dynamic(elsewhere)]),
+            1
+        );
         let after = sections_of(&data);
         assert_eq!((after[1].3, after[1].4, after[1].5), (0x3000, 0x180, 0x60));
         assert_eq!((after[3].3, after[3].5), (0x6000, 0x300));
+    }
+
+    /// (name, address, offset, size) of the sections named here, in the order of the table.
+    fn where_are(data: &[u8], names: &[&str]) -> Vec<(String, u64, u64, u64)> {
+        sections_of(data)
+            .into_iter()
+            .filter(|s| names.contains(&s.0.as_str()))
+            .map(|s| (s.0, s.3, s.4, s.5))
+            .collect()
+    }
+
+    /// The dynamic string table that took the name of a library, and the dynamic section
+    /// behind it: each is described where it is now, and what is left of the segment in
+    /// front of them and behind them.
+    #[test]
+    fn a_string_table_and_a_dynamic_section_that_moved_are_both_described() {
+        let file = file_with_sections(&[
+            (".dynstr", SHT_STRTAB, 0x300, 0x100, 0x40),
+            (".dynamic", SHT_DYNAMIC, 0x3000, 0x180, 0x60),
+            // The names of the symbol table: a string table too, and not a loaded one.
+            (".strtab", SHT_STRTAB, 0, 0x1c0, 0x20),
+        ]);
+        let strings = Moved::Strings {
+            old_va: 0x300,
+            now: Span {
+                va: 0x6028,
+                file_offset: 0x4028,
+                size: 0x58,
+            },
+        };
+        let dynamic = |va: u64| {
+            Moved::Dynamic(Span {
+                va,
+                file_offset: va - 0x2000,
+                size: 0x70,
+            })
+        };
+        let named = [
+            ".dynstr",
+            ".dynamic",
+            ".strtab",
+            SECTION_NAME,
+            SECTION_NAME_TAIL,
+            ".truant.2",
+        ];
+        let at = |name: &str, va: u64, size: u64| (name.to_string(), va, va - 0x2000, size);
+
+        // One behind the other, as the patcher lays them out; and in either order of telling.
+        for moved in [[strings, dynamic(0x6080)], [dynamic(0x6080), strings]] {
+            let mut data = file.clone();
+            assert_eq!(describe_new_segment(&mut data, SEGMENT, &moved), 2);
+            assert_eq!(
+                where_are(&data, &named),
+                [
+                    at(".dynstr", 0x6028, 0x58),
+                    at(".dynamic", 0x6080, 0x70),
+                    (".strtab".to_string(), 0, 0x1c0, 0x20),
+                    at(SECTION_NAME, 0x6000, 0x28),
+                    at(SECTION_NAME_TAIL, 0x60f0, 0x210),
+                ]
+            );
+        }
+
+        // With something of the segment between them.
+        let mut data = file.clone();
+        assert_eq!(
+            describe_new_segment(&mut data, SEGMENT, &[strings, dynamic(0x6100)]),
+            3
+        );
+        assert_eq!(
+            where_are(&data, &named),
+            [
+                at(".dynstr", 0x6028, 0x58),
+                at(".dynamic", 0x6100, 0x70),
+                (".strtab".to_string(), 0, 0x1c0, 0x20),
+                at(SECTION_NAME, 0x6000, 0x28),
+                at(SECTION_NAME_TAIL, 0x6080, 0x80),
+                at(".truant.2", 0x6170, 0x190),
+            ]
+        );
+    }
+
+    /// A moved section that the file has no header for is covered by the section around
+    /// it: no stretch of the segment is left without a section.
+    #[test]
+    fn a_moved_section_without_a_header_of_its_own_stays_described() {
+        let mut data = file_with_sections(&[
+            (".text", SHT_PROGBITS, 0x1000, 0x100, 0x40),
+            // A loaded string table, but not the one that moved.
+            (".other", SHT_STRTAB, 0x400, 0x140, 0x40),
+        ]);
+        let strings = Moved::Strings {
+            old_va: 0x300,
+            now: Span {
+                va: 0x6028,
+                file_offset: 0x4028,
+                size: 0x58,
+            },
+        };
+        let dynamic = Moved::Dynamic(Span {
+            va: 0x6080,
+            file_offset: 0x4080,
+            size: 0x70,
+        });
+        assert_eq!(
+            describe_new_segment(&mut data, SEGMENT, &[strings, dynamic]),
+            1
+        );
+        assert_eq!(
+            where_are(&data, &[".other", SECTION_NAME]),
+            [
+                (".other".to_string(), 0x400, 0x140, 0x40),
+                (SECTION_NAME.to_string(), 0x6000, 0x4000, 0x300),
+            ]
+        );
     }
 
     #[test]
@@ -416,7 +585,7 @@ mod tests {
             let mut data = good.clone();
             break_it(&mut data);
             let before = data.clone();
-            assert_eq!(describe_new_segment(&mut data, SEGMENT, None), 0, "{what}");
+            assert_eq!(describe_new_segment(&mut data, SEGMENT, &[]), 0, "{what}");
             assert_eq!(data, before, "{what}: the file was changed");
         }
 
@@ -430,7 +599,7 @@ mod tests {
             u64::MAX,
         );
         let before = data.clone();
-        assert_eq!(describe_new_segment(&mut data, SEGMENT, None), 0);
+        assert_eq!(describe_new_segment(&mut data, SEGMENT, &[]), 0);
         assert_eq!(data, before);
     }
 
@@ -446,7 +615,7 @@ mod tests {
             SH_SIZE,
             size - 1,
         );
-        assert_eq!(describe_new_segment(&mut data, SEGMENT, None), 1);
+        assert_eq!(describe_new_segment(&mut data, SEGMENT, &[]), 1);
         let after = sections_of(&data);
         assert_eq!(after[2].0, ".shstrtab");
         assert_eq!(after[3].0, SECTION_NAME);

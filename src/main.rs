@@ -410,7 +410,7 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
             println!("  hooks: {} applied", result.hooks_applied);
         }
         if let Some(ref lib) = result.hook_preload_lib_path {
-            for line in companion_hint("hook companion", lib, &program) {
+            for line in hook_companion_hint(lib, &program) {
                 println!("{line}");
             }
         }
@@ -460,9 +460,26 @@ fn companion_hint(what: &str, lib: &Path, program: &Path) -> Vec<String> {
     ]
 }
 
+/// What to tell the user about the companion library `lib` of the hooks of `program`. An
+/// ELF file names its companion as a library it needs, so the dynamic loader brings it in
+/// with the file and nothing has to be preloaded; a Mach-O file is run with the companion
+/// inserted.
+fn hook_companion_hint(lib: &Path, program: &Path) -> Vec<String> {
+    let extension = lib.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if extension != "so" {
+        return companion_hint("hook companion", lib, program);
+    }
+    vec![
+        format!("  hook companion: {}", lib.display()),
+        "  The rewritten file names it as a library it needs: the loader brings it in with \
+         the file, and it connects the handlers. Keep it at this path."
+            .to_string(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{colour_allowed, companion_hint, shell_word};
+    use super::{colour_allowed, companion_hint, hook_companion_hint, shell_word};
     use std::ffi::OsStr;
     use std::path::Path;
 
@@ -480,14 +497,21 @@ mod tests {
         );
         assert!(elf[0].contains("heap sanitiser: LD_PRELOAD library"));
 
-        let macho = companion_hint(
-            "hook companion",
-            Path::new("/work/out.hook_preload.dylib"),
-            program,
-        );
+        let macho = hook_companion_hint(Path::new("/work/out.hook_preload.dylib"), program);
         assert_eq!(
             macho.last().unwrap(),
             "    DYLD_INSERT_LIBRARIES=/work/out.hook_preload.dylib /work/out"
+        );
+
+        // Nor is the companion of an ELF file's hooks: the file names it as needed.
+        let elf_hooks = hook_companion_hint(Path::new("/work/out.hook_preload.so"), program);
+        assert!(
+            elf_hooks.iter().all(|l| !l.contains("LD_PRELOAD")),
+            "{elf_hooks:?}"
+        );
+        assert!(
+            elf_hooks[0].ends_with("/work/out.hook_preload.so"),
+            "{elf_hooks:?}"
         );
 
         // A DLL is not preloaded: the rewritten file imports it. No LD_PRELOAD line.

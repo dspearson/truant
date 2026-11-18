@@ -306,85 +306,75 @@ pub fn patch(
         None
     };
 
-    // --- Relocated .dynamic (when .so has no DT_INIT and insufficient DT_NULLs) ---
-    // We copy .dynamic into our new segment with a DT_INIT entry injected, then
-    // update PT_DYNAMIC to point here.
-    if ctx.is_shared_object {
-        tracing::debug!(
-            "DT_INIT relocation check: dt_init_offset={:?}, dt_null_count={}, dynamic_file_offset={:?}, dynamic_size={:?}",
-            ctx.dt_init_offset,
-            ctx.dt_null_count,
-            ctx.dynamic_file_offset,
-            ctx.dynamic_size,
+    // --- What changes in the dynamic section ---
+    // A shared object's init code runs as its DT_INIT: the entry gets the address of the
+    // init code, and a shared object that has no such entry gets one.
+    //
+    // A file with handlers from a library gets a DT_NEEDED that names the companion
+    // library which connects them. The loader then brings the companion in whenever it
+    // loads the file: at program start, when a program loads a rewritten plug-in later,
+    // and again after the plug-in was unloaded. A DT_NEEDED names its library by an
+    // offset into the dynamic string table, which has no room for another name where it
+    // is: the table is copied into the new segment with the name at its end, and
+    // DT_STRTAB and DT_STRSZ say where it is now.
+    let mut dynamic_changes: Vec<(i64, u64)> = Vec::new();
+    let mut dynamic_additions: Vec<(i64, u64)> = Vec::new();
+    if ctx.is_shared_object && !no_coverage {
+        let init = (goblin::elf::dynamic::DT_INIT as i64, init_code.entry_va);
+        if ctx.dt_init_offset.is_some() {
+            dynamic_changes.push(init);
+        } else {
+            dynamic_additions.push(init);
+        }
+    }
+    // (address, contents, where the table was)
+    let moved_strings: Option<(u64, Vec<u8>, u64)> = match &opts.needed_library {
+        Some(name) if num_hook_data_slots > 0 => {
+            let old = ctx.dynamic_strings.context(
+                "the file has no dynamic string table in which the companion library of \
+                 its hooks could be named",
+            )?;
+            let mut table = usize::try_from(old.file_offset)
+                .ok()
+                .zip(usize::try_from(old.size).ok())
+                .and_then(|(at, size)| data.get(at..at.checked_add(size)?))
+                .context("the dynamic string table lies outside the file")?
+                .to_vec();
+            // A name starts behind the terminator of the one before it.
+            if table.last() != Some(&0) {
+                table.push(0);
+            }
+            let name_at = table.len() as u64;
+            table.extend_from_slice(name);
+            table.push(0);
+            // Zeros up to where a moved dynamic section can follow without a gap: a gap
+            // would be a stretch of the segment that needs a section of its own.
+            let va = current_va;
+            while !(va + table.len() as u64).is_multiple_of(8) {
+                table.push(0);
+            }
+            current_va += table.len() as u64;
+            dynamic_changes.push((goblin::elf::dynamic::DT_STRTAB as i64, va));
+            dynamic_changes.push((goblin::elf::dynamic::DT_STRSZ as i64, table.len() as u64));
+            dynamic_additions.push((goblin::elf::dynamic::DT_NEEDED as i64, name_at));
+            Some((va, table, old.va))
+        }
+        _ => None,
+    };
+    let dynamic_edit = plan_dynamic_edit(
+        ctx.dynamic_file_offset.zip(ctx.dynamic_size),
+        ctx.pt_dynamic_phdr_offset.is_some(),
+        &data,
+        &dynamic_changes,
+        &dynamic_additions,
+        &mut current_va,
+    )?;
+    if matches!(dynamic_edit, DynamicEdit::Impossible) && moved_strings.is_some() {
+        bail!(
+            "the file has no dynamic section that could be changed: the companion library \
+             that connects the hook handlers cannot be named in it. Use `shellcode` handlers"
         );
     }
-    let relocated_dynamic: Option<(u64, Vec<u8>)> = if let (
-        true,
-        None,
-        true,
-        Some(dyn_file_off),
-        Some(dyn_size),
-    ) = (
-        ctx.is_shared_object,
-        ctx.dt_init_offset,
-        ctx.dt_null_count < 2,
-        ctx.dynamic_file_offset,
-        ctx.dynamic_size,
-    ) {
-        current_va = align_up(current_va, 8);
-        let reloc_va = current_va;
-        let dyn_off = usize::try_from(dyn_file_off).unwrap_or(usize::MAX);
-        let dyn_sz = usize::try_from(dyn_size).unwrap_or(usize::MAX);
-        let Some(dynamic_bytes) = dyn_off
-            .checked_add(dyn_sz)
-            .map(|end| end.min(data.len()))
-            .and_then(|end| data.get(dyn_off..end))
-        else {
-            bail!(
-                ".dynamic section (offset 0x{dyn_file_off:x}, size {dyn_size}) lies outside the file ({} bytes)",
-                data.len()
-            );
-        };
-        let mut relocated = dynamic_bytes.to_vec();
-
-        // Find the DT_NULL entry (last 16-byte record with tag==0) and replace
-        // it with DT_INIT pointing to our init code VA.
-        let mut found_null = false;
-        let mut pos = 0;
-        while pos + 16 <= relocated.len() {
-            let tag = i64::from_le_bytes(
-                relocated[pos..pos + 8]
-                    .try_into()
-                    .expect("slice is 8 bytes"),
-            );
-            if tag == goblin::elf::dynamic::DT_NULL as i64 {
-                // Replace with DT_INIT
-                let dt_init_tag = goblin::elf::dynamic::DT_INIT as i64;
-                relocated[pos..pos + 8].copy_from_slice(&dt_init_tag.to_le_bytes());
-                relocated[pos + 8..pos + 16].copy_from_slice(&init_code.entry_va.to_le_bytes());
-                found_null = true;
-                break;
-            }
-            pos += 16;
-        }
-        if found_null {
-            // Append new DT_NULL terminator
-            relocated.extend_from_slice(&[0u8; 16]);
-            current_va += relocated.len() as u64;
-            tracing::info!(
-                "relocated .dynamic ({} bytes) to new segment at VA 0x{:x} with synthesised DT_INIT=0x{:x}",
-                relocated.len(),
-                reloc_va,
-                init_code.entry_va,
-            );
-            Some((reloc_va, relocated))
-        } else {
-            tracing::warn!("could not find DT_NULL in .dynamic for relocation");
-            None
-        }
-    } else {
-        None
-    };
 
     // --- Hook trampolines + shellcode blobs ---
     // (index of a representative hook, number of hooks sharing the trampoline, trampoline)
@@ -664,9 +654,15 @@ pub fn patch(
     }
 
     // Relocated .dynamic
-    if let Some((reloc_va, ref reloc_data)) = relocated_dynamic {
-        let offset = (reloc_va - segment_va) as usize;
-        segment_data[offset..offset + reloc_data.len()].copy_from_slice(reloc_data);
+    if let DynamicEdit::Moved { va, ref bytes } = dynamic_edit {
+        let offset = (va - segment_va) as usize;
+        segment_data[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    // The dynamic string table with the name of the companion library
+    if let Some((va, ref table, _)) = moved_strings {
+        let offset = (va - segment_va) as usize;
+        segment_data[offset..offset + table.len()].copy_from_slice(table);
     }
 
     // Heap san wrappers
@@ -862,101 +858,77 @@ pub fn patch(
     data.extend(std::iter::repeat_n(0u8, padding));
     let file_end = data.len() as u64;
 
-    // Where the dynamic section the loader uses is, if it was moved into the new segment.
-    let mut moved_dynamic: Option<super::sections::Span> = None;
+    // The sections that now lie in the new segment: the dynamic section the loader uses,
+    // if it was moved, and the dynamic string table with the companion's name.
+    let mut moved_sections: Vec<super::sections::Moved> = Vec::new();
+    if let Some((va, ref table, old_va)) = moved_strings {
+        moved_sections.push(super::sections::Moved::Strings {
+            old_va,
+            now: super::sections::Span {
+                va,
+                file_offset: file_end + (va - segment_va),
+                size: table.len() as u64,
+            },
+        });
+    }
 
-    // Redirect entry point to our init code (skip in no-coverage mode). This comes before
-    // the program header table is dealt with below: a moved dynamic section is announced
-    // in the table, and a table that has to move as well is copied as it is then.
-    if !no_coverage {
-        if ctx.is_shared_object {
-            // For .so files, patch DT_INIT or synthesise one from a spare DT_NULL.
-            if let Some(offset) = ctx.dt_init_offset {
-                // Existing DT_INIT — overwrite its d_val with our init code VA.
-                let offset = offset as usize;
-                if offset + 8 <= data.len() {
-                    data[offset..offset + 8].copy_from_slice(&init_code.entry_va.to_le_bytes());
-                    tracing::info!("patched DT_INIT to 0x{:x}", init_code.entry_va);
-                } else {
-                    tracing::warn!("DT_INIT offset out of bounds, cannot patch");
-                }
-            } else if ctx.dt_null_count >= 2 {
-                // No DT_INIT exists — synthesise one by converting a DT_NULL entry.
-                // DT_NULL terminates the .dynamic array, so we need at least 2
-                // (one to convert, one to remain as terminator).
-                if let Some(null_offset) = ctx.first_dt_null_offset {
-                    let off = null_offset as usize;
-                    if off + 16 <= data.len() {
-                        // Write DT_INIT tag (12) into d_tag field
-                        let dt_init_tag = goblin::elf::dynamic::DT_INIT;
-                        data[off..off + 8].copy_from_slice(&(dt_init_tag as i64).to_le_bytes());
-                        // Write init code VA into d_val field
-                        data[off + 8..off + 16].copy_from_slice(&init_code.entry_va.to_le_bytes());
-                        tracing::info!(
-                            "synthesised DT_INIT from DT_NULL at offset 0x{:x}, init VA=0x{:x}",
-                            null_offset,
-                            init_code.entry_va,
-                        );
-                    } else {
-                        tracing::warn!("DT_NULL offset out of bounds, cannot synthesise DT_INIT");
-                    }
-                }
-            } else if let Some((reloc_va, ref reloc_data)) = relocated_dynamic {
-                // .dynamic was relocated to our new segment with DT_INIT injected.
-                // Update PT_DYNAMIC to point to the relocated copy.
-                if let Some(pt_dyn_off) = ctx.pt_dynamic_phdr_offset {
-                    let off = pt_dyn_off as usize;
-                    if off + 56 <= data.len() {
-                        // ELF64 Phdr layout (56 bytes):
-                        //   +0:  p_type   (4 bytes)  — keep as PT_DYNAMIC
-                        //   +4:  p_flags  (4 bytes)  — keep
-                        //   +8:  p_offset (8 bytes)  — update to new file offset
-                        //   +16: p_vaddr  (8 bytes)  — update to reloc_va
-                        //   +24: p_paddr  (8 bytes)  — update to reloc_va
-                        //   +32: p_filesz (8 bytes)  — update to new size
-                        //   +40: p_memsz  (8 bytes)  — update to new size
-                        //   +48: p_align  (8 bytes)  — keep
-                        use crate::binary_patch::PatchSet;
-                        let new_filesz = reloc_data.len() as u64;
-                        let new_file_offset = file_end + (reloc_va - segment_va);
-                        let mut ps = PatchSet::new();
-                        ps.write_u64(off + 8, new_file_offset, "PT_DYNAMIC p_offset");
-                        ps.write_u64(off + 16, reloc_va, "PT_DYNAMIC p_vaddr");
-                        ps.write_u64(off + 24, reloc_va, "PT_DYNAMIC p_paddr");
-                        ps.write_u64(off + 32, new_filesz, "PT_DYNAMIC p_filesz");
-                        ps.write_u64(off + 40, new_filesz, "PT_DYNAMIC p_memsz");
-                        ps.apply(&mut data)
-                            .expect("PT_DYNAMIC patches must not overlap");
-                        moved_dynamic = Some(super::sections::Span {
-                            va: reloc_va,
-                            file_offset: new_file_offset,
-                            size: new_filesz,
-                        });
-                        tracing::info!(
-                            "updated PT_DYNAMIC to relocated .dynamic at VA=0x{:x}, offset=0x{:x}, size={}",
-                            reloc_va,
-                            new_file_offset,
-                            new_filesz,
-                        );
-                    } else {
-                        tracing::warn!("PT_DYNAMIC phdr offset out of bounds");
-                    }
-                } else {
-                    tracing::warn!(
-                        "no PT_DYNAMIC program header found — cannot update relocated .dynamic"
-                    );
-                }
-            } else {
-                tracing::warn!(
-                    "no DT_INIT and insufficient DT_NULL slots ({}) — .so coverage init will not run",
-                    ctx.dt_null_count,
-                );
-            }
-        } else {
-            // For executables, patch e_entry.
-            let offset = ctx.e_entry_offset as usize;
-            data[offset..offset + 8].copy_from_slice(&init_code.entry_va.to_le_bytes());
-            tracing::info!("patched e_entry to 0x{:x}", init_code.entry_va);
+    // Redirect entry point to our init code (skip in no-coverage mode). A shared object's
+    // init code runs as its DT_INIT, which is one of the changes to the dynamic section.
+    if !no_coverage && !ctx.is_shared_object {
+        let offset = ctx.e_entry_offset as usize;
+        data[offset..offset + 8].copy_from_slice(&init_code.entry_va.to_le_bytes());
+        tracing::info!("patched e_entry to 0x{:x}", init_code.entry_va);
+    }
+
+    match dynamic_edit {
+        DynamicEdit::Nothing => {}
+        DynamicEdit::InPlace { offset, ref bytes } => {
+            data[offset..offset + bytes.len()].copy_from_slice(bytes);
+            tracing::info!(
+                "dynamic section: {} entries changed, {} added in spare entries",
+                dynamic_changes.len(),
+                dynamic_additions.len(),
+            );
+        }
+        DynamicEdit::Moved { va, ref bytes } => {
+            // The section was copied into the new segment, where it could grow: point
+            // PT_DYNAMIC at the copy. (Before the program header table is dealt with
+            // below: a table that has to move takes the entry along as it is then.)
+            //   +8:  p_offset   +16: p_vaddr   +24: p_paddr   +32: p_filesz   +40: p_memsz
+            let off = ctx
+                .pt_dynamic_phdr_offset
+                .expect("a section is only moved when PT_DYNAMIC was found")
+                as usize;
+            use crate::binary_patch::PatchSet;
+            let new_filesz = bytes.len() as u64;
+            let new_file_offset = file_end + (va - segment_va);
+            let mut ps = PatchSet::new();
+            ps.write_u64(off + 8, new_file_offset, "PT_DYNAMIC p_offset");
+            ps.write_u64(off + 16, va, "PT_DYNAMIC p_vaddr");
+            ps.write_u64(off + 24, va, "PT_DYNAMIC p_paddr");
+            ps.write_u64(off + 32, new_filesz, "PT_DYNAMIC p_filesz");
+            ps.write_u64(off + 40, new_filesz, "PT_DYNAMIC p_memsz");
+            ps.apply(&mut data)
+                .context("the PT_DYNAMIC program header cannot be updated")?;
+            moved_sections.push(super::sections::Moved::Dynamic(super::sections::Span {
+                va,
+                file_offset: new_file_offset,
+                size: new_filesz,
+            }));
+            tracing::info!(
+                "no spare entry in the dynamic section: moved it to VA=0x{va:x}, \
+                 offset=0x{new_file_offset:x} ({new_filesz} bytes), {} entries changed, {} added",
+                dynamic_changes.len(),
+                dynamic_additions.len(),
+            );
+        }
+        DynamicEdit::Impossible => {
+            tracing::warn!(
+                "the dynamic section cannot be changed ({} spare entries, and no section \
+                 that could be moved): the coverage init code of this shared object will \
+                 not run",
+                ctx.dt_null_count.saturating_sub(1),
+            );
         }
     }
 
@@ -1044,7 +1016,7 @@ pub fn patch(
             file_offset: file_end,
             size: segment_size,
         },
-        moved_dynamic,
+        &moved_sections,
     );
     if described == 0 {
         tracing::info!(
@@ -1109,6 +1081,118 @@ fn image_fingerprint(image: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash.max(1)
+}
+
+/// How the dynamic section gets its new contents.
+#[derive(Debug, PartialEq, Eq)]
+enum DynamicEdit {
+    /// Nothing changes.
+    Nothing,
+    /// Where it is: `bytes` (the entries, and behind added ones a terminator) at this file
+    /// offset. What lies behind them in the section were spare entries, and still is.
+    InPlace { offset: usize, bytes: Vec<u8> },
+    /// In a copy of the section in the new segment, at this address.
+    Moved { va: u64, bytes: Vec<u8> },
+    /// The file has no dynamic section that could be changed or moved.
+    Impossible,
+}
+
+/// Work out the new contents of the dynamic section of `data` (`section`: its file offset
+/// and size): the entries it has, those named in `changes` (tag, new value) with their new
+/// values, then `additions`. Room for a moved copy is reserved at `current_va`.
+///
+/// Linkers leave spare entries behind the terminator (GNU ld four by default, lld none).
+/// When the additions fit into them, the section stays where it is. Otherwise it is copied
+/// into the new segment, where it can grow; `PT_DYNAMIC` is what the loader finds it by,
+/// and a file without one (`movable` false) keeps its section where it is.
+fn plan_dynamic_edit(
+    section: Option<(u64, u64)>,
+    movable: bool,
+    data: &[u8],
+    changes: &[(i64, u64)],
+    additions: &[(i64, u64)],
+    current_va: &mut u64,
+) -> Result<DynamicEdit> {
+    if changes.is_empty() && additions.is_empty() {
+        return Ok(DynamicEdit::Nothing);
+    }
+    let Some((offset, size)) = section else {
+        return Ok(DynamicEdit::Impossible);
+    };
+    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    let Some(section) = offset
+        .checked_add(size)
+        .map(|end| end.min(data.len()))
+        .and_then(|end| data.get(offset..end))
+    else {
+        bail!(
+            ".dynamic section (offset 0x{offset:x}, size {size}) lies outside the file ({} bytes)",
+            data.len()
+        );
+    };
+    let (entries, _) = section.as_chunks::<16>();
+    // The entries in front of the terminator. A section that has none inside it (GNU ld
+    // with --spare-dynamic-tags=0 writes such a one, and the loader reads on into what
+    // follows) is taken as full.
+    let used = entries
+        .iter()
+        .position(|entry| entry[..8] == [0u8; 8])
+        .unwrap_or(entries.len());
+
+    let mut bytes = Vec::with_capacity((used + additions.len() + 1) * 16);
+    let mut changed = vec![false; changes.len()];
+    for entry in &entries[..used] {
+        let tag = i64::from_le_bytes(entry[..8].try_into().expect("8 bytes"));
+        bytes.extend_from_slice(&entry[..8]);
+        match changes.iter().position(|(t, _)| *t == tag) {
+            Some(which) => {
+                changed[which] = true;
+                bytes.extend_from_slice(&changes[which].1.to_le_bytes());
+            }
+            None => bytes.extend_from_slice(&entry[8..]),
+        }
+    }
+    if let Some(missing) = changed.iter().position(|done| !done) {
+        bail!(
+            "the dynamic section has no entry with tag {} to change",
+            changes[missing].0
+        );
+    }
+    tracing::debug!(
+        "dynamic section: {used} of {} entries used, {} to change, {} to add",
+        entries.len(),
+        changes.len(),
+        additions.len(),
+    );
+    // Values change where they are, and the end of the section stays what it is.
+    if additions.is_empty() {
+        return Ok(DynamicEdit::InPlace { offset, bytes });
+    }
+    for (tag, value) in additions {
+        bytes.extend_from_slice(&tag.to_le_bytes());
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.extend_from_slice(&[0u8; 16]);
+
+    // In place when every entry that an addition or the new terminator goes over is a
+    // DT_NULL: the old terminator and spare entries. Something else behind the terminator
+    // is not ours to overwrite, and would become part of the section if only the
+    // terminator in front of it were replaced.
+    let spare = entries
+        .get(used..used + additions.len() + 1)
+        .is_some_and(|over| over.iter().all(|entry| entry[..8] == [0u8; 8]));
+    if spare {
+        return Ok(DynamicEdit::InPlace { offset, bytes });
+    }
+    // The loader finds a moved section through PT_DYNAMIC.
+    if !movable {
+        return Ok(DynamicEdit::Impossible);
+    }
+    *current_va = align_up(*current_va, 8);
+    let va = *current_va;
+    *current_va += bytes.len() as u64;
+    Ok(DynamicEdit::Moved { va, bytes })
 }
 
 /// How the program header entry for the new segment is obtained.
@@ -1609,5 +1693,206 @@ mod tests {
         elf.extend_from_slice(&lookalike);
         assert_eq!(strip_feature_marks(&mut elf, AARCH64_BTI_GCS), 0);
         assert_eq!(&elf[at..], &lookalike[..]);
+    }
+
+    const DT_NULL: i64 = goblin::elf::dynamic::DT_NULL as i64;
+    const DT_NEEDED: i64 = goblin::elf::dynamic::DT_NEEDED as i64;
+    const DT_STRTAB: i64 = goblin::elf::dynamic::DT_STRTAB as i64;
+    const DT_STRSZ: i64 = goblin::elf::dynamic::DT_STRSZ as i64;
+    const DT_INIT: i64 = goblin::elf::dynamic::DT_INIT as i64;
+    const DT_SONAME: i64 = goblin::elf::dynamic::DT_SONAME as i64;
+
+    /// A dynamic section with these (tag, value) entries.
+    fn dynamic_entries(entries: &[(i64, u64)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (tag, value) in entries {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// The edit of a file that holds 32 other bytes and then a section with `entries`.
+    fn planned(
+        entries: &[(i64, u64)],
+        changes: &[(i64, u64)],
+        additions: &[(i64, u64)],
+        current_va: &mut u64,
+    ) -> DynamicEdit {
+        let mut file = vec![0xEEu8; 32];
+        file.extend(dynamic_entries(entries));
+        let section = Some((32, entries.len() as u64 * 16));
+        plan_dynamic_edit(section, true, &file, changes, additions, current_va).unwrap()
+    }
+
+    #[test]
+    fn an_added_entry_goes_into_a_spare_one_behind_the_end() {
+        let had = [
+            (DT_NEEDED, 1),
+            (DT_STRTAB, 0x300),
+            (DT_NULL, 0),
+            (DT_NULL, 0),
+            (DT_NULL, 0),
+        ];
+        let mut va = 0x7003;
+        let edit = planned(&had, &[], &[(DT_INIT, 0x5000)], &mut va);
+        let now = [
+            (DT_NEEDED, 1),
+            (DT_STRTAB, 0x300),
+            (DT_INIT, 0x5000),
+            (DT_NULL, 0),
+        ];
+        assert_eq!(
+            edit,
+            DynamicEdit::InPlace {
+                offset: 32,
+                bytes: dynamic_entries(&now)
+            }
+        );
+        assert_eq!(va, 0x7003, "nothing is reserved in the new segment");
+    }
+
+    /// One spare entry takes one added entry: the end moves into it. A second added entry
+    /// has nowhere to go, and the section is copied to where it can grow.
+    #[test]
+    fn a_section_that_cannot_take_the_added_entries_moves() {
+        let had = [(DT_NEEDED, 1), (DT_STRSZ, 0x40), (DT_NULL, 0), (DT_NULL, 0)];
+        let mut va = 0x7003;
+        let edit = planned(&had, &[], &[(DT_INIT, 0x5000)], &mut va);
+        assert!(matches!(edit, DynamicEdit::InPlace { .. }), "{edit:?}");
+
+        let edit = planned(
+            &had,
+            &[(DT_STRSZ, 0x80)],
+            &[(DT_INIT, 0x5000), (DT_NEEDED, 0x41)],
+            &mut va,
+        );
+        let now = [
+            (DT_NEEDED, 1),
+            (DT_STRSZ, 0x80),
+            (DT_INIT, 0x5000),
+            (DT_NEEDED, 0x41),
+            (DT_NULL, 0),
+        ];
+        assert_eq!(
+            edit,
+            DynamicEdit::Moved {
+                va: 0x7008,
+                bytes: dynamic_entries(&now)
+            }
+        );
+        assert_eq!(va, 0x7008 + 5 * 16, "the copy has its room");
+    }
+
+    /// The terminator only: the linker left no spare entry (lld; GNU ld when asked).
+    #[test]
+    fn a_section_with_no_spare_entry_moves() {
+        let had = [(DT_NEEDED, 1), (DT_NULL, 0)];
+        let mut va = 0x7000;
+        let edit = planned(&had, &[], &[(DT_INIT, 0x5000)], &mut va);
+        let now = [(DT_NEEDED, 1), (DT_INIT, 0x5000), (DT_NULL, 0)];
+        assert_eq!(
+            edit,
+            DynamicEdit::Moved {
+                va: 0x7000,
+                bytes: dynamic_entries(&now)
+            }
+        );
+    }
+
+    /// Entries behind the end are not part of the section, and not spare either: they are
+    /// neither written over nor taken along.
+    #[test]
+    fn what_lies_behind_the_end_is_neither_overwritten_nor_kept() {
+        let had = [(DT_NEEDED, 1), (DT_NULL, 0), (DT_SONAME, 5), (DT_NULL, 0)];
+        let mut va = 0x7000;
+        let edit = planned(&had, &[], &[(DT_INIT, 0x5000)], &mut va);
+        let now = [(DT_NEEDED, 1), (DT_INIT, 0x5000), (DT_NULL, 0)];
+        assert_eq!(
+            edit,
+            DynamicEdit::Moved {
+                va: 0x7000,
+                bytes: dynamic_entries(&now)
+            }
+        );
+    }
+
+    /// GNU ld with --spare-dynamic-tags=0 writes a section that has no end inside it.
+    #[test]
+    fn a_section_without_an_end_is_taken_whole() {
+        let had = [(DT_NEEDED, 1), (DT_STRTAB, 0x300)];
+        let mut va = 0x7000;
+        let edit = planned(&had, &[], &[(DT_INIT, 0x5000)], &mut va);
+        let now = [
+            (DT_NEEDED, 1),
+            (DT_STRTAB, 0x300),
+            (DT_INIT, 0x5000),
+            (DT_NULL, 0),
+        ];
+        assert_eq!(
+            edit,
+            DynamicEdit::Moved {
+                va: 0x7000,
+                bytes: dynamic_entries(&now)
+            }
+        );
+    }
+
+    /// A value changes where it is: nothing is added, so nothing has to have room, and no
+    /// end is written (the section may have none of its own).
+    #[test]
+    fn a_changed_value_never_moves_the_section() {
+        for end in [&[(DT_NULL, 0u64)][..], &[]] {
+            let mut had = vec![(DT_NEEDED, 1), (DT_INIT, 0x1000), (DT_STRSZ, 0x40)];
+            had.extend_from_slice(end);
+            let mut va = 0x7000;
+            let edit = planned(&had, &[(DT_INIT, 0x5000)], &[], &mut va);
+            let now = [(DT_NEEDED, 1), (DT_INIT, 0x5000), (DT_STRSZ, 0x40)];
+            assert_eq!(
+                edit,
+                DynamicEdit::InPlace {
+                    offset: 32,
+                    bytes: dynamic_entries(&now)
+                }
+            );
+            assert_eq!(va, 0x7000);
+        }
+    }
+
+    #[test]
+    fn an_entry_that_is_not_there_cannot_be_changed() {
+        let file = dynamic_entries(&[(DT_NEEDED, 1), (DT_NULL, 0), (DT_INIT, 0x1000)]);
+        let mut va = 0x7000;
+        let err = plan_dynamic_edit(
+            Some((0, file.len() as u64)),
+            true,
+            &file,
+            &[(DT_INIT, 0x5000)],
+            &[],
+            &mut va,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no entry with tag 12"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_dynamic_section_that_is_not_there_or_cannot_move() {
+        let file = dynamic_entries(&[(DT_NEEDED, 1), (DT_NULL, 0)]);
+        let whole = Some((0, file.len() as u64));
+        let add = [(DT_INIT, 0x5000)];
+        let mut va = 0x7000;
+        let plan = |section, movable, additions: &[(i64, u64)], va: &mut u64| {
+            plan_dynamic_edit(section, movable, &file, &[], additions, va).unwrap()
+        };
+        assert_eq!(plan(whole, true, &[], &mut va), DynamicEdit::Nothing);
+        assert_eq!(plan(None, true, &add, &mut va), DynamicEdit::Impossible);
+        // No PT_DYNAMIC by which a loader would find a copy.
+        assert_eq!(plan(whole, false, &add, &mut va), DynamicEdit::Impossible);
+        assert_eq!(va, 0x7000, "nothing was reserved");
+        // A section that begins behind the end of the file.
+        assert!(plan_dynamic_edit(Some((64, 16)), true, &file, &[], &add, &mut va).is_err());
     }
 }
