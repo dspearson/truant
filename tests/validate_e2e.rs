@@ -176,6 +176,50 @@ fn the_segment_is_removed_whether_the_binary_exits_or_crashes() {
     }
 }
 
+/// A program with a handler from a library. The validation run starts the rewritten
+/// program as it is, and the loader brings the companion library in with it. Nothing put
+/// the companion into that run before: the first hook called address 0, and the verdict
+/// was that the program crashes on trivial input.
+#[test]
+fn a_program_with_a_handler_from_a_library_is_validated() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let name = format!("vl{}", std::process::id());
+    let id_file = dir.path().join("segment");
+    let original = fixture(dir.path(), &name, &id_file, "");
+    let seen = dir.path().join("seen");
+    let handler = compile_so(
+        dir.path(),
+        "handler",
+        &format!(
+            "#include <stdio.h>\nvoid on_main(void *ctx) {{\n    (void)ctx;\n    FILE *f = fopen(\"{}\", \"a\");\n    if (f) {{ fputs(\"h\", f); fclose(f); }}\n}}\n",
+            seen.display()
+        ),
+    );
+    let hooks = write_hooks(
+        dir.path(),
+        "h",
+        &format!(
+            "[hooks]\nlibrary = \"{}\"\n\n[[hook]]\ntarget = \"main\"\nmode = \"pre\"\nhandler = \"on_main\"\n",
+            handler.display()
+        ),
+    );
+    let mut config = validating_config(&original, dir.path());
+    config.hooks = Some(hooks);
+
+    let result = truant::validate(&config).expect("validate failed");
+    assert!(result.success, "{result:?}");
+    assert!(result.edge_count > 0, "{result:?}");
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap_or_default(),
+        "h",
+        "the handler ran in the validation run"
+    );
+    assert_segment_removed(&id_file);
+}
+
 fn truant() -> Command {
     Command::new(env!("CARGO_BIN_EXE_truant"))
 }
