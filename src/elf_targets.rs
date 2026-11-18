@@ -262,6 +262,28 @@ fn described_sequences(
     sequences
 }
 
+/// The places in the code `[text_va, text_end)` that the loader writes to when it loads
+/// the file, as `[start, end)`: the fields of the dynamic relocations that lie there
+/// (text relocations, the `DT_TEXTREL` mark).
+///
+/// Code that is not position-independent has addresses in its instructions
+/// (`movabs $table, %rdx`; on AArch64 in the literal pools between its functions). A
+/// library or a position-independent program made of such code lets the loader put the
+/// real address into every one of them. Such an instruction has to stay where it is: its
+/// copy in a trampoline would keep the address the file was linked for, and the loader
+/// would write the real one over the patch that stands in its place.
+pub fn relocated_by_the_loader(elf: &Elf, text_va: u64, text_end: u64) -> Vec<(u64, u64)> {
+    /// The widest field a relocation of the two machines has.
+    const FIELD: u64 = 8;
+    elf.dynrelas
+        .iter()
+        .chain(elf.dynrels.iter())
+        .chain(elf.pltrelocs.iter())
+        .map(|reloc| (reloc.r_offset, reloc.r_offset.saturating_add(FIELD)))
+        .filter(|&(start, end)| start < text_end && text_va < end)
+        .collect()
+}
+
 /// The cancellable system call of a C library that the file contains, as `[start, end)`,
 /// from the symbols that mark it: musl's `__cp_begin` and `__cp_end`, and glibc's
 /// `__syscall_cancel_arch_start` and `__syscall_cancel_arch_end` (2.41 and later). A

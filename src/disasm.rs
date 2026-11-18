@@ -84,6 +84,9 @@ pub struct CodeFacts {
     /// The cancellable system call of a C library in the text (see
     /// [`x86_blocks::cancellable_syscalls`]), as `[start, end)`.
     pub cancellable: Vec<(u64, u64)>,
+    /// The places in the text that the loader writes to (see
+    /// [`elf_targets::relocated_by_the_loader`]), as `[start, end)`.
+    pub relocated: Vec<(u64, u64)>,
     /// The tracing probes in the text (see [`elf_targets::tracing_probes`]).
     pub probes: BTreeSet<u64>,
 }
@@ -280,6 +283,16 @@ pub fn find_basic_blocks(
             restartable.len()
         );
     }
+    // An instruction that the loader puts an address into stays where it is as well.
+    let relocated = elf_targets::relocated_by_the_loader(&elf, region.va, region.end());
+    excluded.extend(relocated.iter().copied());
+    if !relocated.is_empty() {
+        tracing::info!(
+            "the loader relocates {} place(s) in the code of this file (text relocations): \
+             the instructions they are in stay where they are",
+            relocated.len()
+        );
+    }
     // So has the cancellable system call of a C library, for the handler of its
     // cancellation signal: see `x86_blocks::cancellable_syscalls`.
     let mut cancellable = elf_targets::cancellable_syscalls(&elf);
@@ -350,6 +363,7 @@ pub fn find_basic_blocks(
             .flat_map(|s| s.kept_as_they_are())
             .collect(),
         cancellable,
+        relocated,
         probes,
     });
     Ok(result)

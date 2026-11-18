@@ -372,6 +372,7 @@ pub fn find_basic_blocks_macho(
         tainted,
         restartable: Vec::new(),
         cancellable: Vec::new(),
+        relocated: Vec::new(),
         probes: BTreeSet::new(),
     });
     Ok(result)

@@ -202,6 +202,19 @@ fn check_against_code(w: &Window, facts: &CodeFacts) -> Result<()> {
             w.describe()
         );
     }
+    if let Some(&(from, _)) = facts
+        .relocated
+        .iter()
+        .find(|&&(from, to)| w.va < to && from < w.end())
+    {
+        bail!(
+            "{} overwrites 0x{from:x}, where the loader puts an address into the code when \
+             the file is loaded (a text relocation): the address would be written over the \
+             patch. Choose a target whose first instructions hold no address, or link the \
+             file as position-independent code",
+            w.describe()
+        );
+    }
     if let Some(probe) = facts.probes.range(w.va + 1..w.end()).next() {
         tracing::warn!(
             "{} overwrites the tracing probe (SDT) at 0x{probe:x}. Do not trace that probe \
@@ -557,6 +570,22 @@ mod tests {
             assert!(err.to_string().contains("cancellable system call"), "{err}");
         }
         for target in [0x1008, 0x1020] {
+            reconcile(vec![], &[hook(target, 8)], None, Some(&f))
+                .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_window_over_a_place_the_loader_relocates_is_rejected() {
+        let starts: Vec<u64> = (0x1000..0x1040).step_by(4).collect();
+        let mut f = facts(&starts, &[0x1000]);
+        // `movabs $address, %rax` at 0x1010: the address is its last eight bytes.
+        f.relocated = vec![(0x1012, 0x101a)];
+        for target in [0x100c, 0x1010, 0x1014, 0x1018] {
+            let err = reconcile(vec![], &[hook(target, 8)], None, Some(&f)).unwrap_err();
+            assert!(err.to_string().contains("text relocation"), "{err}");
+        }
+        for target in [0x1008, 0x101c] {
             reconcile(vec![], &[hook(target, 8)], None, Some(&f))
                 .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
         }

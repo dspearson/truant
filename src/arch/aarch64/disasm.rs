@@ -423,7 +423,7 @@ impl Disassembler for AArch64Disassembler {
         // Code in other sections of an ELF file, and where it enters the text.
         // And its restartable sequences (see `elf_targets::restartable_sequences`) and
         // tracing probes (see `elf_targets::tracing_probes`).
-        let (other_code, restartable, probes, mut cancellable) =
+        let (other_code, restartable, probes, mut cancellable, relocated) =
             match ctx
                 .as_any()
                 .downcast_ref::<crate::elf_impl::context::ElfBinaryContext>()
@@ -447,7 +447,9 @@ impl Disassembler for AArch64Disassembler {
                                 .into_iter()
                                 .collect();
                         let cancellable = crate::elf_targets::cancellable_syscalls(&elf);
-                        (other_code, restartable, probes, cancellable)
+                        let relocated =
+                            crate::elf_targets::relocated_by_the_loader(&elf, text_va, text_end);
+                        (other_code, restartable, probes, cancellable, relocated)
                     })
                     .unwrap_or_default(),
                 None => Default::default(),
@@ -456,6 +458,13 @@ impl Disassembler for AArch64Disassembler {
             tracing::info!(
                 "{} restartable sequence(s) (rseq) are left as they are",
                 restartable.len()
+            );
+        }
+        if !relocated.is_empty() {
+            tracing::info!(
+                "the loader relocates {} place(s) in the code of this file (text relocations): \
+                 they stay as they are",
+                relocated.len()
             );
         }
         cancellable.retain(|&(start, end)| text_va <= start && end <= text_end && start % 4 == 0);
@@ -607,6 +616,8 @@ impl Disassembler for AArch64Disassembler {
         // So has the cancellable system call of a C library, for the handler of its
         // cancellation signal.
         exclusive.extend(cancellable.iter().copied());
+        // And a word that the loader puts an address into is no place for a patch.
+        exclusive.extend(relocated.iter().map(|&(from, to)| (from & !3, to)));
         let exclusive = Ranges::new(exclusive);
         block_starts.retain(|&va| !exclusive.overlaps(va, va.saturating_add(1)));
 

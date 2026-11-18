@@ -533,6 +533,7 @@ pub fn find_basic_blocks_pe(
         tainted,
         restartable: Vec::new(),
         cancellable: Vec::new(),
+        relocated: Vec::new(),
         probes: BTreeSet::new(),
     });
     Ok(result)

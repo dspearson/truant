@@ -426,6 +426,17 @@ Things to know:
   C libraries and seven statically linked programs. A hook or a persistent address whose
   patch would reach into the routine is refused on x86-64. The AArch64 half follows the
   sources of the two libraries and was not run on hardware.
+- An instruction that the loader relocates stays where it is. Code that is not
+  position-independent has addresses in its instructions (`movabs $table, %rdx`). A library or
+  a position-independent program made of such code carries the mark `DT_TEXTREL`, and the
+  loader puts the real address into each of those instructions when it loads the file. The
+  copy of such an instruction in a trampoline would keep the address the file was linked for,
+  and the loader would write the real one over the patch (a library built that way crashed
+  after the rewrite). Those instructions are left out of the patches, so some blocks of such a
+  file have no coverage, and a hook whose patch would cover one is refused on x86-64. None of
+  the 11,864 dynamically linked ELF files of the system this was tried on has a relocation in
+  its code. On AArch64 the relocated words are literal pools; they are kept out of patches by
+  the same rule, which was not run there.
 - Tracing probes (SDT, USDT) stay usable. A probe is a NOP in the code and a note in
   `.note.stapsdt` that says where it is; `perf`, bpftrace and SystemTap put a breakpoint over
   the NOP while the program is traced. No coverage patch reaches over a probe: on x86-64 a
@@ -809,6 +820,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `restartable_sequence_e2e` | A restartable sequence (`rseq(2)`) that waits for a signal is aborted by the kernel every time, before and after the rewrite; the sequence, the instruction that announces it and the signature of its abort handler are the bytes they were; a hook that would reach into them is refused |
 | `tracing_probe_e2e` | A tracing probe (SDT) is traced by hand, the breakpoint written over it as the kernel does for a tracer: the probe is hit as often after the rewrite as before, and is the NOP it was |
 | `cancellation_e2e` | A thread is cancelled at every instruction on its way into a system call (it single-steps itself, x86-64): the request is lost at none, in programs linked statically with glibc and with musl, with and without symbols; the routine that makes cancellable system calls is unchanged in the output |
+| `text_relocations_e2e` | A library and a position-independent program whose code holds addresses that the loader fills in (`DT_TEXTREL`) work after the rewrite; a hook over such an instruction is refused |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |
 | `validate_e2e` | `--validate`: the time limit, the shared-memory segment being removed after a normal exit, a crash and a timeout, and a program with a handler from a library |
