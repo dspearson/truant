@@ -816,15 +816,35 @@ fn short_jump_to(target: usize, end: usize) -> u8 {
 /// This code:
 /// 1. Opens `/proc/self/environ` and scans for `__AFL_SHM_ID=<decimal>`
 /// 2. Calls shmat() via raw syscall to map the shared memory
-/// 3. Stores the SHM pointer at `data_va`
-/// 4. Optionally chains to the original DT_INIT function
-/// 5. Returns to the caller (dynamic linker)
+/// 3. Moves the map into the object's own image, at `map_hole_va` (see below)
+/// 4. Stores the SHM pointer at `data_va`
+/// 5. Optionally chains to the original DT_INIT function
+/// 6. Returns to the caller (dynamic linker)
 ///
 /// No forkserver or persistent mode — those are handled by the harness binary.
+///
+/// # Where the map is attached
+///
+/// A shared object can be unloaded (`dlclose`) and loaded again, and its init code runs at
+/// every load. A map attached where the kernel puts it stays behind at every unload:
+/// nothing detaches it, and the pointer to it went away with the object's data. A program
+/// that loads and unloads a plug-in in a loop kept one mapping more per round, and with it
+/// about 4.4 KiB of kernel memory: 888 MB after 200,000 rounds.
+///
+/// Nothing can detach the map when the object goes away. Code that runs then (`DT_FINI`)
+/// also runs when the process exits, while other threads may still be in the object's
+/// code, between loading the pointer and writing through it. So the map is put where the
+/// loader's own unmapping of the object takes it along: `map_hole_va` is
+/// [`COVERAGE_MAP_SIZE`] bytes of the new segment that hold nothing. `mremap` with an old
+/// size of 0 makes a second mapping of the same shared memory at an address of the
+/// caller's choice; the first one (all of the map, which can be bigger than what the
+/// trampolines index) is then detached. When the kernel refuses, the first mapping is used
+/// as it is.
 pub fn generate_so_init_code(
     init_va: u64,
     data_va: u64,
     original_dt_init: Option<u64>,
+    map_hole_va: u64,
 ) -> Result<InitCode> {
     let mut code = Vec::with_capacity(512);
     let entry_va = init_va;
@@ -938,11 +958,13 @@ pub fn generate_so_init_code(
     let ja_tail_pos = code.len();
     code.extend_from_slice(&[0x0F, 0x87, 0x00, 0x00, 0x00, 0x00]); // ja rel32 placeholder
 
+    // The three jumps to .advance, and the one back from there, span the code that
+    // attaches the map: more than a short jump reaches.
     // cmp qword [rbx], rbp  ; "__AFL_SH"?
     code.extend_from_slice(&[0x48, 0x39, 0x2B]);
     // jne .advance
     let jne_advance1_pos = code.len();
-    code.extend_from_slice(&[0x75, 0x00]); // jne rel8 placeholder
+    code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne rel32 placeholder
 
     // cmp dword [rbx + 8], "M_ID"
     let needle2 = u32::from_le_bytes(*b"M_ID");
@@ -950,13 +972,13 @@ pub fn generate_so_init_code(
     code.extend_from_slice(&needle2.to_le_bytes());
     // jne .advance
     let jne_advance2_pos = code.len();
-    code.extend_from_slice(&[0x75, 0x00]); // jne rel8 placeholder
+    code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne rel32 placeholder
 
     // cmp byte [rbx + 12], '='
     code.extend_from_slice(&[0x80, 0x7B, 0x0C, b'=']);
     // jne .advance
     let jne_advance3_pos = code.len();
-    code.extend_from_slice(&[0x75, 0x00]); // jne rel8 placeholder
+    code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne rel32 placeholder
 
     // ===== FOUND! Parse decimal SHM ID at rbx + 13 =====
     // lea rbx, [rbx + 13]
@@ -1013,8 +1035,42 @@ pub fn generate_so_init_code(
     let jae_epilogue_pos = code.len();
     code.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae rel32 placeholder
 
-    // Store SHM pointer: mov [r12], rax
-    code.extend_from_slice(&[0x49, 0x89, 0x04, 0x24]);
+    // rbx = where the kernel attached the map (the scan is over: rbx and r14 are free)
+    code.extend_from_slice(&[0x48, 0x89, 0xC3]); // mov rbx, rax
+
+    // SYS_mremap(rax, 0, COVERAGE_MAP_SIZE, MREMAP_MAYMOVE | MREMAP_FIXED, map_hole):
+    // a second mapping of the start of the map, inside this object's image.
+    code.extend_from_slice(&[0x48, 0x89, 0xC7]); // mov rdi, rax (old address)
+    code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi (old size 0: map it once more)
+    code.push(0xBA); // mov edx, COVERAGE_MAP_SIZE (new size)
+    code.extend_from_slice(&COVERAGE_MAP_SIZE.to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xBA]); // mov r10d, MREMAP_MAYMOVE | MREMAP_FIXED
+    code.extend_from_slice(&3u32.to_le_bytes());
+    // lea r8, [rip + delta_to_map_hole] (new address)
+    code.extend_from_slice(&[0x4C, 0x8D, 0x05]);
+    let hole_delta = crate::addr::rel32(init_va + code.len() as u64 + 4, map_hole_va)
+        .context("init code cannot reach the place for the coverage map")?;
+    code.extend_from_slice(&hole_delta.to_le_bytes());
+    code.push(0xB8); // mov eax, 25 (SYS_mremap)
+    code.extend_from_slice(&25u32.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    // Refused (cmp rax, -4096; jae): the map stays where it was attached.
+    code.extend_from_slice(&[0x48, 0x3D]);
+    code.extend_from_slice(&(-4096i32 as u32).to_le_bytes());
+    let jae_store_pos = code.len();
+    code.extend_from_slice(&[0x73, 0x00]); // jae .store (rel8 placeholder)
+    // Detach the first mapping, all of it: SYS_shmdt(rbx). The map is now at rax.
+    code.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax
+    code.extend_from_slice(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
+    code.push(0xB8); // mov eax, 67 (SYS_shmdt)
+    code.extend_from_slice(&67u32.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    code.extend_from_slice(&[0x4C, 0x89, 0xF3]); // mov rbx, r14
+
+    // .store: the SHM pointer: mov [r12], rbx
+    let store = code.len();
+    code[jae_store_pos + 1] = short_jump(store - (jae_store_pos + 2));
+    code.extend_from_slice(&[0x49, 0x89, 0x1C, 0x24]);
 
     // jmp .epilogue
     let jmp_epilogue_pos = code.len();
@@ -1022,14 +1078,16 @@ pub fn generate_so_init_code(
 
     // .advance: (no match, try next byte)
     let advance = code.len();
-    code[jne_advance1_pos + 1] = short_jump(advance - (jne_advance1_pos + 2));
-    code[jne_advance2_pos + 1] = short_jump(advance - (jne_advance2_pos + 2));
-    code[jne_advance3_pos + 1] = short_jump(advance - (jne_advance3_pos + 2));
+    for pos in [jne_advance1_pos, jne_advance2_pos, jne_advance3_pos] {
+        let rel = (advance as i32) - (pos as i32 + 6);
+        code[pos + 2..pos + 6].copy_from_slice(&rel.to_le_bytes());
+    }
     // inc rbx
     code.extend_from_slice(&[0x48, 0xFF, 0xC3]);
     // jmp .scan_loop
-    let jmp_scan_rel = short_jump_to(scan_loop, code.len() + 2);
-    code.extend_from_slice(&[0xEB, jmp_scan_rel]);
+    let jmp_scan_rel = (scan_loop as i32) - (code.len() as i32 + 5);
+    code.push(0xE9);
+    code.extend_from_slice(&jmp_scan_rel.to_le_bytes());
 
     // .tail: fewer than r10 bytes left from rbx on.
     let tail = code.len();
@@ -2650,7 +2708,7 @@ fn emit_rallocx_wrapper(code: &mut Vec<u8>, base_va: u64, wrappers: &BTreeMap<&'
 mod tests {
     use super::*;
     use crate::disasm::BasicBlock;
-    use iced_x86::{Decoder, DecoderOptions};
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
     #[test]
     fn test_generate_trampoline_valid_code() {
@@ -3039,7 +3097,7 @@ mod tests {
 
     #[test]
     fn test_generate_so_init_code_no_chain() {
-        let init = generate_so_init_code(0x700000, 0x6FF000, None)
+        let init = generate_so_init_code(0x700000, 0x6FF000, None, 0x710000)
             .expect("SO init code generation failed");
 
         assert_eq!(init.va, 0x700000);
@@ -3089,7 +3147,7 @@ mod tests {
     #[test]
     fn test_generate_so_init_code_with_chain() {
         let original_init = 0x402000u64;
-        let init = generate_so_init_code(0x700000, 0x6FF000, Some(original_init))
+        let init = generate_so_init_code(0x700000, 0x6FF000, Some(original_init), 0x710000)
             .expect("SO init code with chain failed");
 
         // With chaining, should end with jmp rax (FF E0) then path string
@@ -3106,7 +3164,7 @@ mod tests {
         );
 
         // Should be larger than the no-chain version (has lea rax + jmp rax instead of ret)
-        let no_chain = generate_so_init_code(0x700000, 0x6FF000, None)
+        let no_chain = generate_so_init_code(0x700000, 0x6FF000, None, 0x710000)
             .expect("SO init code without chain should succeed");
         assert!(
             init.code.len() > no_chain.code.len(),
@@ -3114,5 +3172,111 @@ mod tests {
             init.code.len(),
             no_chain.code.len()
         );
+    }
+
+    /// The system calls of a shared object's init code, in order, as (number, the
+    /// instructions between the call before it and this one).
+    fn so_init_system_calls(init: &InitCode) -> Vec<(u32, Vec<iced_x86::Instruction>)> {
+        let code_len = init.code.len() - b"/proc/self/environ\0".len();
+        let mut decoder =
+            Decoder::with_ip(64, &init.code[..code_len], init.va, DecoderOptions::NONE);
+        let mut calls = Vec::new();
+        let mut since = Vec::new();
+        let mut number = None;
+        while decoder.can_decode() {
+            let instr = decoder.decode();
+            assert!(!instr.is_invalid(), "undecodable at 0x{:x}", instr.ip());
+            if instr.mnemonic() == Mnemonic::Syscall {
+                calls.push((
+                    number.take().expect("eax is set before every syscall"),
+                    std::mem::take(&mut since),
+                ));
+                continue;
+            }
+            if instr.mnemonic() == Mnemonic::Mov
+                && instr.op0_register() == Register::EAX
+                && instr.op1_kind() == OpKind::Immediate32
+            {
+                number = Some(instr.immediate32());
+            }
+            since.push(instr);
+        }
+        calls
+    }
+
+    #[test]
+    fn a_shared_object_moves_its_map_into_its_own_image() {
+        const HOLE: u64 = 0x73_0000;
+        let init = generate_so_init_code(0x70_0040, 0x70_0000, None, HOLE).unwrap();
+        let calls = so_init_system_calls(&init);
+        let numbers: Vec<u32> = calls.iter().map(|(n, _)| *n).collect();
+        // open, read, close, shmat, mremap, shmdt, and the close of the path without a
+        // variable.
+        assert_eq!(numbers, [2, 0, 3, 30, 25, 67, 3]);
+
+        // mremap(attached, 0, 64 KiB, MREMAP_MAYMOVE | MREMAP_FIXED, the hole)
+        let (_, before_mremap) = &calls[4];
+        let value_of = |reg: Register| {
+            before_mremap
+                .iter()
+                .rev()
+                .find(|i| i.op0_register() == reg)
+                .unwrap_or_else(|| panic!("{reg:?} is not set for mremap"))
+        };
+        let old_address = value_of(Register::RDI);
+        assert_eq!(
+            old_address.op1_register(),
+            Register::RAX,
+            "what shmat returned"
+        );
+        let old_size = value_of(Register::ESI);
+        assert_eq!(old_size.mnemonic(), Mnemonic::Xor);
+        assert_eq!(old_size.op1_register(), Register::ESI);
+        assert_eq!(value_of(Register::EDX).immediate32(), COVERAGE_MAP_SIZE);
+        assert_eq!(value_of(Register::R10D).immediate32(), 3);
+        let new_address = value_of(Register::R8);
+        assert_eq!(new_address.mnemonic(), Mnemonic::Lea);
+        assert_eq!(new_address.ip_rel_memory_address(), HOLE);
+
+        // shmdt(what shmat returned), kept in rbx across the mremap
+        let (_, before_shmdt) = &calls[5];
+        let detached = before_shmdt
+            .iter()
+            .rev()
+            .find(|i| i.op0_register() == Register::RDI)
+            .expect("rdi is set for shmdt");
+        assert_eq!(detached.op1_register(), Register::RBX);
+        assert!(
+            before_mremap
+                .iter()
+                .any(|i| i.op0_register() == Register::RBX && i.op1_register() == Register::RAX)
+        );
+
+        // The pointer that is stored is rbx on both paths: the hole (through r14) when the
+        // move worked, the first mapping when the kernel refused and the jump skipped the
+        // rest.
+        let (_, after_shmdt) = &calls[6];
+        assert_eq!(after_shmdt[0].op0_register(), Register::RBX);
+        assert_eq!(after_shmdt[0].op1_register(), Register::R14);
+        let store = &after_shmdt[1];
+        assert_eq!(store.mnemonic(), Mnemonic::Mov);
+        assert_eq!(store.memory_base(), Register::R12);
+        assert_eq!(store.op1_register(), Register::RBX);
+        let refused = before_shmdt
+            .iter()
+            .find(|i| i.mnemonic() == Mnemonic::Jae)
+            .expect("a refusal is checked for");
+        assert_eq!(refused.near_branch_target(), store.ip());
+    }
+
+    #[test]
+    fn where_the_map_goes_does_not_change_the_size_of_the_init_code() {
+        // The patcher places the hole behind everything else in the new segment, which it
+        // only knows once the init code has a size.
+        let near = generate_so_init_code(0x70_0040, 0x70_0000, Some(0x40_2000), 0x70_0040).unwrap();
+        let far =
+            generate_so_init_code(0x70_0040, 0x70_0000, Some(0x40_2000), 0x4070_0000).unwrap();
+        assert_eq!(near.code.len(), far.code.len());
+        assert!(generate_so_init_code(0x70_0040, 0x70_0000, None, 0x1_0070_0000).is_err());
     }
 }

@@ -25,11 +25,16 @@ pub trait TrampolineGenerator: Send + Sync + std::fmt::Debug {
     ) -> Result<InitCode>;
 
     /// Generate init code for shared objects (reads __AFL_SHM_ID, attaches SHM, chains to original DT_INIT).
+    ///
+    /// `map_hole_va` is the address of [`crate::trampoline::COVERAGE_MAP_SIZE`] bytes of the
+    /// object's own image that hold nothing, page-aligned. The map ends up there, so that
+    /// the loader unmaps it with the object; see `generate_so_init_code` in `trampoline.rs`.
     fn generate_so_init_code(
         &self,
         init_va: u64,
         data_va: u64,
         dt_init: Option<u64>,
+        map_hole_va: u64,
     ) -> Result<InitCode>;
 
     /// Encode a branch instruction from `source_va` to `target_va`.

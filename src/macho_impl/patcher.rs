@@ -3041,6 +3041,7 @@ mod tests {
             init_va: u64,
             _data_va: u64,
             _dt_init: Option<u64>,
+            _map_hole_va: u64,
         ) -> anyhow::Result<InitCode> {
             Ok(InitCode {
                 va: init_va,

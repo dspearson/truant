@@ -54,8 +54,16 @@ unsafe impl Send for Shm {}
 
 impl Shm {
     pub fn new() -> Shm {
+        Shm::with_size(MAP_SIZE)
+    }
+
+    /// A segment of `size` bytes, [`MAP_SIZE`] or more: afl-fuzz can be given a bigger map
+    /// than a target fills, and a target attaches all of whatever it is given. The
+    /// methods below look at the first [`MAP_SIZE`] bytes.
+    pub fn with_size(size: usize) -> Shm {
+        assert!(size >= MAP_SIZE);
         // SAFETY: IPC_PRIVATE always creates a new segment; both results are checked.
-        let id = unsafe { libc::shmget(libc::IPC_PRIVATE, MAP_SIZE, libc::IPC_CREAT | 0o600) };
+        let id = unsafe { libc::shmget(libc::IPC_PRIVATE, size, libc::IPC_CREAT | 0o600) };
         assert!(
             id >= 0,
             "shmget failed: {}",

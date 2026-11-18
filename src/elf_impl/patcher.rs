@@ -167,8 +167,10 @@ pub fn patch(
         // instead of walking the ELF entry stack (which is not available in
         // DT_INIT context).
         init_code = if ctx.is_shared_object {
+            // Where the map goes is only known when everything else has its place, and the
+            // code has the same size wherever that is: this copy is replaced further down.
             tramp_gen
-                .generate_so_init_code(init_va, data_va, ctx.dt_init)
+                .generate_so_init_code(init_va, data_va, ctx.dt_init, init_va)
                 .context("failed to generate .so init code")?
         } else {
             tramp_gen
@@ -566,6 +568,33 @@ pub fn patch(
         Some(va)
     } else {
         None
+    };
+
+    // --- Where a shared object keeps its coverage map ---
+    // Bytes of the segment that hold nothing, as long as the map and aligned like a page.
+    // The init code maps the map over them, so that the loader takes the map away with
+    // the object when it is unloaded (see `trampoline::generate_so_init_code`). They are
+    // part of the file, not zero-filled memory behind it, so that every tool that copies
+    // the segment keeps them: code that maps over memory the object does not own would
+    // destroy what another mapping holds.
+    let init_code = if ctx.is_shared_object && !no_coverage {
+        current_va = align_up(current_va, segment_align);
+        let map_hole_va = current_va;
+        current_va += u64::from(trampoline::COVERAGE_MAP_SIZE);
+        let placed = tramp_gen
+            .generate_so_init_code(init_va, data_va, ctx.dt_init, map_hole_va)
+            .context("failed to generate .so init code")?;
+        if placed.code.len() != init_code.code.len() {
+            bail!(
+                "the init code of a shared object changed its size with the place of the \
+                 coverage map ({} bytes, then {})",
+                init_code.code.len(),
+                placed.code.len()
+            );
+        }
+        placed
+    } else {
+        init_code
     };
 
     let segment_end_va = current_va;

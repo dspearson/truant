@@ -74,6 +74,47 @@ impl Mem {
         });
     }
 
+    /// Map `data` at `base` over `len` bytes that are mapped already, the way a mapping
+    /// at a fixed address replaces what was there. The bytes must lie in one region of
+    /// the process's own memory; what that region holds before and behind them stays.
+    pub fn map_shared_over(
+        &mut self,
+        base: u64,
+        len: usize,
+        data: Rc<RefCell<Vec<u8>>>,
+    ) -> Result<(), String> {
+        let (i, off) = self.locate(base, len)?;
+        let region = self.regions.remove(i);
+        let Backing::Own(mut bytes) = region.backing else {
+            return Err(format!("mapping over shared memory at {base:#x}"));
+        };
+        let behind = bytes.split_off(off + len);
+        bytes.truncate(off);
+        if !bytes.is_empty() {
+            self.map(region.base, bytes);
+        }
+        if !behind.is_empty() {
+            self.map(base + len as u64, behind);
+        }
+        self.map_shared(base, data);
+        Ok(())
+    }
+
+    /// Remove the shared mapping that starts at `base`; false when there is none.
+    pub fn unmap_shared(&mut self, base: u64) -> bool {
+        let found = self
+            .regions
+            .iter()
+            .position(|r| r.base == base && matches!(r.backing, Backing::Shared(_)));
+        match found {
+            Some(i) => {
+                self.regions.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn locate(&self, addr: u64, len: usize) -> Result<(usize, usize), String> {
         for (i, r) in self.regions.iter().enumerate() {
             if addr >= r.base && addr - r.base + len as u64 <= r.len() {
@@ -1085,10 +1126,13 @@ pub const SYS_EXIT_GROUP: u64 = 94;
 pub const SYS_KILL: u64 = 129;
 pub const SYS_GETPID: u64 = 172;
 pub const SYS_SHMAT: u64 = 196;
+pub const SYS_SHMDT: u64 = 197;
+pub const SYS_MREMAP: u64 = 216;
 pub const SYS_CLONE: u64 = 220;
 pub const SYS_WAIT4: u64 = 260;
 
 const EBADF: u64 = (-9i64) as u64;
+const EINVAL: u64 = (-22i64) as u64;
 const ENOSYS: u64 = (-38i64) as u64;
 const ECHILD: u64 = (-10i64) as u64;
 const ESRCH: u64 = (-3i64) as u64;
@@ -1165,6 +1209,12 @@ pub struct World {
     pub fail_clone: bool,
     /// The identifiers `shmat` was called with.
     pub shmat_ids: Vec<u64>,
+    /// The arguments of every `mremap`.
+    pub mremaps: Vec<[u64; 5]>,
+    /// `mremap` fails with EINVAL.
+    pub fail_mremap: bool,
+    /// The addresses `shmdt` was called with.
+    pub shmdts: Vec<u64>,
 }
 
 /// Map the `PT_LOAD` segments of an ELF file; returns the memory and `e_entry`.
@@ -1231,6 +1281,9 @@ impl World {
             step_budget: 5_000_000,
             fail_clone: false,
             shmat_ids: Vec::new(),
+            mremaps: Vec::new(),
+            fail_mremap: false,
+            shmdts: Vec::new(),
         }
     }
 
@@ -1367,6 +1420,31 @@ impl World {
                 let shm = self.shm.clone();
                 self.procs[idx].m.mem.map_shared(SHM_VA, shm);
                 Sys::Ret(SHM_VA)
+            }
+            SYS_MREMAP => {
+                self.mremaps.push([a[0], a[1], a[2], a[3], a[4]]);
+                if self.fail_mremap {
+                    return Sys::Ret(EINVAL);
+                }
+                // The one use the init code of a shared object makes of it: a second
+                // mapping of the bitmap (old size 0) at an address of its choice
+                // (MREMAP_MAYMOVE | MREMAP_FIXED).
+                if a[0] != SHM_VA || a[1] != 0 || a[2] != SHM_SIZE as u64 || a[3] != 3 {
+                    return Sys::Fault(format!("pid {pid}: unsupported mremap {a:x?}"));
+                }
+                let shm = self.shm.clone();
+                match self.procs[idx].m.mem.map_shared_over(a[4], SHM_SIZE, shm) {
+                    Ok(()) => Sys::Ret(a[4]),
+                    Err(e) => Sys::Fault(format!("pid {pid}: mremap: {e}")),
+                }
+            }
+            SYS_SHMDT => {
+                self.shmdts.push(a[0]);
+                if self.procs[idx].m.mem.unmap_shared(a[0]) {
+                    Sys::Ret(0)
+                } else {
+                    Sys::Ret(EINVAL)
+                }
             }
             SYS_CLONE => {
                 if self.fail_clone {

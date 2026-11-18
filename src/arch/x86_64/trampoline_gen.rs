@@ -56,8 +56,9 @@ impl TrampolineGenerator for X86_64TrampolineGenerator {
         init_va: u64,
         data_va: u64,
         dt_init: Option<u64>,
+        map_hole_va: u64,
     ) -> Result<InitCode> {
-        trampoline::generate_so_init_code(init_va, data_va, dt_init)
+        trampoline::generate_so_init_code(init_va, data_va, dt_init, map_hole_va)
     }
 
     fn encode_branch(&self, source_va: u64, target_va: u64) -> Result<Vec<u8>> {

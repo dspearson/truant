@@ -299,6 +299,13 @@ How persistent mode behaves:
   too), or let afl-fuzz start an unrewritten program without a forkserver
   (`AFL_NO_FORKSRV=1 AFL_SKIP_BIN_CHECK=1`; it looks for its marker in the program, not in the
   library). Both ways were run with afl-fuzz on an ELF program and its library.
+- A library attaches the coverage map each time it is loaded. An ELF library maps it inside its
+  own image: 64 KiB at the end of its new segment are kept free for the map (the file is that
+  much bigger), so the loader takes the map away with the library when it is unloaded, and a
+  program that loads and unloads a plug-in in a loop has as many mappings after a round as
+  before. A rewritten DLL still leaves one view of the map behind at every `FreeLibrary`
+  (300 rounds under Wine: 300 views more), which is 64 KiB of address space each time: a 32-bit
+  process has room for some tens of thousands. Mach-O libraries were not looked at for this.
 
 To instrument part of a program only, name the functions:
 
@@ -676,6 +683,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, and what is said about code that is not instrumented |
 | `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output, binaries without a `PT_NOTE`, rewriting an already rewritten binary, command-line behaviour |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++ |
+| `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |
 | `validate_e2e` | `--validate`: the time limit, and the shared-memory segment being removed after a normal exit, a crash and a timeout |
 | `strip_e2e` | Rewritten programs and shared libraries after `strip` and `objcopy`: they run, and report the coverage they reported before |
 | `heap_san_inline_e2e` | The inline heap sanitiser of static binaries |

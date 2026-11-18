@@ -31,7 +31,9 @@ fn init_codes() -> Vec<(&'static str, Vec<Insn>)> {
     let exec = g
         .generate_init_code(0x50_0000, 0x4f_0000, 0x40_1000, false, None)
         .unwrap();
-    let so = g.generate_so_init_code(0x50_0000, 0x4f_0000, None).unwrap();
+    let so = g
+        .generate_so_init_code(0x50_0000, 0x4f_0000, None, 0x52_0000)
+        .unwrap();
     vec![
         ("exec", decode(&exec.code, exec.va)),
         ("so", decode(&so.code, so.va)),

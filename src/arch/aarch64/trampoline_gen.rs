@@ -61,6 +61,8 @@ const SYS_WRITE: u32 = 64;
 const SYS_CLOSE: u32 = 57;
 const SYS_EXIT_GROUP: u32 = 94;
 const SYS_SHMAT: u32 = 196; // CRITICAL: ARM64=196, NOT x86_64=30
+const SYS_SHMDT: u32 = 197;
+const SYS_MREMAP: u32 = 216;
 const SYS_CLONE: u32 = 220; // ARM64 has no fork(); use clone(SIGCHLD,0,0,0,0) instead
 const SYS_WAIT4: u32 = 260;
 const SYS_GETPID: u32 = 172;
@@ -468,7 +470,8 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         emit_frame_enter(&mut a);
 
         // ── Find __AFL_SHM_ID, attach the segment, store the pointer ──────
-        emit_shm_init(&mut a, data_va, epilogue, path)?;
+        // An executable is never unloaded: its map stays where the kernel attaches it.
+        emit_shm_init(&mut a, data_va, None, epilogue, path)?;
 
         // ── Forkserver (optional) ─────────────────────────────────────────
         if enable_forkserver {
@@ -509,7 +512,9 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
     /// Generate init code for AArch64 shared objects (.so files).
     ///
     /// Reads __AFL_SHM_ID from /proc/self/environ, attaches shared memory via SYS_shmat (196),
-    /// stores the SHM pointer at data_va, chains to the original DT_INIT, then returns.
+    /// moves the map to `map_hole_va` inside the object's own image (so that unloading the
+    /// object unmaps it; see `generate_so_init_code` in `trampoline.rs`), stores the SHM
+    /// pointer at data_va, chains to the original DT_INIT, then returns.
     ///
     /// This code runs as the DT_INIT function when the .so is loaded by dlopen or ld.so.
     fn generate_so_init_code(
@@ -517,6 +522,7 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
         init_va: u64,
         data_va: u64,
         dt_init: Option<u64>,
+        map_hole_va: u64,
     ) -> Result<InitCode> {
         let mut a = Asm::new(init_va);
         let epilogue = a.label();
@@ -524,7 +530,7 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
 
         // DT_INIT is called as a function (with BL): the frame saves x30 too.
         emit_frame_enter(&mut a);
-        emit_shm_init(&mut a, data_va, epilogue, path)?;
+        emit_shm_init(&mut a, data_va, Some(map_hole_va), epilogue, path)?;
 
         // ── Epilogue: chain to the original DT_INIT, restore registers, return ──
         // Every path comes here, with or without shared memory: the library has to
@@ -612,6 +618,10 @@ fn emit_frame_leave(a: &mut Asm) {
 /// no such variable, branch to `epilogue` with nothing attached. Otherwise fall through
 /// with x19 = the pointer and x20 = `data_va`.
 ///
+/// With `map_hole` (a shared object), the map is then mapped a second time at that address,
+/// which lies in the object's own image, and the first mapping is detached. When the kernel
+/// refuses the second mapping, the first one is used.
+///
 /// The environment is read in chunks into the buffer above the saved registers (see
 /// [`emit_frame_enter`]), however large it is and however the kernel splits it:
 ///
@@ -626,7 +636,13 @@ fn emit_frame_leave(a: &mut Asm) {
 /// of the data, x24 the identifier, x25/x26 the needle, x27 temporary, x28 bytes carried over
 /// to the front of the buffer; x0-x3, x8-x10 for system calls and copying. The string at
 /// `path` is the file name.
-fn emit_shm_init(a: &mut Asm, data_va: u64, epilogue: Label, path: Label) -> Result<()> {
+fn emit_shm_init(
+    a: &mut Asm,
+    data_va: u64,
+    map_hole: Option<u64>,
+    epilogue: Label,
+    path: Label,
+) -> Result<()> {
     let read_loop = a.label();
     let have_data = a.label();
     let scan_loop = a.label();
@@ -745,6 +761,26 @@ fn emit_shm_init(a: &mut Asm, data_va: u64, epilogue: Label, path: Label) -> Res
     a.syscall(SYS_SHMAT);
     a.tbnz(0, 63, epilogue);
     a.emit(asm::encode_mov_reg(19, 0));
+
+    // ── A shared object: move the map into the object's own image ─────────
+    if let Some(hole) = map_hole {
+        let keep = a.label();
+        // mremap(attached, 0, MAP_SIZE, MREMAP_MAYMOVE | MREMAP_FIXED, hole): with an old
+        // size of 0, a second mapping of the same shared memory. x0 is the first one still.
+        a.emit(asm::encode_movz(1, 0));
+        a.mov32(2, MAP_SIZE);
+        a.emit(asm::encode_movz(3, 3));
+        a.adr_va(4, hole)?;
+        a.syscall(SYS_MREMAP);
+        // Refused (-errno): the map stays where it was attached.
+        a.tbnz(0, 63, keep);
+        // Detach the first mapping, all of it; the buffer register x21 is free by now.
+        a.emit(asm::encode_mov_reg(21, 0));
+        a.emit(asm::encode_mov_reg(0, 19));
+        a.syscall(SYS_SHMDT);
+        a.emit(asm::encode_mov_reg(19, 21));
+        a.bind(keep);
+    }
 
     // ── Store shm_ptr at data_va and clear prev_loc ───────────────────────
     // (PC-relative, so it is PIE-safe)

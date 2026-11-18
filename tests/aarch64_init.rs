@@ -28,6 +28,8 @@ const INIT_VA: u64 = 0x50_0000;
 /// point) and +0x38 (sp at the entry point).
 const DATA_VA: u64 = 0x4f_0000;
 const MARK: u64 = 0xabcd;
+/// The part of a shared object's image that is kept free for the coverage map.
+const HOLE_VA: u64 = 0x52_0000;
 /// The value of x0 when the executable starts (the rtld_fini pointer).
 const RTLD_FINI: u64 = 0x1234_5678_9abc;
 
@@ -70,6 +72,8 @@ fn memory(init_code: Vec<u8>) -> Mem {
     mem.map(CALLER_VA, words(STUBS));
     mem.map(INIT_VA, init_code);
     mem.map_zeroed(DATA_VA, 0x1000);
+    // The hole lies in the middle of what the loader mapped for the segment.
+    mem.map_zeroed(HOLE_VA - 0x1000, 0x1000 + SHM_SIZE + 0x1000);
     mem
 }
 
@@ -86,7 +90,7 @@ fn world(kind: Kind, environ: &[u8], chunk: usize) -> World {
         }
         Kind::SharedObject => {
             let init = g
-                .generate_so_init_code(INIT_VA, DATA_VA, Some(DT_INIT_VA))
+                .generate_so_init_code(INIT_VA, DATA_VA, Some(DT_INIT_VA), HOLE_VA)
                 .unwrap();
             World::new(memory(init.code), CALLER_VA, 0)
         }
@@ -127,11 +131,44 @@ fn run(kind: Kind, mut w: World) -> Vec<u64> {
             assert_eq!(after.x[r], before.x[r], "{kind:?}: x{r} changed");
         }
     }
+    // An executable keeps the map where the kernel attached it. A shared object maps it
+    // once more inside its own image and detaches the first mapping, unless the kernel
+    // refuses.
+    let moved = matches!(kind, Kind::SharedObject) && !w.shmat_ids.is_empty() && !w.fail_mremap;
+    let expected = if w.shmat_ids.is_empty() {
+        0
+    } else if moved {
+        HOLE_VA
+    } else {
+        SHM_VA
+    };
     assert_eq!(
         word(&w, DATA_VA),
-        if w.shmat_ids.is_empty() { 0 } else { SHM_VA },
+        expected,
         "{kind:?}: the pointer is stored exactly when a segment was attached"
     );
+    let mem = &mut w.procs[0].m.mem;
+    if moved {
+        assert_eq!(w.mremaps, [[SHM_VA, 0, SHM_SIZE as u64, 3, HOLE_VA]]);
+        assert_eq!(w.shmdts, [SHM_VA]);
+        assert!(mem.read_u8(SHM_VA).is_err(), "the first mapping is gone");
+        // What the image holds around the hole is still there.
+        mem.write(HOLE_VA - 1, &[1]).unwrap();
+        mem.write(HOLE_VA + SHM_SIZE as u64, &[1]).unwrap();
+    } else {
+        assert!(w.shmdts.is_empty(), "{kind:?}: nothing is detached");
+        assert_eq!(
+            w.mremaps.len(),
+            usize::from(expected == SHM_VA && w.fail_mremap)
+        );
+    }
+    if expected != 0 {
+        // The pointer leads to the bitmap.
+        mem.write(expected + 5, &[7]).unwrap();
+        mem.write(expected + SHM_SIZE as u64 - 1, &[9]).unwrap();
+        let bitmap = w.shm.borrow();
+        assert_eq!((bitmap[5], bitmap[SHM_SIZE - 1]), (7, 9));
+    }
     w.shmat_ids
 }
 
@@ -169,6 +206,18 @@ fn so_init_chains_to_the_original_dt_init_with_shared_memory() {
         b"HOME=/root\0__AFL_SHM_ID=77\0",
         usize::MAX,
     );
+    assert_eq!(run(Kind::SharedObject, w), vec![77]);
+}
+
+#[test]
+fn a_shared_object_keeps_the_first_mapping_when_the_kernel_refuses_the_second() {
+    // `run` checks where the pointer leads on both paths; here the path that was refused.
+    let mut w = world(
+        Kind::SharedObject,
+        b"HOME=/root\0__AFL_SHM_ID=77\0",
+        usize::MAX,
+    );
+    w.fail_mremap = true;
     assert_eq!(run(Kind::SharedObject, w), vec![77]);
 }
 
