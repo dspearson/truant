@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use capstone::prelude::*;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason};
 use crate::traits::{BinaryContext, Disassembler};
@@ -192,26 +193,40 @@ const SWEEP_CHUNK_WORDS: usize = 4096;
 /// kilobytes more with operand details. Decoded in one go, a text of 19 MB took 10 GB that
 /// way, and one of 100 MB more than a machine has. So the text is decoded piece by piece,
 /// without details, and one byte per word is kept.
-fn sweep_words(cs: &Capstone, text: &[u8], text_va: u64) -> Result<Vec<WordKind>> {
-    let whole = text.len() - text.len() % 4;
-    // A word capstone says nothing about is no instruction. (In skipdata mode it says
-    // something about every word: what it cannot decode comes back as a four-byte
-    // pseudo-instruction.)
-    let mut kinds = vec![WordKind::NotCode; whole / 4];
-    for (i, chunk) in text[..whole].chunks(SWEEP_CHUNK_WORDS * 4).enumerate() {
-        let first = i * SWEEP_CHUNK_WORDS;
-        let chunk_va = text_va.wrapping_add(first as u64 * 4);
-        let insns = cs
-            .disasm_all(chunk, chunk_va)
-            .context("capstone disassembly failed")?;
-        for insn in insns.iter() {
-            let offset = insn.address().wrapping_sub(chunk_va);
-            if offset % 4 == 0
-                && let Some(kind) = kinds.get_mut(first + (offset / 4) as usize)
-            {
-                *kind = WordKind::of(insn);
+///
+/// What kind a word is depends on the word alone, and a program is made of far fewer
+/// different words than words (one in six, in a big program): each is decoded once.
+fn sweep_words(cs: &Capstone, text: &[u8]) -> Result<Vec<WordKind>> {
+    let (words, _) = text.as_chunks::<4>();
+    let mut kinds = Vec::with_capacity(words.len());
+    let mut known: HashMap<[u8; 4], WordKind> = HashMap::new();
+    // The words of a piece that were not seen before, each once.
+    let mut fresh: Vec<u8> = Vec::new();
+    for piece in words.chunks(SWEEP_CHUNK_WORDS) {
+        fresh.clear();
+        for word in piece {
+            if let Entry::Vacant(unseen) = known.entry(*word) {
+                // A word capstone says nothing about is no instruction. (In skipdata mode
+                // it says something about every word: what it cannot decode comes back as
+                // a four-byte pseudo-instruction.)
+                unseen.insert(WordKind::NotCode);
+                fresh.extend_from_slice(word);
             }
         }
+        if !fresh.is_empty() {
+            let insns = cs
+                .disasm_all(&fresh, 0)
+                .context("capstone disassembly failed")?;
+            for insn in insns.iter() {
+                if let Ok(offset) = usize::try_from(insn.address())
+                    && offset % 4 == 0
+                    && let Some(word) = fresh.get(offset..).and_then(|rest| rest.first_chunk::<4>())
+                {
+                    known.insert(*word, WordKind::of(insn));
+                }
+            }
+        }
+        kinds.extend(piece.iter().map(|word| known[word]));
     }
     Ok(kinds)
 }
@@ -315,7 +330,7 @@ impl Disassembler for AArch64Disassembler {
         let is_data = |va: u64| data.overlaps(va, va.saturating_add(4));
 
         // Phase 1: Linear sweep to collect instructions and branch targets.
-        let kinds = sweep_words(&cs, text_bytes, text_va)?;
+        let kinds = sweep_words(&cs, text_bytes)?;
 
         let mut block_starts: BTreeSet<u64> = BTreeSet::new();
         let mut forbidden: HashSet<u64> = HashSet::new();
@@ -829,7 +844,7 @@ mod tests {
         let mut text: Vec<u8> = text_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         text.extend_from_slice(&[0x1F, 0x20, 0x03]); // three bytes of a fourth
 
-        let kinds = sweep_words(&cs, &text, 0x40_1000).expect("sweep");
+        let kinds = sweep_words(&cs, &text).expect("sweep");
         assert_eq!(kinds.len(), text_words.len());
         assert_eq!(
             kinds[boundary - 1..boundary + 2],
@@ -847,12 +862,8 @@ mod tests {
         assert_eq!(seen.len(), 11, "{seen:?}");
 
         // Nothing to sweep: no words.
-        assert!(sweep_words(&cs, &[], 0x40_1000).expect("sweep").is_empty());
-        assert!(
-            sweep_words(&cs, &[0x1F, 0x20], 0x40_1000)
-                .expect("sweep")
-                .is_empty()
-        );
+        assert!(sweep_words(&cs, &[]).expect("sweep").is_empty());
+        assert!(sweep_words(&cs, &[0x1F, 0x20]).expect("sweep").is_empty());
     }
 
     #[test]
