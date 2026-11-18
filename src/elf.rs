@@ -201,7 +201,7 @@ impl ElfContext {
         }
 
         // Find PT_NOTE segment (candidate for conversion)
-        let note_segment = find_note_segment(&elf);
+        let note_segment = find_note_segment(&elf, data);
 
         // Collect function symbols
         let func_symbols = collect_func_symbols(&elf);
@@ -423,18 +423,81 @@ fn find_text_section(elf: &Elf) -> Option<TextSection> {
     None
 }
 
-fn find_note_segment(elf: &Elf) -> Option<NoteSegment> {
-    for (i, ph) in elf.program_headers.iter().enumerate() {
-        if ph.p_type == program_header::PT_NOTE {
-            // Calculate the file offset of this program header entry.
-            let phdr_offset = elf.header.e_phoff + (i as u64) * (elf.header.e_phentsize as u64);
-            return Some(NoteSegment {
-                phdr_index: i,
-                phdr_offset,
-            });
+/// The `PT_NOTE` entry that becomes the entry of the new segment.
+///
+/// The notes of that entry stay in the file, but nothing finds them through the program
+/// headers any more, which is how a running program looks for its own (`dl_iterate_phdr`).
+/// So the entry to give up is one that costs nothing, where there is one:
+///
+/// 1. an entry that describes what a `PT_GNU_PROPERTY` entry describes as well (the
+///    loaders read the properties through that one);
+/// 2. an entry without a build ID. Programs look their build ID up to name a cache or a
+///    crash report after it, and one that insists on having it does not start without
+///    (the Vulkan driver of Mesa for Intel hardware);
+/// 3. the first entry, when every one holds a build ID.
+fn find_note_segment(elf: &Elf, data: &[u8]) -> Option<NoteSegment> {
+    let notes = || {
+        elf.program_headers
+            .iter()
+            .enumerate()
+            .filter(|(_, ph)| ph.p_type == program_header::PT_NOTE)
+    };
+    let repeats_the_properties = |ph: &goblin::elf::ProgramHeader| {
+        elf.program_headers.iter().any(|other| {
+            other.p_type == PT_GNU_PROPERTY
+                && other.p_offset == ph.p_offset
+                && other.p_filesz == ph.p_filesz
+        })
+    };
+    let has_build_id = |ph: &goblin::elf::ProgramHeader| {
+        let bytes = usize::try_from(ph.p_offset).ok().and_then(|start| {
+            data.get(start..start.checked_add(usize::try_from(ph.p_filesz).ok()?)?)
+        });
+        bytes.is_some_and(|bytes| holds_build_id(bytes, if ph.p_align == 8 { 8 } else { 4 }))
+    };
+    let (i, _) = notes()
+        .find(|(_, ph)| repeats_the_properties(ph))
+        .or_else(|| notes().find(|(_, ph)| !has_build_id(ph)))
+        .or_else(|| notes().next())?;
+    Some(NoteSegment {
+        phdr_index: i,
+        // The file offset of this program header entry.
+        phdr_offset: elf.header.e_phoff + (i as u64) * (elf.header.e_phentsize as u64),
+    })
+}
+
+/// Whether the notes in `bytes`, each part of which is padded to `align` bytes, include a
+/// GNU build ID. Bytes that are no notes hold none.
+fn holds_build_id(bytes: &[u8], align: usize) -> bool {
+    const NT_GNU_BUILD_ID: u32 = 3;
+    let padded = |len: u32| {
+        (len as usize)
+            .checked_add(align - 1)
+            .map(|n| n & !(align - 1))
+    };
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
+    };
+    let mut at = 0usize;
+    loop {
+        let (Some(name_len), Some(desc_len), Some(kind)) = (word(at), word(at + 4), word(at + 8))
+        else {
+            return false;
+        };
+        let name = bytes.get(at + 12..(at + 12).saturating_add(name_len as usize));
+        if kind == NT_GNU_BUILD_ID && name == Some(b"GNU\0") {
+            return true;
+        }
+        let next = padded(name_len)
+            .zip(padded(desc_len))
+            .and_then(|(name, desc)| at.checked_add(12)?.checked_add(name)?.checked_add(desc));
+        match next {
+            Some(next) if next <= bytes.len() => at = next,
+            _ => return false,
         }
     }
-    None
 }
 
 fn collect_func_symbols(elf: &Elf) -> Vec<u64> {
@@ -1974,7 +2037,10 @@ fn is_multi_push_prologue(text_bytes: &[u8], off: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AllocEntryKind, ElfContext, find_allocator_symbols};
+    use super::{
+        AllocEntryKind, Elf, ElfContext, PT_GNU_PROPERTY, find_allocator_symbols,
+        find_note_segment, holds_build_id, program_header,
+    };
 
     /// Program header table of an ELF64 file: (offset, entry size, count).
     #[cfg(target_os = "linux")]
@@ -2081,6 +2147,135 @@ mod tests {
             "{:x?}",
             ctx.occupied_file_ranges
         );
+    }
+
+    /// One note: the name, a descriptor of `desc_len` bytes and the type, each part padded
+    /// to `align` bytes.
+    fn note(name: &[u8], kind: u32, desc_len: usize, align: usize) -> Vec<u8> {
+        let pad = |v: &mut Vec<u8>| v.resize(v.len().next_multiple_of(align), 0);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(desc_len as u32).to_le_bytes());
+        bytes.extend_from_slice(&kind.to_le_bytes());
+        bytes.extend_from_slice(name);
+        pad(&mut bytes);
+        bytes.extend(std::iter::repeat_n(0xAB, desc_len));
+        pad(&mut bytes);
+        bytes
+    }
+
+    fn build_id() -> Vec<u8> {
+        note(b"GNU\0", 3, 20, 4)
+    }
+
+    fn abi_tag() -> Vec<u8> {
+        note(b"GNU\0", 1, 16, 4)
+    }
+
+    fn properties() -> Vec<u8> {
+        note(b"GNU\0", 5, 16, 8)
+    }
+
+    #[test]
+    fn a_build_id_is_found_among_the_notes_of_an_entry() {
+        assert!(holds_build_id(&build_id(), 4));
+        assert!(holds_build_id(&[abi_tag(), build_id()].concat(), 4));
+        assert!(!holds_build_id(&abi_tag(), 4));
+        assert!(!holds_build_id(&properties(), 8));
+        // The note of another vendor with the same type number (Go's build ID is one).
+        assert!(!holds_build_id(&note(b"Go\0\0", 4, 40, 4), 4));
+        assert!(!holds_build_id(&note(b"XYZ\0", 3, 20, 4), 4));
+        // No notes, half a note, and sizes that lead out of the bytes.
+        assert!(!holds_build_id(&[], 4));
+        assert!(!holds_build_id(&build_id()[..11], 4));
+        let mut far = abi_tag();
+        far[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        far.extend(build_id());
+        assert!(!holds_build_id(&far, 4));
+        let mut long_name = abi_tag();
+        long_name[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!holds_build_id(&long_name, 8));
+    }
+
+    /// A file that is nothing but a program header table and the notes it describes: each
+    /// entry is (type, which of `blobs` it describes).
+    fn file_with_note_entries(entries: &[(u32, usize)], blobs: &[Vec<u8>]) -> Vec<u8> {
+        let table_end = 64 + entries.len() * 56;
+        let mut places = Vec::new();
+        let mut at = table_end;
+        for blob in blobs {
+            places.push((at as u64, blob.len() as u64));
+            at += blob.len().next_multiple_of(8);
+        }
+        let mut file = vec![0u8; at];
+        file[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        file[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        file[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        file[20..24].copy_from_slice(&1u32.to_le_bytes());
+        file[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        file[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        file[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        file[56..58].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        file[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        for (i, &(p_type, blob)) in entries.iter().enumerate() {
+            let ph = 64 + i * 56;
+            let (offset, size) = places[blob];
+            file[ph..ph + 4].copy_from_slice(&p_type.to_le_bytes());
+            file[ph + 4..ph + 8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+            for field in [8, 16, 24] {
+                file[ph + field..ph + field + 8].copy_from_slice(&offset.to_le_bytes());
+            }
+            for field in [32, 40] {
+                file[ph + field..ph + field + 8].copy_from_slice(&size.to_le_bytes());
+            }
+            let align: u64 = if blobs[blob] == properties() { 8 } else { 4 };
+            file[ph + 48..ph + 56].copy_from_slice(&align.to_le_bytes());
+        }
+        for (blob, &(offset, _)) in blobs.iter().zip(&places) {
+            file[offset as usize..offset as usize + blob.len()].copy_from_slice(blob);
+        }
+        file
+    }
+
+    /// The entry that is turned into the new segment is one whose notes are still found
+    /// afterwards, where the file has such a one. The first entry used to be taken, and in
+    /// nine files of ten on a current Debian that is the entry of the build ID.
+    #[test]
+    fn the_note_entry_that_is_given_up_is_one_that_costs_nothing() {
+        const NOTE: u32 = program_header::PT_NOTE;
+        let blobs = [
+            build_id(),
+            properties(),
+            abi_tag(),
+            [abi_tag(), build_id()].concat(),
+        ];
+        let chosen = |entries: &[(u32, usize)]| {
+            let file = file_with_note_entries(entries, &blobs);
+            let elf = Elf::parse(&file).expect("the file parses");
+            find_note_segment(&elf, &file).map(|note| {
+                assert_eq!(note.phdr_offset, 64 + note.phdr_index as u64 * 56);
+                note.phdr_index
+            })
+        };
+        // What GNU ld writes for a program: build ID, properties, ABI tag, and the
+        // properties once more for the loader. The entry that repeats them goes.
+        assert_eq!(
+            chosen(&[(NOTE, 0), (NOTE, 1), (NOTE, 2), (PT_GNU_PROPERTY, 1)]),
+            Some(1)
+        );
+        // The same with the properties first: the first entry, as it always was.
+        assert_eq!(
+            chosen(&[(NOTE, 1), (NOTE, 0), (NOTE, 2), (PT_GNU_PROPERTY, 1)]),
+            Some(0)
+        );
+        // No entry repeats another: one without a build ID.
+        assert_eq!(chosen(&[(NOTE, 0), (NOTE, 2)]), Some(1));
+        assert_eq!(chosen(&[(NOTE, 3), (NOTE, 1)]), Some(1));
+        // Every entry holds a build ID: the first.
+        assert_eq!(chosen(&[(NOTE, 0)]), Some(0));
+        assert_eq!(chosen(&[(NOTE, 3), (NOTE, 0)]), Some(0));
+        // No note entry at all.
+        assert_eq!(chosen(&[(PT_GNU_PROPERTY, 1)]), None);
     }
 
     /// What lies behind everything the headers describe was appended to the file. A file as

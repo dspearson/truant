@@ -371,6 +371,17 @@ Things to know:
 - An ELF without a spare program header entry has its program header table moved into the new
   segment. Such a binary needs Linux 5.18 or later to run (earlier kernels pass the loader a wrong
   address for the table); truant warns when it does this.
+- The program header entry of one note becomes the entry of the new segment. The notes it
+  described stay in the file, with their sections, but are no longer found through the program
+  headers, which is where a running program looks for its own (`dl_iterate_phdr`). The entry that
+  is taken is one that costs nothing, where the file has one: an entry that describes what
+  `PT_GNU_PROPERTY` describes as well, or one without a build ID. A file whose note entries all
+  hold a build ID gives up the first. `file`, `readelf` and a debugger still show its build ID; a
+  program that looks its own build ID up while it runs does not find it. That is the case for
+  most shared libraries (5,754 libraries and 307 programs of the 10,266 files with notes on the
+  system this was counted on). Few programs mind. Mesa's Vulkan drivers for Intel and for
+  Nouveau do: they refuse to start without their build ID (`Failed to find build-id` is in the
+  drivers; this was not tried, as it needs the hardware).
 - A rewritten ELF file can be stripped afterwards. The new segment has a section header
   (`.truant`), because `strip` and `objcopy` of GNU binutils copy a file section by section and
   leave out what no section describes; `llvm-strip` and `llvm-objcopy` work too. The exception is
@@ -743,7 +754,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `corpus_e2e` | 24 binary shapes x 7 hook types (~170 combos), multiple optimisation levels, rewrites of system binaries |
 | `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, hooks combined with coverage and persistent mode |
 | `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, and what is said about code that is not instrumented |
-| `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry in front of the loadable segments or without a spare dynamic entry, rewriting an already rewritten binary, command-line behaviour |
+| `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry in front of the loadable segments or without a spare dynamic entry, a program that looks up its own build ID, rewriting an already rewritten binary, command-line behaviour |
 | `appended_data_e2e` | A program that reads data appended to its own file (from the end of the file and behind its image) finds it after the rewrite: ELF natively, PE under Wine |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |

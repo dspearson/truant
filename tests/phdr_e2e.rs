@@ -372,6 +372,103 @@ fn a_library_whose_note_entry_stands_first_still_loads() {
     }
 }
 
+/// Finds its own build ID the way a running program does: through the `PT_NOTE` entries of
+/// the object that holds the function (Mesa names its shader cache after it this way, and
+/// its Vulkan driver for Intel hardware does not start without one).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const BUILD_ID_PROGRAM: &str = r#"
+#define _GNU_SOURCE
+#include <link.h>
+#include <stdio.h>
+#include <string.h>
+
+static int look(struct dl_phdr_info *info, size_t size, void *out)
+{
+    (void)size;
+    int mine = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        ElfW(Addr) start = info->dlpi_addr + ph->p_vaddr;
+        if (ph->p_type == PT_LOAD && (ElfW(Addr))look >= start && (ElfW(Addr))look < start + ph->p_memsz)
+            mine = 1;
+    }
+    if (!mine) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_NOTE) continue;
+        const char *p = (const char *)(info->dlpi_addr + ph->p_vaddr), *end = p + ph->p_memsz;
+        size_t align = ph->p_align == 8 ? 8 : 4;
+        while (p + sizeof(ElfW(Nhdr)) <= end) {
+            const ElfW(Nhdr) *n = (const ElfW(Nhdr) *)p;
+            const char *name = p + sizeof *n;
+            const unsigned char *desc =
+                (const unsigned char *)name + ((n->n_namesz + align - 1) & ~(align - 1));
+            if (n->n_type == NT_GNU_BUILD_ID && n->n_namesz == 4 && !memcmp(name, "GNU", 4)) {
+                char *o = out;
+                for (unsigned k = 0; k < n->n_descsz && k < 20; k++) o += sprintf(o, "%02x", desc[k]);
+                return 1;
+            }
+            p = (const char *)desc + ((n->n_descsz + align - 1) & ~(align - 1));
+        }
+    }
+    return 1;
+}
+
+int main(void)
+{
+    char id[64] = "";
+    dl_iterate_phdr(look, id);
+    if (!id[0]) { puts("no build ID found"); return 1; }
+    printf("build ID %s\n", id);
+    return 0;
+}
+"#;
+
+/// The note entry that becomes the entry of the new segment is no longer a note entry, and
+/// a running program does not find its notes through the program headers any more. The
+/// first note entry used to be taken, which in most programs of a current Debian is the
+/// entry of the build ID, although the entry next to it repeats what `PT_GNU_PROPERTY`
+/// says and costs nothing.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_program_still_finds_its_own_build_id() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    for link in [["-pie"].as_slice(), &["-no-pie"], &["-static"]] {
+        let dir = test_dir();
+        let flags = [link, &["-Wl,--build-id"]].concat();
+        let built = compile_bin_flags(dir.path(), "bid", BUILD_ID_PROGRAM, &flags);
+        let (image, notes) = build_id_entry_first(&std::fs::read(&built).unwrap());
+        if notes < 2 {
+            eprintln!(
+                "SKIP {link:?}: this linker writes one note entry, and a file with no other \
+                 entry to spare loses that one"
+            );
+            continue;
+        }
+        let original = dir.path().join("original");
+        std::fs::write(&original, image).unwrap();
+        make_executable(&original);
+        let baseline = run_capture(&original, &[]);
+        assert!(
+            baseline.code == Some(0) && baseline.stdout.starts_with(b"build ID "),
+            "{link:?}: {}",
+            baseline.describe()
+        );
+
+        let rewritten = dir.path().join("rewritten");
+        rewrite_coverage(&original, &rewritten);
+        assert_same_behaviour(&original, &rewritten, &[]);
+    }
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

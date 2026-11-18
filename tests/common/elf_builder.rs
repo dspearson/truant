@@ -129,3 +129,35 @@ pub fn load_addresses(data: &[u8]) -> Vec<u64> {
         .map(|(_, address)| address)
         .collect()
 }
+
+/// Whether the `PT_NOTE` entry at `entry` of the table describes a GNU build ID.
+fn describes_build_id(data: &[u8], entry: &[u8]) -> bool {
+    let offset = u64::from_le_bytes(entry[8..16].try_into().unwrap()) as usize;
+    let size = u64::from_le_bytes(entry[32..40].try_into().unwrap()) as usize;
+    // A note begins with the length of its name, the length of its contents and its type.
+    data[offset..offset + size].windows(16).step_by(4).any(|w| {
+        w[..4] == 4u32.to_le_bytes() && w[8..12] == 3u32.to_le_bytes() && &w[12..] == b"GNU\0"
+    })
+}
+
+/// Make the `PT_NOTE` entry of the build ID the first of the note entries, where older
+/// linkers have it (and where the rewrite, which once took the first note entry for its
+/// new segment, found it). Returns the file and the number of its note entries.
+pub fn build_id_entry_first(data: &[u8]) -> (Vec<u8>, usize) {
+    let mut out = data.to_vec();
+    let phoff = phoff(data) as usize;
+    let entsize = u16::from_le_bytes(data[0x36..0x38].try_into().unwrap()) as usize;
+    let entry = |i: usize| &data[phoff + i * entsize..phoff + (i + 1) * entsize];
+    let notes: Vec<usize> = (0..usize::from(phnum(data)))
+        .filter(|&i| u32::from_le_bytes(entry(i)[..4].try_into().unwrap()) == PT_NOTE)
+        .collect();
+    if let Some(&with_id) = notes.iter().find(|&&i| describes_build_id(data, entry(i)))
+        && with_id != notes[0]
+    {
+        let first = notes[0];
+        out[phoff + first * entsize..phoff + (first + 1) * entsize].copy_from_slice(entry(with_id));
+        out[phoff + with_id * entsize..phoff + (with_id + 1) * entsize]
+            .copy_from_slice(entry(first));
+    }
+    (out, notes.len())
+}
