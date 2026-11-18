@@ -367,6 +367,110 @@ fn a_path_that_the_loader_would_change_is_refused() {
     assert_eq!(r.code, Some(77), "stderr: {}", r.stderr);
 }
 
+/// The handler library is loaded when the rewritten file is, by the companion, and a
+/// library that cannot be loaded ends the process there. What the loader is certain to
+/// refuse is refused when the file is rewritten: the rewrite said "1 hook applied" for a
+/// text file, a program and a library for another machine alike.
+#[test]
+fn a_handler_library_that_the_loader_cannot_load_is_refused() {
+    let td = test_dir();
+    let dir = td.path();
+    let input = compile(dir, "target_prog", TARGET_SRC, true);
+
+    let text = dir.join("text.so");
+    std::fs::write(&text, "GROUP ( libhandlers.so.1 )\n").unwrap();
+    let program = compile(dir, "a_program", TARGET_SRC, false);
+    // The library of another machine: this one, with the other machine's number.
+    let other = dir.join("other.so");
+    let mut image = std::fs::read(compile_so(dir, "handler", HANDLER_SRC)).unwrap();
+    let another: u16 = if cfg!(target_arch = "x86_64") {
+        0xB7
+    } else {
+        0x3E
+    };
+    image[18..20].copy_from_slice(&another.to_le_bytes());
+    std::fs::write(&other, &image).unwrap();
+
+    for (library, said) in [
+        (&text, "is not an ELF file"),
+        (&program, "is not a shared library"),
+        (&other, "is for another machine"),
+    ] {
+        let hooks = write_hooks(dir, "h", &replace_hook_toml(library, "target"));
+        let output = dir.join("out");
+        let mut config = coverage_config(&input, &output);
+        config.hooks = Some(hooks);
+        let err = truant::rewrite(&config).expect_err("the loader cannot load that library");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(said), "{}: {msg}", library.display());
+        assert!(
+            msg.contains(&*library.to_string_lossy()),
+            "the library is named: {msg}"
+        );
+        assert!(
+            !output.exists(),
+            "nothing is written for {}",
+            library.display()
+        );
+        assert!(!dir.join("out.hook_preload.so").exists());
+    }
+}
+
+/// What may still work is rewritten, with a warning that says what is in doubt: a handler
+/// the library does not define itself (a library it needs may), and a library that is not
+/// there when the file is rewritten (it may be when the file is loaded). Both were passed
+/// over in silence; the rewritten program aborts when it starts if the doubt was right.
+#[test]
+fn a_handler_library_in_doubt_is_warned_about() {
+    let td = test_dir();
+    let dir = td.path();
+    let input = compile(dir, "target_prog", TARGET_SRC, true);
+    let handler = compile_so(dir, "handler", HANDLER_SRC);
+    let rewrite = |hooks: &str, output: &str| {
+        let hooks = write_hooks(dir, output, hooks);
+        let out = Command::new(env!("CARGO_BIN_EXE_truant"))
+            .arg(&input)
+            .arg("-o")
+            .arg(dir.join(output))
+            .arg("--hooks")
+            .arg(&hooks)
+            .arg("--no-coverage")
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("run truant");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Nothing in doubt: no warning.
+    let (code, stderr) = rewrite(&replace_hook_toml(&handler, "target"), "fine");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("WARN"), "{stderr}");
+
+    let misspelt = replace_hook_toml(&handler, "target").replace("my_handler", "my_handlr");
+    let (code, stderr) = rewrite(&misspelt, "misspelt");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("WARN") && stderr.contains("does not define `my_handlr`"),
+        "{stderr}"
+    );
+    // (That program is not started here: it aborts, and a test run crashes enough programs.)
+
+    let absent = replace_hook_toml(&dir.join("not_built_yet.so"), "target");
+    let (code, stderr) = rewrite(&absent, "absent");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("WARN") && stderr.contains("cannot be read"),
+        "{stderr}"
+    );
+    // The library arrives before the program is started: nothing was wrong.
+    std::fs::copy(&handler, dir.join("not_built_yet.so")).unwrap();
+    let r = run_as_is(&dir.join("absent"), &[], &[]);
+    assert_eq!(r.code, Some(77), "stderr: {}", r.stderr);
+}
+
 /// A rewrite that fails when the companion is already built (here: the output is a
 /// directory) leaves a companion from before as it was. A file from before names that
 /// companion, and would be left with one that is not its own, or with none.
@@ -666,6 +770,20 @@ fn a_plugin_that_is_loaded_later_gets_its_handlers_every_time() {
         let result = rewrite(&plugin, &rewritten, &hooks);
         assert_eq!(result.hooks_applied, 1, "{how}");
         assert_three_rounds(&host, &rewritten, how);
+
+        // The name of the companion is in a string table that lies in the new segment:
+        // what strip writes has to have it too.
+        if require_tools(&["strip"]) {
+            let stripped = dir.join("plugin.stripped.so");
+            let status = Command::new("strip")
+                .arg("-o")
+                .arg(&stripped)
+                .arg(&rewritten)
+                .status()
+                .expect("strip");
+            assert!(status.success(), "{how}: strip");
+            assert_three_rounds(&host, &stripped, &format!("{how}, stripped"));
+        }
     }
 }
 

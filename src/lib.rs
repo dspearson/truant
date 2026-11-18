@@ -928,6 +928,17 @@ fn rewrite_impl(
                 let rh = hooks::resolve_hooks(&hook_config, &data, elf_ctx.inner(), min_displaced)
                     .context("failed to resolve hooks")?;
                 tracing::info!("resolved {} hooks from {}", rh.len(), hooks_path.display());
+                // A handler library that the loader cannot load is found out now, not
+                // when the rewritten file is started.
+                if let Some(library) = hooks::library_path(&hook_config) {
+                    let library = std::path::absolute(library).unwrap_or(library.to_path_buf());
+                    let doubts =
+                        hooks::check_elf_handler_library(&library, &rh, elf_ctx.inner().e_machine)
+                            .map_err(|e| TruantError::InvalidConfig(format!("{e:#}")))?;
+                    for doubt in doubts {
+                        tracing::warn!("{doubt}");
+                    }
+                }
                 rh
             }
             BinaryFormat::MachO => {

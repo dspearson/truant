@@ -103,7 +103,7 @@ pub fn detect_format(data: &[u8]) -> Result<BinaryFormat> {
 
 /// What `e_machine` of an ELF header stands for, for a message: the number, and the name
 /// of the machines a user is likely to meet.
-fn elf_machine_name(e_machine: u16) -> String {
+pub(crate) fn elf_machine_name(e_machine: u16) -> String {
     let name = match e_machine {
         0x03 => "x86, 32-bit",
         0x08 => "MIPS",

@@ -143,6 +143,13 @@ things follow from that:
   name. It is then copied into the new segment, and so is the table of names it refers to; the
   program header and the section headers point at the copies.
 
+The handler library of an ELF target is looked at when the file is rewritten. One that the loader
+is certain to refuse (not a shared library, or built for another machine) is an error. A handler
+that the library does not define itself, and a library that is not there yet, get a warning and the
+file is rewritten: a library that the handler library needs may define the handler, and the library
+may be there by the time the file is loaded. If not, the process that loads the file is aborted
+with a message that names what was missing.
+
 On macOS the companion is put into the process from outside: truant prints the command line
 (`DYLD_INSERT_LIBRARIES=...`).
 

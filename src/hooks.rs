@@ -1164,6 +1164,88 @@ pub fn library_path(config: &HookConfig) -> Option<&Path> {
     config.hooks.as_ref().and_then(|m| m.library.as_deref())
 }
 
+/// Look at the library that the handlers of `resolved` come from, for an ELF target of the
+/// machine `e_machine`.
+///
+/// The companion library loads the handler library whenever the rewritten file is loaded,
+/// and looks every handler up in it. When either fails the process is aborted there and
+/// then, long after the rewrite reported success. What is certain to fail is an error
+/// here: a file that is no ELF shared library, or one for another machine. What may fail
+/// comes back as text for a warning: a library that cannot be read now can be there when
+/// it is needed, and a handler that the library does not define itself can come from a
+/// library it needs (`dlsym` looks there too).
+pub fn check_elf_handler_library(
+    library: &Path,
+    resolved: &[ResolvedHook],
+    e_machine: u16,
+) -> Result<Vec<String>> {
+    let mut handlers: Vec<&str> = resolved
+        .iter()
+        .filter_map(|hook| match &hook.source {
+            HookSource::LibrarySymbol { name, .. } => Some(name.as_str()),
+            HookSource::Shellcode(_) => None,
+        })
+        .collect();
+    handlers.sort_unstable();
+    handlers.dedup();
+    if handlers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let data = match std::fs::read(library) {
+        Ok(data) => data,
+        Err(e) => {
+            return Ok(vec![format!(
+                "the handler library {} cannot be read ({e}), so its handlers were not looked \
+                 at. A rewritten file that is loaded while the library is not there aborts",
+                library.display()
+            )]);
+        }
+    };
+    let elf = goblin::elf::Elf::parse(&data).map_err(|e| {
+        anyhow::anyhow!(
+            "the handler library {} is not an ELF file ({e}): the dynamic loader cannot load it",
+            library.display()
+        )
+    })?;
+    if elf.header.e_type != goblin::elf::header::ET_DYN {
+        bail!(
+            "the handler library {} is not a shared library (ELF type {}): the dynamic loader \
+             cannot load it. Build it with `-shared -fPIC`",
+            library.display(),
+            goblin::elf::header::et_to_str(elf.header.e_type)
+        );
+    }
+    if elf.header.e_machine != e_machine {
+        bail!(
+            "the handler library {} is for another machine ({}) than the file to rewrite ({}): \
+             the dynamic loader cannot load it into that file's process",
+            library.display(),
+            crate::detect::elf_machine_name(elf.header.e_machine),
+            crate::detect::elf_machine_name(e_machine)
+        );
+    }
+
+    let defined: HashSet<&str> = elf
+        .dynsyms
+        .iter()
+        .filter(|symbol| symbol.st_shndx != goblin::elf::section_header::SHN_UNDEF as usize)
+        .filter_map(|symbol| elf.dynstrtab.get_at(symbol.st_name))
+        .collect();
+    Ok(handlers
+        .into_iter()
+        .filter(|name| !defined.contains(name))
+        .map(|name| {
+            format!(
+                "the handler library {} does not define `{name}` (`nm -D --defined-only` lists \
+                 what it defines). Unless a library it needs does, a process that loads the \
+                 rewritten file aborts: the handler cannot be found",
+                library.display()
+            )
+        })
+        .collect())
+}
+
 /// The name of a hook mode as written in the TOML.
 fn mode_name(mode: HookMode) -> &'static str {
     match mode {
