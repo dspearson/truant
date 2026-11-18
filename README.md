@@ -390,7 +390,11 @@ Things to know:
   an output whose program header table was moved (the case above): binutils always writes the
   table behind the ELF header, where such a file has no room for it. `strip` then prints
   `section .truant lma ... adjusted`, reports success and leaves a file that does not run. Strip
-  such a program before it is rewritten.
+  such a program before it is rewritten. `eu-strip` works as well. `dwz` refuses a rewritten
+  file (`Allocatable section ... after non-allocatable ones`: the new section stands behind
+  the debug sections), and UPX refuses a rewritten position-independent program
+  (`bad PT_LOAD`); it packs a rewritten program with a fixed address or a static one, and that
+  runs. Use these tools before the rewrite.
 - Data that was appended to a program file is kept. An AppImage, a self-extracting archive, an
   installer and a script packed with its interpreter are a program with data behind it that no
   header describes, and the program finds that data from the end of its file, behind the end of
