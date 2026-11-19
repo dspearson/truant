@@ -556,6 +556,14 @@ impl PeContext {
         let entry_rva = opt_header.standard_fields.address_of_entry_point;
         let entry_point = image_base.saturating_add(entry_rva as u64);
 
+        if pe
+            .exports
+            .iter()
+            .any(|export| export.name == Some(crate::elf_targets::DOTNET_ENTRY))
+        {
+            anyhow::bail!(crate::elf_targets::dotnet_runtime_refusal("a PE file"));
+        }
+
         // Export symbols as function addresses
         let mut func_symbols = Vec::new();
         for export in &pe.exports {

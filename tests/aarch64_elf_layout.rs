@@ -106,3 +106,29 @@ fn a_large_bss_within_reach_is_no_obstacle() {
         "the new segment lies behind the .bss: {segments:x?}"
     );
 }
+
+/// The runtime of .NET copies parts of its code to other places when it starts, and a
+/// copy with a branch to a trampoline in it leads nowhere (`dotnet_runtime_e2e` tells the
+/// story and runs the runtime for x86-64, where those parts are recognised). For AArch64
+/// they are not, and the file is refused, by the entry point that tells what it is.
+#[test]
+fn the_runtime_of_dotnet_is_refused_with_the_reason() {
+    let text = words(&[0x5280_0000, RET]);
+    let runtime = build_elf(
+        &text,
+        TEXT_VA,
+        &[Sym::func("coreclr_initialize", TEXT_VA, 8)],
+    );
+    let message = rewrite_error(&runtime, |_| {});
+    assert!(
+        message.contains("runtime of .NET") && message.contains("x86-64 only"),
+        "{message}"
+    );
+    // A file that only has a name like it is rewritten.
+    let other = build_elf(
+        &text,
+        TEXT_VA,
+        &[Sym::func("coreclr_initialize_later", TEXT_VA, 8)],
+    );
+    rewrite_bytes(&other, |_| {}).expect("a file with another name");
+}

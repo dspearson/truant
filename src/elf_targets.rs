@@ -565,6 +565,33 @@ fn function_ranges(elf: &Elf, unwind: &UnwindInfo, text: (u64, u64)) -> Vec<(u64
         .collect()
 }
 
+/// The function a host calls to start the runtime of .NET.
+pub const DOTNET_ENTRY: &str = "coreclr_initialize";
+
+/// True if the file is the runtime of .NET: `libcoreclr.so` by the name it gives itself, or
+/// a file that defines the entry point of that runtime (a host with the runtime linked in).
+pub fn is_dotnet_runtime(elf: &Elf) -> bool {
+    let defines = |syms: &goblin::elf::Symtab, names: &goblin::strtab::Strtab| {
+        syms.iter()
+            .any(|s| s.st_shndx != 0 && names.get_at(s.st_name) == Some(DOTNET_ENTRY))
+    };
+    elf.soname == Some("libcoreclr.so")
+        || defines(&elf.dynsyms, &elf.dynstrtab)
+        || defines(&elf.syms, &elf.strtab)
+}
+
+/// Why the runtime of .NET is not rewritten where its templates are not recognised.
+pub fn dotnet_runtime_refusal(what: &str) -> String {
+    format!(
+        "this is the runtime of .NET ({what}). It copies parts of its code to other places \
+         when it starts (the write barriers of its garbage collector, the stubs through \
+         which methods are called), and a copy with a patch in it leads nowhere. Those \
+         parts are recognised and left alone in an ELF file for x86-64 only: a runtime \
+         rewritten from this file would not start. The native libraries that a .NET \
+         program calls can be rewritten"
+    )
+}
+
 /// The address ranges of the text `[text_va, text_end)` that an ELF file names as
 /// functions: through its function symbols, and through its unwind tables. In no
 /// particular order, and they may overlap. Empty when `data` is no ELF file.

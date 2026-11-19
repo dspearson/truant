@@ -517,6 +517,31 @@ fn a_file_that_does_not_run_in_a_process_is_refused_with_what_it_is() {
     }
 }
 
+/// The runtime of .NET copies parts of its code to other places when it starts, and a
+/// rewritten one does not start (`dotnet_runtime_e2e` tells the story). The parts are
+/// recognised in an ELF file for x86-64 only; here the file is refused, by the entry
+/// point that tells what it is.
+#[test]
+fn the_runtime_of_dotnet_is_refused_with_the_reason() {
+    for (name, b) in [
+        ("x86_64 dylib", MachoBuilder::dylib_x86_64()),
+        ("arm64 dylib", MachoBuilder::dylib_arm64()),
+    ] {
+        let va = b.text_va();
+        let built = b.symbol("_coreclr_initialize", va).build();
+        let message = rewrite_bytes(&built.bytes).expect_err("the runtime of .NET");
+        assert!(
+            message.contains("runtime of .NET") && message.contains("would not start"),
+            "{name}: {message}"
+        );
+    }
+    // A library that only has a name like it is rewritten.
+    let b = MachoBuilder::dylib_x86_64();
+    let va = b.text_va();
+    let built = b.symbol("_coreclr_initialize_later", va).build();
+    rewrite_bytes(&built.bytes).expect("a library with another name");
+}
+
 #[test]
 fn an_unknown_load_command_does_not_cut_the_command_list_short() {
     // The commands the rewrite may drop: the signature always, the others to make room.

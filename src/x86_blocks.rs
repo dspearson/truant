@@ -293,6 +293,56 @@ pub fn read_as_data(
     read
 }
 
+/// The functions among `functions` (address ranges, in any order) that the runtime of .NET
+/// copies out of its text, as `[start, end)` ranges: the templates of its write barriers
+/// and of the stubs through which methods are called.
+///
+/// A write barrier is made for the heap as it is when the program starts: the runtime
+/// copies one of several templates to where the barrier is called and writes the bounds
+/// of the heap into the copy, over 64-bit placeholders (`movabs $0xf0f0f0f0f0f0f0f0, %rax`)
+/// which it expects to find there. A stub is a few instructions that take what they need
+/// from a page of data at a fixed distance behind the page they are copied to; in the
+/// text that distance leads into other code. A template with a patch in it is copied with
+/// the patch, which leads nowhere from the copy, and a placeholder under a patch is gone.
+pub fn dotnet_templates(
+    instructions: &[Instruction],
+    functions: &[(u64, u64)],
+    text: &TextRegion,
+) -> Vec<(u64, u64)> {
+    /// What the runtime writes real values over: one byte, eight times.
+    const PLACEHOLDERS: [u64; 2] = [0xF0F0_F0F0_F0F0_F0F0, 0xCDCD_CDCD_CDCD_CDCD];
+    /// A template is a few instructions. The function of the runtime that checks the
+    /// placeholders has them as operands too, and is no template.
+    const LONGEST_TEMPLATE: u64 = 512;
+    let is_placeholder = |i: &Instruction| {
+        (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Immediate64)
+            && PLACEHOLDERS.contains(&i.immediate64())
+    };
+    let reads_the_text = |i: &Instruction| {
+        i.is_ip_rel_memory_operand()
+            && i.mnemonic() != Mnemonic::Lea
+            && text.va <= i.ip_rel_memory_address()
+            && i.ip_rel_memory_address() < text.end()
+    };
+    let marked: Vec<u64> = instructions
+        .iter()
+        .filter(|i| is_placeholder(i) || reads_the_text(i))
+        .map(|i| i.ip())
+        .collect();
+    let mut templates: Vec<(u64, u64)> = functions
+        .iter()
+        .copied()
+        .filter(|&(start, end)| {
+            let first = marked.partition_point(|&ip| ip < start);
+            end.saturating_sub(start) <= LONGEST_TEMPLATE
+                && marked.get(first).is_some_and(|&ip| ip < end)
+        })
+        .collect();
+    templates.sort_unstable();
+    templates.dedup();
+    templates
+}
+
 /// Decode `code` (mapped at `text_va`) and collect leaders.
 ///
 /// `seeds` are addresses known to be entered from elsewhere. Those inside the text
@@ -1426,6 +1476,80 @@ mod tests {
         ] {
             assert!(read(&code, &[]).is_empty(), "{what}");
         }
+    }
+
+    #[test]
+    fn the_templates_of_the_dotnet_runtime_are_known_by_what_is_in_them() {
+        const VA: u64 = 0x40_1000;
+        // A write barrier as it is in libcoreclr.so (shortened): the bounds of the heap
+        // are placeholders, aligned with NOPs so that they can be written in one piece.
+        //   mov %rsi, (%rdi); nopl (%rax); movabs $0xf0f0f0f0f0f0f0f0, %rax; cmp %rax, %rsi;
+        //   jb +1; nop; ret; ret
+        let barrier: &[u8] = &[
+            0x48, 0x89, 0x37, 0x0F, 0x1F, 0x00, 0x48, 0xB8, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0,
+            0xF0, 0xF0, 0x48, 0x39, 0xC6, 0x72, 0x02, 0x90, 0xC3, 0xC3,
+        ];
+        // movabs $0xcdcdcdcdcdcdcdcd, %r10; movabs $0xcdcdcdcdcdcdcdcd, %r11; jmp *%rax
+        let filled_in: &[u8] = &[
+            0x49, 0xBA, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0x49, 0xBB, 0xCD, 0xCD,
+            0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0x48, 0xFF, 0xE0, 0xCC,
+        ];
+        // A stub: mov 0x80(%rip), %r10; jmp *0x82(%rip). What it reads lies in the text
+        // here, as it does in the library, where it is other code a page further on.
+        let stub: &[u8] = &[
+            0x4C, 0x8B, 0x15, 0x80, 0x00, 0x00, 0x00, 0xFF, 0x25, 0x82, 0x00, 0x00, 0x00, 0xCC,
+            0xCC, 0xCC,
+        ];
+        // An ordinary function: mov %rdi, %rax; add %rsi, %rax; ret, padded to sixteen.
+        let ordinary: &[u8] = &[
+            0x48, 0x89, 0xF8, 0x48, 0x01, 0xF0, 0xC3, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00,
+            0x66, 0x90,
+        ];
+        // A long function that has the placeholder as an operand because it looks for it:
+        // movabs $0xf0f0f0f0f0f0f0f0, %rax, then 600 bytes of other instructions.
+        let checker: Vec<u8> =
+            [&barrier[6..16], &ordinary[..6].repeat(100)[..], &[0xC3][..]].concat();
+
+        let parts: [&[u8]; 6] = [
+            barrier,
+            filled_in,
+            stub,
+            ordinary,
+            &checker,
+            &ordinary.repeat(8),
+        ];
+        let code = parts.concat();
+        let mut functions = Vec::new();
+        let mut at = VA;
+        for part in parts {
+            functions.push((at, at + part.len() as u64));
+            at += part.len() as u64;
+        }
+        let text = TextRegion {
+            va: VA,
+            file_offset: 0,
+            size: code.len(),
+        };
+        let instructions = sweep(&code, VA, 64, &no_seeds()).instructions;
+        assert_eq!(
+            dotnet_templates(&instructions, &functions, &text),
+            functions[..3]
+        );
+        // Whatever order the functions are named in, and however often.
+        let mut shuffled = functions.clone();
+        shuffled.reverse();
+        shuffled.push(functions[1]);
+        assert_eq!(
+            dotnet_templates(&instructions, &shuffled, &text),
+            functions[..3]
+        );
+        // The stub reads the text; what it reads is not kept for it.
+        assert_eq!(
+            read_as_data(&instructions, &text, &functions[..3]),
+            [],
+            "what a template reads lies behind its copy"
+        );
+        assert_eq!(read_as_data(&instructions, &text, &[]).len(), 2);
     }
 
     #[test]

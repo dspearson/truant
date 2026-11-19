@@ -185,6 +185,13 @@ impl ElfContext {
         }
 
         check_operating_system(&elf)?;
+        if elf.header.e_machine != goblin::elf::header::EM_X86_64
+            && crate::elf_targets::is_dotnet_runtime(&elf)
+        {
+            anyhow::bail!(crate::elf_targets::dotnet_runtime_refusal(
+                "an ELF file for another machine than x86-64"
+            ));
+        }
         check_segment_extents(&elf)?;
         check_single_entries(&elf)?;
         check_sections_match_segments(&elf)?;

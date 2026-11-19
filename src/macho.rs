@@ -664,6 +664,15 @@ impl MachOContext {
                  runs in a process"
             );
         }
+        // The runtime of .NET is known by the entry point it defines (the name is in the
+        // string table of its symbols).
+        let entry = format!("\0_{}\0", crate::elf_targets::DOTNET_ENTRY);
+        if data
+            .windows(entry.len())
+            .any(|window| window == entry.as_bytes())
+        {
+            bail!(crate::elf_targets::dotnet_runtime_refusal("a Mach-O file"));
+        }
         let is_dylib = filetype == MH_DYLIB || filetype == MH_BUNDLE;
 
         // The load commands lie between the header and `lc_area_end`, inside the file.

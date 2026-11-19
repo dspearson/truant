@@ -494,7 +494,30 @@ Things to know:
   and of Thunderbird (3 each) and the ten tools of Valgrind (1 each). Not everything that is
   read is a constant: in Valgrind and in libx265 an instruction that is never run reads the
   first bytes of a function, and that function start gets no patch now. The reads of the
-  .NET runtime are of another kind and it does not start after a rewrite: see the limits.
+  .NET runtime are those of its stub templates, which are dealt with on their own (next).
+- The runtime of .NET can be rewritten (`libcoreclr.so`, ELF for x86-64). It keeps
+  templates of code in its text and copies them to other places when it starts: the write
+  barriers of the garbage collector, into which it writes the bounds of the heap over
+  64-bit placeholders that it expects to find in the copy, and the stubs through which
+  methods are called, a few instructions that take what they need from a page of data at a
+  fixed distance. A template with a patch in it is copied with the patch, which leads
+  nowhere from the copy, and a placeholder under a patch is gone: every program stopped at
+  start-up with a failed assertion (`0xf0f0f0f0f0f0f0f0 ==
+  *(UINT64*)m_pRegionToGenTableImmediate`). And like the Go runtime it knows some of its
+  code by address: a write barrier that is handed a null reference stores through it, and
+  the fault becomes a `NullReferenceException` only if it happened inside the helper; an
+  instruction of the helper that ran in a trampoline was not inside it, and the program
+  died of the fault. In a file that is the runtime (it calls itself `libcoreclr.so`, or
+  defines `coreclr_initialize`), the functions that hold a placeholder or read the text at
+  a distance are left as they are (15 in the runtime this was tried with), no instruction
+  that can fault is moved (which costs 7% of the blocks there), and a hook into a template
+  is refused. Tried with .NET 10.0.15: with `libcoreclr.so`, the compiler `libclrjit.so`
+  and the native parts of the class library rewritten, a test program gives the output it
+  gave before (objects, interface calls, exceptions, threads, tasks, a collection, and null
+  references found in six ways), and the .NET SDK builds a project on that
+  runtime. Other versions were not tried. The runtime for AArch64, and the one in a PE or
+  Mach-O file (`coreclr.dll`, `libcoreclr.dylib`), is refused with the reason: its templates
+  are not recognised there, and a rewritten one would not start.
 - Tracing probes (SDT, USDT) stay usable. A probe is a NOP in the code and a note in
   `.note.stapsdt` that says where it is; `perf`, bpftrace and SystemTap put a breakpoint over
   the NOP while the program is traced. No coverage patch reaches over a probe: on x86-64 a
@@ -694,14 +717,12 @@ What is known not to work, or has not been run where it would have to run:
   libz, liblzma and libbz2 ran underneath their programs; AFL++ accepted the output and saw
   stable coverage. Not run: kernels with 16 or 64 KiB pages, a processor with GCS, and the AFL++
   campaign that looks for a planted crash.
-- **The runtime of .NET does not start after a rewrite.** `libcoreclr.so` keeps templates
-  of code in its text (the write barriers of the garbage collector, the stubs through which
-  methods are called), copies them to other places when it starts, and looks for placeholder
-  constants in the copies. A copy of a template with a patch in it leads nowhere, and where
-  the patch lies over a placeholder the runtime stops with a failed assertion
-  (`0xf0f0f0f0f0f0f0f0 == *(UINT64*)m_pRegionToGenTableImmediate`). The templates are not
-  recognised. The native libraries that a .NET program calls can be rewritten; the runtime
-  itself cannot.
+- **The runtime of .NET is rewritten for x86-64 Linux only, and was tried with one
+  version** (10.0.15). It copies templates of code out of its text when it starts (see
+  [Coverage instrumentation](#coverage-instrumentation)); they are recognised in an ELF file
+  for x86-64. For AArch64, and as a PE or Mach-O file, the runtime is refused. The native
+  libraries that a .NET program calls can be rewritten everywhere. A program compiled ahead
+  of time (Native AOT) has no such runtime in a file of its own and was not tried.
 - **A backtrace that starts in the added code of an ELF file ends there.** The trampolines
   have no unwind information. A crash at an instruction that was displaced into one (one of
   the first instructions of a block) happens at an address in the added segment, and what
@@ -900,6 +921,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `text_relocations_e2e` | A library and a position-independent program whose code holds addresses that the loader fills in (`DT_TEXTREL`) work after the rewrite; a hook over such an instruction is refused |
 | `trampoline_table_e2e` | A program that maps a page of trampolines from its own file at other addresses, as libffi does for its closures, and calls through every one of them: the same result after the rewrite, with symbols and stripped, and the table is the bytes it was; a hook that would reach into the table is refused |
 | `constants_in_code_e2e` | A function that reads a constant out of one of its own instructions, as the builtins of V8 do, and one with a constant behind its `ret`: the same results after the rewrite, natively and as a Windows program under Wine; a hook over such a constant is refused |
+| `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused |
 | `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |

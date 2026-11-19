@@ -87,8 +87,10 @@ pub struct CodeFacts {
     /// The places in the text that the loader writes to (see
     /// [`elf_targets::relocated_by_the_loader`]), as `[start, end)`.
     pub relocated: Vec<(u64, u64)>,
-    /// The pages of the text that are a table of trampolines which the program maps again
-    /// at other addresses (see [`x86_blocks::trampoline_pages`]), as `[start, end)`.
+    /// The code that the program maps again or copies to other addresses when it runs, as
+    /// `[start, end)`: the pages of a table of trampolines (see
+    /// [`x86_blocks::trampoline_pages`]) and the templates of the .NET runtime (see
+    /// [`x86_blocks::dotnet_templates`]).
     pub replicated: Vec<(u64, u64)>,
     /// The bytes of the text that its own code reads as data (see
     /// [`x86_blocks::read_as_data`]), as `[start, end)` in ascending order.
@@ -324,10 +326,27 @@ pub fn find_basic_blocks(
     }
     // A table of trampolines that the program maps again at other addresses has to work
     // wherever it lies: see `replicated`.
-    let replicated = x86_blocks::trampoline_pages(code, region.va, &swept.instructions);
+    let mut replicated = x86_blocks::trampoline_pages(code, region.va, &swept.instructions);
     excluded.extend(replicated.iter().copied());
     report_trampoline_pages(&replicated);
-    // And what the code reads as data out of its own text stays what it is.
+    // The runtime of .NET copies templates out of its text: they stay as they are too.
+    let templates = if elf_targets::is_dotnet_runtime(&elf) {
+        x86_blocks::dotnet_templates(&swept.instructions, &hints.function_ranges, &region)
+    } else {
+        Vec::new()
+    };
+    excluded.extend(templates.iter().copied());
+    replicated.extend(templates.iter().copied());
+    if !templates.is_empty() {
+        tracing::info!(
+            "this is the runtime of .NET: {} function(s) that it copies to other places \
+             when it starts (the templates of its write barriers and stubs) are left as \
+             they are",
+            templates.len()
+        );
+    }
+    // And what the code reads as data out of its own text stays what it is. (What a
+    // trampoline or a template reads is behind its copy, not behind itself in the text.)
     let read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &replicated);
     excluded.extend(read_as_data.iter().copied());
     report_read_as_data(&read_as_data);
@@ -344,8 +363,12 @@ pub fn find_basic_blocks(
     let keep = |va: u64| allowed.as_ref().is_none_or(|ranges| ranges.contains(va));
 
     // The Go runtime turns a fault on a nil pointer into a panic the program can recover
-    // from, and for that it looks up the address of the faulting instruction.
-    let faults_in_place = crate::detect::is_go_program(data);
+    // from, and for that it looks up the address of the faulting instruction. The runtime
+    // of .NET does the same for a fault in one of its own helpers (a write barrier that is
+    // handed a null reference stores through it, and the runtime makes a
+    // `NullReferenceException` of the fault when it happened inside the helper).
+    let faults_in_place =
+        crate::detect::is_go_program(data) || elf_targets::is_dotnet_runtime(&elf);
 
     let mut result = x86_blocks::emit_blocks(
         &x86_blocks::EmitInput {

@@ -203,6 +203,39 @@ fn programs_for_firmware_are_refused_with_the_reason() {
     }
 }
 
+/// The runtime of .NET copies parts of its code to other places when it starts, and a
+/// rewritten one does not start (`dotnet_runtime_e2e` tells the story). The parts are
+/// recognised in an ELF file for x86-64 only; `coreclr.dll` is refused, by the entry point
+/// it exports.
+#[test]
+fn the_runtime_of_dotnet_is_refused_with_the_reason() {
+    if !common::mingw_available() {
+        eprintln!("SKIP: MinGW is not installed");
+        return;
+    }
+    let td = common::test_dir();
+    for (name, export, refused) in [
+        ("coreclr", "coreclr_initialize", true),
+        ("other", "coreclr_initialize_later", false),
+    ] {
+        let source = format!("__declspec(dllexport) int {export}(void) {{ return 0; }}\n");
+        let dll = common::compile_pe_dll(td.path(), name, &source).expect("MinGW compile failed");
+        let config = common::coverage_config(&dll, &td.path().join(format!("{name}_cov.dll")));
+        match (rewrite(&config), refused) {
+            (Err(e), true) => {
+                let msg = format!("{e:#}");
+                assert!(
+                    msg.contains("runtime of .NET") && msg.contains("would not start"),
+                    "unhelpful error: {msg}"
+                );
+            }
+            (Ok(_), false) => {}
+            (Ok(_), true) => panic!("{name}.dll was rewritten"),
+            (Err(e), false) => panic!("{name}.dll: {e:#}"),
+        }
+    }
+}
+
 /// A native image (a driver) is rewritten, with a warning: under Wine it runs in an
 /// ordinary process.
 #[test]
