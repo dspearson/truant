@@ -234,3 +234,65 @@ fn pe32_coverage_rewrite_behaves_like_the_original_under_wine() {
     assert_eq!(want.stdout, got.stdout);
     assert!(String::from_utf8_lossy(&want.stdout).contains("total="));
 }
+
+/// A .NET program compiled ahead of time says what it is by a name it exports, which a
+/// debugger finds its runtime by, and that runtime knows a fault by its address
+/// (`dotnet_runtime_e2e` tells the story): no instruction that can fault is moved, as in a
+/// Go program.
+#[test]
+fn an_instruction_that_can_fault_stays_where_it_is_in_a_dotnet_program_compiled_ahead() {
+    if !common::mingw_available() {
+        eprintln!("SKIP: MinGW is not installed");
+        return;
+    }
+    let td = common::test_dir();
+    for (told_by, ahead) in [
+        ("DotNetRuntimeDebugHeader", true),
+        // A name that only resembles it says nothing.
+        ("DotNetRuntimeDebugHeaders", false),
+    ] {
+        // `store` is the helper through which a reference is stored: its first
+        // instruction faults when the place is a null reference.
+        let source = format!(
+            r#"
+__declspec(dllexport) int {told_by} = 1;
+long long store(long long *place, long long value);
+__asm__(
+    ".text\n"
+    ".globl store\n"
+    ".def store; .scl 2; .type 32; .endef\n"
+    "store:\n"
+    "    movq %rdx, (%rcx)\n"
+    "    movl $1, %eax\n"
+    "    ret\n"
+    ".section .drectve\n"
+    ".ascii \" -export:store\"\n"
+    ".text\n");
+int main(void) {{ long long cell = 0; return (int)store(&cell, 7) - 1; }}
+"#
+        );
+        let exe = common::compile_pe_with(td.path(), told_by, &source, 64, &["-O1"])
+            .expect("MinGW compile failed");
+        let (ctx, data, result) = find_blocks(&exe);
+        assert_eq!(
+            truant::detect::is_dotnet_compiled_ahead(&data),
+            ahead,
+            "{told_by}"
+        );
+        let pe = goblin::pe::PE::parse(&data).unwrap();
+        let store = pe
+            .exports
+            .iter()
+            .find(|export| export.name == Some("store"))
+            .expect("the program exports store")
+            .rva as u64
+            + ctx.image_base;
+        let patches: BTreeSet<u64> = result.blocks.iter().map(|b| b.va).collect();
+        let (at_the_store, behind_it) = (patches.contains(&store), patches.contains(&(store + 3)));
+        assert_eq!(
+            (at_the_store, behind_it),
+            (!ahead, ahead),
+            "{told_by}: a patch at the store: {at_the_store}, behind it: {behind_it}"
+        );
+    }
+}

@@ -528,3 +528,31 @@ fn an_instruction_whose_operand_the_code_reads_is_not_patched() {
     assert!(block_vas(&result).contains(&t), "{:x?}", block_vas(&result));
     assert!(result.facts.expect("facts").read_as_data.is_empty());
 }
+
+/// A .NET program compiled ahead of time says what it is by a symbol that a debugger finds
+/// its runtime by, and that runtime knows a fault by its address (`dotnet_runtime_e2e` tells
+/// the story): no instruction that can fault is moved, as in a Go program.
+#[test]
+fn an_instruction_that_can_fault_stays_where_it_is_in_a_dotnet_program_compiled_ahead() {
+    // _main: mov %rsi, (%rdi); mov $1, %eax; ret
+    let function = [0x48, 0x89, 0x37, 0xB8, 0x01, 0x00, 0x00, 0x00, RET];
+    let b = exe(&function);
+    let t = b.text_va();
+    let (_, result) = analyse(&b.symbol("_main", t).build());
+    assert_eq!(block_vas(&result), [t]);
+
+    for (told_by, patch) in [
+        ("_DotNetRuntimeDebugHeader", t + 3),
+        // A symbol that only resembles it says nothing.
+        ("_DotNetRuntimeDebugHeaders", t),
+    ] {
+        let built = exe(&function).symbol("_main", t).symbol(told_by, t).build();
+        assert_eq!(
+            truant::detect::is_dotnet_compiled_ahead(&built.bytes),
+            patch != t,
+            "{told_by}"
+        );
+        let (_, result) = analyse(&built);
+        assert_eq!(block_vas(&result), [patch], "{told_by}");
+    }
+}

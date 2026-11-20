@@ -19,7 +19,10 @@
 //!
 //! The first test runs a C# program on a private copy of the installed runtime, before and
 //! after the rewrite of its native libraries. The second does the same with a program that
-//! has the runtime linked into it. Both need the .NET SDK, to compile the program.
+//! has the runtime linked into it, the third with a program that was compiled ahead of
+//! time, whose runtime is another one. They need the .NET SDK, to compile the program. The
+//! last test needs a C compiler only: it is a small program that knows a fault by its
+//! address as those runtimes do.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -327,74 +330,94 @@ fn the_runtime_of_dotnet_runs_programs_after_the_rewrite() {
     );
 }
 
-/// A "single-file" application: the runtime is not a library beside the program but linked
-/// into it (the program is `singlefilehost` with the application appended to it). Such a
-/// file has no name of a library and offers no function to a host. It is known by the data
-/// that a debugger finds a runtime by. It was not recognised at first, and the rewritten
-/// program stopped with the assertion above.
-///
-/// Publishing such a program needs the runtime pack, which the SDK takes from its package
-/// source. The test does not use the network: the pack comes from the package cache of the
-/// user, which is only read, and without it the test is skipped.
-#[test]
-fn a_program_with_the_runtime_linked_into_it_runs_after_the_rewrite() {
-    if installed_runtime().is_none() {
-        eprintln!("SKIP: no .NET runtime of version {TRIED_WITH}x is installed");
-        return;
-    }
-    let cache = std::env::var_os("NUGET_PACKAGES")
+/// The package cache of the user, from which the packs for the two tests below come. It is
+/// only read. Publishing a program that carries its runtime needs packs that the SDK takes
+/// from its package source; the tests do not use the network, and without the packs in the
+/// cache they are skipped.
+fn package_cache() -> Option<PathBuf> {
+    std::env::var_os("NUGET_PACKAGES")
         .map(PathBuf::from)
         .or_else(|| Some(Path::new(&std::env::var_os("HOME")?).join(".nuget/packages")))
-        .filter(|cache| cache.is_dir());
-    let Some(cache) = cache else {
-        eprintln!("SKIP: no package cache to take the runtime pack from");
-        return;
-    };
-    let dir = test_dir();
-    let dir = dir.path();
+        .filter(|cache| cache.is_dir())
+}
 
+/// Publish the test program with `project` as its project file and `options` for
+/// `dotnet publish`, in `dir`: the program, or nothing (and the reason on standard error)
+/// when the SDK cannot do it with what is installed and cached.
+fn publish(dir: &Path, cache: &Path, project: &str, options: &[&str]) -> Option<PathBuf> {
     let app = dir.join("app");
     std::fs::create_dir_all(&app).unwrap();
-    std::fs::write(app.join("app.csproj"), PROJECT).unwrap();
+    std::fs::write(app.join("app.csproj"), project).unwrap();
     std::fs::write(app.join("Program.cs"), PROGRAM).unwrap();
     // A package source with nothing in it: what is not in the cache is not to be had.
     let no_source = dir.join("no-source");
     std::fs::create_dir_all(&no_source).unwrap();
     let published = dotnet(Path::new("dotnet"), dir)
-        .env("NUGET_FALLBACK_PACKAGES", &cache)
+        .env("NUGET_FALLBACK_PACKAGES", cache)
         .current_dir(&app)
         .args(["publish", "-c", "Release", "-r", "linux-x64"])
-        .args(["--self-contained", "-p:PublishSingleFile=true"])
-        .args([
-            "-p:EnableSingleFileAnalyzer=false",
-            "--disable-build-servers",
-        ])
-        .args([
-            "-nodeReuse:false",
-            "-p:UseSharedCompilation=false",
-            "--source",
-        ])
+        .args(options)
+        .args(["--disable-build-servers", "-nodeReuse:false"])
+        .args(["-p:UseSharedCompilation=false", "--source"])
         .arg(&no_source)
         .arg("-o")
         .arg(dir.join("published"))
         .output();
     let program = dir.join("published/app");
     match published {
-        Ok(published) if published.status.success() && program.exists() => {}
+        Ok(published) if published.status.success() && program.exists() => Some(program),
         Ok(published) => {
             eprintln!(
-                "SKIP: the .NET SDK did not publish the test program (is the runtime pack in \
-                 {}?):\n{}",
+                "SKIP: the .NET SDK did not publish the test program (are the packs it needs \
+                 in {}?):\n{}",
                 cache.display(),
                 String::from_utf8_lossy(&published.stdout)
             );
-            return;
+            None
         }
         Err(e) => {
             eprintln!("SKIP: no .NET SDK: {e}");
-            return;
+            None
         }
     }
+}
+
+/// Run a published program: how it ended and what it printed.
+fn run_published(program: &Path, dir: &Path) -> (Option<i32>, String) {
+    let out = dotnet(program, dir)
+        .output()
+        .expect("the published program");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+/// A "single-file" application: the runtime is not a library beside the program but linked
+/// into it (the program is `singlefilehost` with the application appended to it). Such a
+/// file has no name of a library and offers no function to a host. It is known by the data
+/// that a debugger finds a runtime by. It was not recognised at first, and the rewritten
+/// program stopped with the assertion above.
+#[test]
+fn a_program_with_the_runtime_linked_into_it_runs_after_the_rewrite() {
+    if installed_runtime().is_none() {
+        eprintln!("SKIP: no .NET runtime of version {TRIED_WITH}x is installed");
+        return;
+    }
+    let Some(cache) = package_cache() else {
+        eprintln!("SKIP: no package cache to take the runtime pack from");
+        return;
+    };
+    let dir = test_dir();
+    let dir = dir.path();
+    let options = [
+        "--self-contained",
+        "-p:PublishSingleFile=true",
+        "-p:EnableSingleFileAnalyzer=false",
+    ];
+    let Some(program) = publish(dir, &cache, PROJECT, &options) else {
+        return;
+    };
     // The program is the runtime, and nothing in it says so but the data it offers.
     let bytes = std::fs::read(&program).unwrap();
     let elf = goblin::elf::Elf::parse(&bytes).unwrap();
@@ -409,17 +432,8 @@ fn a_program_with_the_runtime_linked_into_it_runs_after_the_rewrite() {
         "the program does not offer g_dacTable"
     );
 
-    let run = |program: &Path| {
-        let out = dotnet(program, dir)
-            .output()
-            .expect("the published program");
-        (
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-        )
-    };
     assert_eq!(
-        run(&program),
+        run_published(&program, dir),
         (Some(0), EXPECTED.to_string()),
         "the original"
     );
@@ -432,8 +446,213 @@ fn a_program_with_the_runtime_linked_into_it_runs_after_the_rewrite() {
         result.blocks_instrumented
     );
     assert_eq!(
-        run(&rewritten),
+        run_published(&rewritten, dir),
         (Some(0), EXPECTED.to_string()),
         "the rewritten program"
     );
+}
+
+/// The newest version of the ahead-of-time compiler of which the cache has all four packs.
+fn cached_ahead_of_time_compiler(cache: &Path) -> Option<String> {
+    const PACKS: [&str; 4] = [
+        "microsoft.dotnet.ilcompiler",
+        "runtime.linux-x64.microsoft.dotnet.ilcompiler",
+        "microsoft.net.illink.tasks",
+        "microsoft.netcore.app.runtime.nativeaot.linux-x64",
+    ];
+    let numbers = |version: &str| -> Vec<u32> {
+        version
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
+    };
+    std::fs::read_dir(cache.join(PACKS[0]))
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|version| {
+            version.starts_with(TRIED_WITH)
+                && PACKS
+                    .iter()
+                    .all(|pack| cache.join(pack).join(version).is_dir())
+        })
+        .max_by_key(|version| numbers(version))
+}
+
+/// A program compiled ahead of time ("Native AOT") is machine code with a small runtime
+/// linked in, and that runtime knows a fault by its address as well. A reference is stored
+/// through a helper, and a store through a null reference faults inside the helper: the
+/// runtime throws a `NullReferenceException` when the address of the fault is one of the
+/// places it knows in its helpers. With the store displaced into a trampoline it was not,
+/// and the program died of a segmentation fault where the original caught the exception.
+///
+/// The code that was compiled from the program lies in a section of its own
+/// (`__managedcode`) and is not instrumented; what a rewrite instruments of such a program
+/// is its runtime.
+#[test]
+fn a_program_compiled_ahead_of_time_still_throws_for_a_null_reference() {
+    if installed_runtime().is_none() {
+        eprintln!("SKIP: no .NET runtime of version {TRIED_WITH}x is installed");
+        return;
+    }
+    let Some((cache, version)) = package_cache().and_then(|cache| {
+        let version = cached_ahead_of_time_compiler(&cache)?;
+        Some((cache, version))
+    }) else {
+        eprintln!("SKIP: the packs of the ahead-of-time compiler are not in the package cache");
+        return;
+    };
+    let dir = test_dir();
+    let dir = dir.path();
+    // The compiler of the version that is in the cache, not the one the SDK would fetch.
+    let project = PROJECT.replace(
+        "  </PropertyGroup>\n",
+        &format!(
+            "    <PublishAot>true</PublishAot>\n  </PropertyGroup>\n  <ItemGroup>\n    \
+             <KnownILCompilerPack Update=\"Microsoft.DotNet.ILCompiler\" \
+             ILCompilerPackVersion=\"{version}\" />\n    \
+             <KnownILLinkPack Update=\"Microsoft.NET.ILLink.Tasks\" \
+             ILLinkPackVersion=\"{version}\" />\n    \
+             <KnownRuntimePack Update=\"Microsoft.NETCore.App\" \
+             LatestRuntimeFrameworkVersion=\"{version}\" />\n    \
+             <KnownFrameworkReference Update=\"Microsoft.NETCore.App\" \
+             LatestRuntimeFrameworkVersion=\"{version}\" />\n  </ItemGroup>\n"
+        ),
+    );
+    assert_ne!(project, PROJECT);
+    let Some(program) = publish(dir, &cache, &project, &[]) else {
+        return;
+    };
+    assert!(
+        truant::detect::is_dotnet_compiled_ahead(&std::fs::read(&program).unwrap()),
+        "the program is not known as one compiled ahead of time"
+    );
+
+    assert_eq!(
+        run_published(&program, dir),
+        (Some(0), EXPECTED.to_string()),
+        "the original"
+    );
+    let rewritten = dir.join("rewritten");
+    truant::rewrite(&coverage_config(&program, &rewritten)).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(
+        run_published(&rewritten, dir),
+        (Some(0), EXPECTED.to_string()),
+        "the rewritten program"
+    );
+}
+
+/// What the test above shows with the real thing, without it: a program that knows a fault
+/// by its address. `store` is the helper through which a reference is stored; a store
+/// through a null reference faults at its first instruction, and the handler of the fault
+/// takes it for a null reference only at that address. The program says what a program
+/// compiled ahead of time from .NET code says of itself, and so no instruction of it that
+/// can fault is moved.
+const KNOWS_ITS_FAULT: &str = r#"
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdio.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+/* What a debugger finds the runtime of such a program by. */
+__attribute__((visibility("default"), used))
+const void *DotNetRuntimeDebugHeader = &DotNetRuntimeDebugHeader;
+
+long store(long *place, long value);
+extern const char store_fault[];
+__asm__(
+    ".text\n"
+    ".globl store, store_fault\n"
+    ".type store, @function\n"
+    "store:\n"
+    "store_fault:\n"
+    "    movq %rsi, (%rdi)\n"
+    "    movl $1, %eax\n"
+    "    ret\n"
+    ".size store, . - store\n");
+
+static void on_fault(int sig, siginfo_t *info, void *context)
+{
+    ucontext_t *uc = context;
+    (void)sig;
+    (void)info;
+    if ((const char *)uc->uc_mcontext.gregs[REG_RIP] != store_fault) {
+        static const char message[] = "a fault at an address that the runtime does not know\n";
+        if (write(2, message, sizeof message - 1)) {}
+        _exit(3);
+    }
+    /* A null reference: the helper returns to its caller and says so. */
+    long *sp = (long *)uc->uc_mcontext.gregs[REG_RSP];
+    uc->uc_mcontext.gregs[REG_RIP] = sp[0];
+    uc->uc_mcontext.gregs[REG_RSP] = (long)(sp + 1);
+    uc->uc_mcontext.gregs[REG_RAX] = 0;
+}
+
+int main(void)
+{
+    struct sigaction sa = {0};
+    sa.sa_sigaction = on_fault;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, 0);
+    long cell = 0;
+    long stored = store(&cell, 7);
+    long through_null = store(0, 7);
+    printf("stored %ld (the cell holds %ld), through a null reference %ld\n",
+           stored, cell, through_null);
+    return 0;
+}
+"#;
+
+#[test]
+fn a_runtime_that_knows_a_fault_by_its_address_still_finds_it() {
+    if !require_tools(&["gcc", "nm"]) {
+        return;
+    }
+    let dir = test_dir();
+    // `-rdynamic`: the program offers its symbols, as the real one offers this one.
+    for (name, flags) in [
+        ("fixed", &["-rdynamic", "-no-pie"][..]),
+        ("pie", &["-rdynamic", "-fPIE", "-pie"][..]),
+    ] {
+        let original = compile_bin_flags(dir.path(), name, KNOWS_ITS_FAULT, flags);
+        assert!(
+            truant::detect::is_dotnet_compiled_ahead(&std::fs::read(&original).unwrap()),
+            "{name}: the program does not say what it is"
+        );
+        let want = run_capture(&original, &[]);
+        assert_eq!(
+            String::from_utf8_lossy(&want.stdout),
+            "stored 1 (the cell holds 7), through a null reference 0\n",
+            "{name}: {}",
+            want.describe()
+        );
+        let rewritten = dir.path().join(format!("{name}_rewritten"));
+        rewrite_coverage(&original, &rewritten);
+        assert_same_behaviour(&original, &rewritten, &[]);
+
+        // The store is where it was, and the instruction behind it has the patch.
+        let before = std::fs::read(&original).unwrap();
+        let after = std::fs::read(&rewritten).unwrap();
+        let elf = goblin::elf::Elf::parse(&before).unwrap();
+        let store = find_symbol_va(&original, "store").expect("the symbol store");
+        let offset = elf
+            .program_headers
+            .iter()
+            .find(|ph| {
+                ph.p_type == goblin::elf::program_header::PT_LOAD
+                    && (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&store)
+            })
+            .map(|ph| (store - ph.p_vaddr + ph.p_offset) as usize)
+            .expect("store is in a segment");
+        assert_eq!(
+            before[offset..offset + 3],
+            after[offset..offset + 3],
+            "{name}: the store was moved"
+        );
+        assert_ne!(
+            before[offset + 3..offset + 8],
+            after[offset + 3..offset + 8],
+            "{name}: the instruction behind the store has no patch"
+        );
+    }
 }

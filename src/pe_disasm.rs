@@ -475,8 +475,9 @@ pub fn find_basic_blocks_pe(
     let is_excluded = |va: u64| excluded_lookup.contains(va);
 
     // The Go runtime turns a fault on a nil pointer into a panic the program can recover
-    // from, and for that it looks up the address of the faulting instruction.
-    let faults_in_place = crate::detect::is_go_program(data);
+    // from, and for that it looks up the address of the faulting instruction. So does the
+    // runtime of a .NET program compiled ahead of time, for a fault in one of its helpers.
+    let faults_in_place = crate::detect::knows_faults_by_address(data);
 
     let mut result = x86_blocks::emit_blocks(
         &EmitInput {

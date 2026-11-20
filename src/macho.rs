@@ -706,7 +706,7 @@ impl MachOContext {
         let mut symtab_offset: u32 = 0;
         let mut symtab_nsyms: u32 = 0;
         let mut strtab_offset: u32 = 0;
-        let mut strtab_size: u32 = 0;
+        let mut _strtab_size: u32 = 0;
 
         let mut chained_fixups_lc_offset: Option<u64> = None;
         let mut chained_fixups_dataoff: u32 = 0;
@@ -1013,7 +1013,7 @@ impl MachOContext {
                                 .try_into()
                                 .expect("slice is 4 bytes"),
                         );
-                        strtab_size = u32::from_le_bytes(
+                        _strtab_size = u32::from_le_bytes(
                             data[offset + 20..offset + 24]
                                 .try_into()
                                 .expect("slice is 4 bytes"),
@@ -1023,10 +1023,10 @@ impl MachOContext {
                         // count the file cannot hold would otherwise keep every walk of the
                         // table (ours and goblin's) busy for billions of failed reads.
                         let symbols_end = u64::from(symtab_offset) + u64::from(symtab_nsyms) * 16;
-                        let strings_end = u64::from(strtab_offset) + u64::from(strtab_size);
+                        let strings_end = u64::from(strtab_offset) + u64::from(_strtab_size);
                         if symbols_end.max(strings_end) > data.len() as u64 {
                             bail!(
-                                "LC_SYMTAB: {symtab_nsyms} symbols at {symtab_offset} and {strtab_size} bytes of strings at {strtab_offset} do not fit in the file ({} bytes)",
+                                "LC_SYMTAB: {symtab_nsyms} symbols at {symtab_offset} and {_strtab_size} bytes of strings at {strtab_offset} do not fit in the file ({} bytes)",
                                 data.len()
                             );
                         }
@@ -1184,13 +1184,9 @@ impl MachOContext {
                 parse_nlist_func_symbols(data, symtab_offset, symtab_nsyms, strtab_offset, &text);
         }
 
-        // The runtime of .NET is known by the names of what it defines: they are in the
-        // string table of its symbols, each with the underscore that a C name has here.
-        let strings = (strtab_offset as usize)
-            .checked_add(strtab_size as usize)
-            .and_then(|end| data.get(strtab_offset as usize..end))
-            .unwrap_or(&[]);
-        if strings.split(|&byte| byte == 0).any(|name| {
+        // The runtime of .NET is known by the names of what it defines, each with the
+        // underscore that a C name has here.
+        if symbol_names(data).any(|name| {
             name.strip_prefix(b"_")
                 .and_then(|name| std::str::from_utf8(name).ok())
                 .is_some_and(crate::elf_targets::is_dotnet_runtime_symbol)
@@ -1260,6 +1256,43 @@ impl MachOContext {
             libsystem_ordinal,
         })
     }
+}
+
+/// The names in the string table of the symbols (`LC_SYMTAB`) of a 64-bit Mach-O file, as
+/// they stand there: a C name has an underscore in front. Nothing when the file has no
+/// such table, or when its header or the table does not lie in the file.
+pub fn symbol_names(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    symbol_strings(data)
+        .unwrap_or(&[])
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+}
+
+/// The string table that `LC_SYMTAB` names.
+fn symbol_strings(data: &[u8]) -> Option<&[u8]> {
+    let word = |at: usize| -> Option<u32> {
+        let bytes = data.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    if word(0)? != MH_MAGIC_64 {
+        return None;
+    }
+    let commands = word(16)?;
+    // The commands follow the header of 32 bytes; each says how long it is.
+    let mut at = 32usize;
+    for _ in 0..commands {
+        let (command, size) = (word(at)?, word(at.checked_add(4)?)? as usize);
+        if command == LC_SYMTAB {
+            let offset = word(at.checked_add(16)?)? as usize;
+            let len = word(at.checked_add(20)?)? as usize;
+            return data.get(offset..offset.checked_add(len)?);
+        }
+        if size < 8 {
+            return None;
+        }
+        at = at.checked_add(size)?;
+    }
+    None
 }
 
 /// Parse nlist_64 entries from LC_SYMTAB to extract function symbol addresses.

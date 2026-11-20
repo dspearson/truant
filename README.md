@@ -523,6 +523,19 @@ Things to know:
   were not tried. The runtime for AArch64, and the one in a PE or Mach-O file (`coreclr.dll`,
   `libcoreclr.dylib`, a single-file application for Windows or macOS), is refused with the
   reason: its templates are not recognised there, and a rewritten one would not start.
+- A .NET program compiled ahead of time ("Native AOT") keeps its faults where they are. Such
+  a program is machine code with another, smaller runtime linked in, and that runtime knows
+  a fault by its address as well: a reference is stored through a helper, a store through a
+  null reference faults inside the helper, and the runtime throws a `NullReferenceException`
+  only when the address of the fault is one of the places it knows. With the store displaced
+  into a trampoline, the rewritten program died of a segmentation fault where the original
+  caught the exception. The program is known by the symbol that a debugger finds its runtime
+  by (`DotNetRuntimeDebugHeader`), in ELF, PE and Mach-O files, and no instruction of it that
+  can fault is moved, as in a Go program. Tried on x86-64 Linux with the compiler of .NET
+  10.0.14: the test program gives the output it gave before. For AArch64, Windows and macOS
+  the same rule is applied and nothing was run. What was compiled from the program itself
+  lies in a section of its own (`__managedcode`) and is not instrumented (see below): the
+  coverage of such a program is the coverage of its runtime.
 - Tracing probes (SDT, USDT) stay usable. A probe is a NOP in the code and a note in
   `.note.stapsdt` that says where it is; `perf`, bpftrace and SystemTap put a breakpoint over
   the NOP while the program is traced. No coverage patch reaches over a probe: on x86-64 a
@@ -548,13 +561,14 @@ Things to know:
 - Only the code in the section called `.text` is instrumented. An ELF file can keep code
   elsewhere: BOLT puts the parts of functions that seldom run into `.text.cold` and `.text.warm`
   and leaves what it did not move in `.bolt.org.text`; a link with `-z keep-text-section-prefix`
-  keeps `.text.unlikely`, `.text.hot` and `.text.startup` apart; a program can name a section
-  itself. truant says how much such code a file has and where (as a warning when it is a
-  twentieth of `.text` or more). That code reports no coverage. It is read all the same: the
-  places where it branches into `.text` are found, a jump table is read on over its entries for
-  the other sections, and no patch is put across any of them. In the two big libraries of the
-  Rust compiler, which BOLT has laid out, three quarters and more of the code are outside
-  `.text`.
+  keeps `.text.unlikely`, `.text.hot` and `.text.startup` apart; the compiler that makes
+  machine code of a .NET program ahead of time puts all of it into `__managedcode`; a program
+  can name a section itself. truant says how much such code a file has and where (as a warning
+  when it is a twentieth of `.text` or more). That code reports no coverage. It is read all the
+  same: the places where it branches into `.text` are found, a jump table is read on over its
+  entries for the other sections, and no patch is put across any of them. In the two big
+  libraries of the Rust compiler, which BOLT has laid out, three quarters and more of the code
+  are outside `.text`.
 - Some basic blocks are skipped on purpose: a block whose patched bytes would contain a `call` that
   is not the last instruction of the window, and, in a function with an indirect jump whose targets
   cannot be worked out, any block whose first instruction is shorter than the 5-byte jump (a patch
@@ -727,7 +741,9 @@ What is known not to work, or has not been run where it would have to run:
   [Coverage instrumentation](#coverage-instrumentation)); they are recognised in an ELF file
   for x86-64. For AArch64, and as a PE or Mach-O file, the runtime is refused. The native
   libraries that a .NET program calls can be rewritten everywhere. A program compiled ahead
-  of time (Native AOT) has no such runtime in a file of its own and was not tried.
+  of time (Native AOT) has another runtime, which needs less: it was tried on x86-64 Linux
+  with one version of the compiler (10.0.14), and only its runtime is instrumented, not the
+  code that was compiled from the program.
 - **A backtrace that starts in the added code of an ELF file ends there.** The trampolines
   have no unwind information. A crash at an instruction that was displaced into one (one of
   the first instructions of a block) happens at an address in the added segment, and what
@@ -926,7 +942,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `text_relocations_e2e` | A library and a position-independent program whose code holds addresses that the loader fills in (`DT_TEXTREL`) work after the rewrite; a hook over such an instruction is refused |
 | `trampoline_table_e2e` | A program that maps a page of trampolines from its own file at other addresses, as libffi does for its closures, and calls through every one of them: the same result after the rewrite, with symbols and stripped, and the table is the bytes it was; a hook that would reach into the table is refused |
 | `constants_in_code_e2e` | A function that reads a constant out of one of its own instructions, as the builtins of V8 do, and one with a constant behind its `ret`: the same results after the rewrite, natively and as a Windows program under Wine; a hook over such a constant is refused |
-| `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused; the same program published as a single file with the runtime linked into it (when the runtime pack is in the package cache) gives the same output after the rewrite |
+| `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused; the same program published as a single file with the runtime linked into it, and compiled ahead of time (when the packs for that are in the package cache), gives the same output after the rewrite; a small C program that knows a fault by its address, as those runtimes do, still finds it |
 | `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |

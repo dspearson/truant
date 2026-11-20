@@ -884,6 +884,14 @@ fn rewrite_impl(
             tracing::warn!("{GO_HOOK_WARNING}");
         }
     }
+    // The runtime of a .NET program compiled ahead of time knows a null reference in one
+    // of its helpers by the address of the fault as well.
+    if detect::is_dotnet_compiled_ahead(&data) {
+        tracing::info!(
+            ".NET program compiled ahead of time: instructions that can fault are not moved \
+             (its runtime knows a null reference by the address of the fault)"
+        );
+    }
 
     // Create architecture-specific trampoline generator
     let tramp_gen: Box<dyn traits::TrampolineGenerator> = match ctx.architecture() {

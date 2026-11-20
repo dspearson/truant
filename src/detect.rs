@@ -233,6 +233,48 @@ pub fn is_go_program(data: &[u8]) -> bool {
     false
 }
 
+/// What a .NET program that was compiled ahead of time offers to a debugger, which finds
+/// by it the runtime that is linked into such a program.
+const DOTNET_AHEAD_SYMBOL: &str = "DotNetRuntimeDebugHeader";
+
+/// True if the file is a .NET program or library compiled ahead of time ("Native AOT"):
+/// machine code with a small runtime linked in, in any of the three formats.
+///
+/// That runtime turns a fault into an exception by the address of the instruction that
+/// faulted. A reference is stored through a helper of the runtime, and a store through a
+/// null reference faults inside the helper: the runtime throws a `NullReferenceException`
+/// when the address is one of the places it knows in its helpers, and lets the program die
+/// when it is not.
+pub fn is_dotnet_compiled_ahead(data: &[u8]) -> bool {
+    match detect_format(data) {
+        Ok(BinaryFormat::Elf) => goblin::elf::Elf::parse(data).is_ok_and(|elf| {
+            let defines = |syms: &goblin::elf::Symtab, names: &goblin::strtab::Strtab| {
+                syms.iter().any(|s| {
+                    s.st_shndx != 0 && names.get_at(s.st_name) == Some(DOTNET_AHEAD_SYMBOL)
+                })
+            };
+            defines(&elf.dynsyms, &elf.dynstrtab) || defines(&elf.syms, &elf.strtab)
+        }),
+        Ok(BinaryFormat::Pe) => goblin::pe::PE::parse(data).is_ok_and(|pe| {
+            pe.exports
+                .iter()
+                .any(|export| export.name == Some(DOTNET_AHEAD_SYMBOL))
+        }),
+        // A C name has an underscore in front in a Mach-O file.
+        Ok(BinaryFormat::MachO) => crate::macho::symbol_names(data)
+            .any(|name| name.strip_prefix(b"_") == Some(DOTNET_AHEAD_SYMBOL.as_bytes())),
+        _ => false,
+    }
+}
+
+/// True if the runtime in this file knows a fault by the address of the instruction that
+/// faulted: the Go runtime, which makes a panic of a nil pointer that the program can
+/// recover from, and the runtime of a .NET program compiled ahead of time (see
+/// [`is_dotnet_compiled_ahead`]). In such a file no instruction that can fault is moved.
+pub fn knows_faults_by_address(data: &[u8]) -> bool {
+    is_go_program(data) || is_dotnet_compiled_ahead(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

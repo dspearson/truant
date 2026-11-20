@@ -148,25 +148,61 @@ fn patched_offsets(elf: &[u8]) -> Vec<u64> {
         .collect()
 }
 
+/// Where the patches of `FAULTS` are when no instruction that can fault is moved: each at
+/// the first instruction of its block that cannot fault.
+const FAULTS_STAY: [u64; 9] = [
+    0x00, // through x28: at the start of the block
+    0x0c, // behind the load at 0x08
+    0x1c, // behind the store and the load at 0x14 and 0x18
+    0x20, // not a load
+    // 0x24: the load is all there is of that block, so it gets no patch
+    0x28, // through sp
+    0x30, // through sp
+    0x38, // adrp and the load through its page, as a pair
+    0x4c, // behind the adrp (whose partner can fault) and the load
+    0x58, // behind the store pair; the load pair goes through x29
+];
+
 #[test]
 fn a_load_that_can_fault_on_a_nil_pointer_stays_where_it_is_in_a_go_program() {
     // The Go runtime turns such a fault into a panic the program can recover from, and it
     // has to find the faulting instruction in the tables of the program for that. So the
-    // patch goes to the first instruction of the block that cannot fault:
-    assert_eq!(
-        patched_offsets(&faults_elf(GO_MARKER)),
+    // patch goes to the first instruction of the block that cannot fault.
+    assert_eq!(patched_offsets(&faults_elf(GO_MARKER)), FAULTS_STAY);
+}
+
+/// The runtime of a .NET program that was compiled ahead of time knows a fault by its
+/// address as well: a store through a null reference faults in a helper of the runtime,
+/// which throws an exception for it only at the addresses it knows (`dotnet_runtime_e2e`
+/// tells the story and runs such a program on x86-64). The program says what it is by a
+/// symbol that a debugger finds its runtime by.
+#[test]
+fn an_instruction_that_can_fault_stays_where_it_is_in_a_dotnet_program_compiled_ahead() {
+    let symbols = |told_by: &str| {
         [
-            0x00, // through x28: at the start of the block
-            0x0c, // behind the load at 0x08
-            0x1c, // behind the store and the load at 0x14 and 0x18
-            0x20, // not a load
-            // 0x24: the load is all there is of that block, so it gets no patch
-            0x28, // through sp
-            0x30, // through sp
-            0x38, // adrp and the load through its page, as a pair
-            0x4c, // behind the adrp (whose partner can fault) and the load
-            0x58, // behind the store pair; the load pair goes through x29
+            Sym::func("f", TEXT_VA, 0x20),
+            Sym::func("g", TEXT_VA + 0x20, 0x40),
+            Sym::func(told_by, TEXT_VA, 0x20),
         ]
+    };
+    let text = words(FAULTS);
+    let ahead = build_elf_with_data(
+        &text,
+        TEXT_VA,
+        &symbols("DotNetRuntimeDebugHeader"),
+        b"no Go here",
+    );
+    assert_eq!(patched_offsets(&ahead), FAULTS_STAY);
+    // A symbol that only resembles it says nothing.
+    let other = build_elf_with_data(
+        &text,
+        TEXT_VA,
+        &symbols("DotNetRuntimeDebugHeaders"),
+        b"no Go here",
+    );
+    assert_eq!(
+        patched_offsets(&other),
+        [0x00, 0x08, 0x14, 0x20, 0x24, 0x28, 0x30, 0x38, 0x44, 0x54]
     );
 }
 

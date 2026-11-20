@@ -368,7 +368,7 @@ pub fn find_basic_blocks(
     // handed a null reference stores through it, and the runtime makes a
     // `NullReferenceException` of the fault when it happened inside the helper).
     let faults_in_place =
-        crate::detect::is_go_program(data) || elf_targets::is_dotnet_runtime(&elf);
+        crate::detect::knows_faults_by_address(data) || elf_targets::is_dotnet_runtime(&elf);
 
     let mut result = x86_blocks::emit_blocks(
         &x86_blocks::EmitInput {

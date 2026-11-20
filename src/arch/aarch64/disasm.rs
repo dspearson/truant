@@ -707,10 +707,11 @@ impl Disassembler for AArch64Disassembler {
         let is_not_code_word = |va: u64| judge_by_words && not_code.binary_search(&va).is_ok();
 
         // The Go runtime turns a fault on a nil pointer into a panic the program can recover
-        // from, and for that it looks up the address of the faulting instruction. In a Go
-        // program such an instruction is therefore not moved: the patch goes to the first
-        // instruction of the block that cannot fault that way.
-        let faults_in_place = crate::detect::is_go_program(binary_data);
+        // from, and for that it looks up the address of the faulting instruction. So does
+        // the runtime of a .NET program compiled ahead of time, for a fault in one of its
+        // helpers. In such a program an instruction that can fault is therefore not moved:
+        // the patch goes to the first instruction of the block that cannot fault that way.
+        let faults_in_place = crate::detect::knows_faults_by_address(binary_data);
 
         for &block_va in &block_starts {
             if forbidden.contains(&block_va) {
