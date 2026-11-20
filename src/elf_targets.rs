@@ -565,15 +565,34 @@ fn function_ranges(elf: &Elf, unwind: &UnwindInfo, text: (u64, u64)) -> Vec<(u64
         .collect()
 }
 
-/// The function a host calls to start the runtime of .NET.
-pub const DOTNET_ENTRY: &str = "coreclr_initialize";
+/// Symbols that only the runtime of .NET defines: the function a host calls to start it,
+/// and the data that a debugger finds it by. A program with the runtime linked into it (a
+/// "single-file" application, which is the program `singlefilehost` with the application
+/// appended) has no function to offer to a host and no name of a library, but it has to
+/// offer the data.
+pub const DOTNET_RUNTIME_SYMBOLS: [&str; 4] = [
+    "coreclr_initialize",
+    "g_dacTable",
+    "DotNetRuntimeContractDescriptor",
+    "DotNetRuntimeInfo",
+];
+
+/// True if `name` is one of [`DOTNET_RUNTIME_SYMBOLS`].
+pub fn is_dotnet_runtime_symbol(name: &str) -> bool {
+    DOTNET_RUNTIME_SYMBOLS.contains(&name)
+}
 
 /// True if the file is the runtime of .NET: `libcoreclr.so` by the name it gives itself, or
-/// a file that defines the entry point of that runtime (a host with the runtime linked in).
+/// a file that defines one of [`DOTNET_RUNTIME_SYMBOLS`] (the library under another name,
+/// or a program with the runtime linked into it).
 pub fn is_dotnet_runtime(elf: &Elf) -> bool {
     let defines = |syms: &goblin::elf::Symtab, names: &goblin::strtab::Strtab| {
-        syms.iter()
-            .any(|s| s.st_shndx != 0 && names.get_at(s.st_name) == Some(DOTNET_ENTRY))
+        syms.iter().any(|s| {
+            s.st_shndx != 0
+                && names
+                    .get_at(s.st_name)
+                    .is_some_and(is_dotnet_runtime_symbol)
+        })
     };
     elf.soname == Some("libcoreclr.so")
         || defines(&elf.dynsyms, &elf.dynstrtab)

@@ -17,8 +17,9 @@
 //! instruction of a helper that runs in a trampoline is not inside it: the program died
 //! of the fault instead.
 //!
-//! The test runs a C# program on a private copy of the installed runtime, before and after
-//! the rewrite of its native libraries. It needs the .NET SDK, to compile the program.
+//! The first test runs a C# program on a private copy of the installed runtime, before and
+//! after the rewrite of its native libraries. The second does the same with a program that
+//! has the runtime linked into it. Both need the .NET SDK, to compile the program.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -323,5 +324,116 @@ fn the_runtime_of_dotnet_runs_programs_after_the_rewrite() {
     assert!(
         message.contains("template of the .NET runtime"),
         "{message}"
+    );
+}
+
+/// A "single-file" application: the runtime is not a library beside the program but linked
+/// into it (the program is `singlefilehost` with the application appended to it). Such a
+/// file has no name of a library and offers no function to a host. It is known by the data
+/// that a debugger finds a runtime by. It was not recognised at first, and the rewritten
+/// program stopped with the assertion above.
+///
+/// Publishing such a program needs the runtime pack, which the SDK takes from its package
+/// source. The test does not use the network: the pack comes from the package cache of the
+/// user, which is only read, and without it the test is skipped.
+#[test]
+fn a_program_with_the_runtime_linked_into_it_runs_after_the_rewrite() {
+    if installed_runtime().is_none() {
+        eprintln!("SKIP: no .NET runtime of version {TRIED_WITH}x is installed");
+        return;
+    }
+    let cache = std::env::var_os("NUGET_PACKAGES")
+        .map(PathBuf::from)
+        .or_else(|| Some(Path::new(&std::env::var_os("HOME")?).join(".nuget/packages")))
+        .filter(|cache| cache.is_dir());
+    let Some(cache) = cache else {
+        eprintln!("SKIP: no package cache to take the runtime pack from");
+        return;
+    };
+    let dir = test_dir();
+    let dir = dir.path();
+
+    let app = dir.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("app.csproj"), PROJECT).unwrap();
+    std::fs::write(app.join("Program.cs"), PROGRAM).unwrap();
+    // A package source with nothing in it: what is not in the cache is not to be had.
+    let no_source = dir.join("no-source");
+    std::fs::create_dir_all(&no_source).unwrap();
+    let published = dotnet(Path::new("dotnet"), dir)
+        .env("NUGET_FALLBACK_PACKAGES", &cache)
+        .current_dir(&app)
+        .args(["publish", "-c", "Release", "-r", "linux-x64"])
+        .args(["--self-contained", "-p:PublishSingleFile=true"])
+        .args([
+            "-p:EnableSingleFileAnalyzer=false",
+            "--disable-build-servers",
+        ])
+        .args([
+            "-nodeReuse:false",
+            "-p:UseSharedCompilation=false",
+            "--source",
+        ])
+        .arg(&no_source)
+        .arg("-o")
+        .arg(dir.join("published"))
+        .output();
+    let program = dir.join("published/app");
+    match published {
+        Ok(published) if published.status.success() && program.exists() => {}
+        Ok(published) => {
+            eprintln!(
+                "SKIP: the .NET SDK did not publish the test program (is the runtime pack in \
+                 {}?):\n{}",
+                cache.display(),
+                String::from_utf8_lossy(&published.stdout)
+            );
+            return;
+        }
+        Err(e) => {
+            eprintln!("SKIP: no .NET SDK: {e}");
+            return;
+        }
+    }
+    // The program is the runtime, and nothing in it says so but the data it offers.
+    let bytes = std::fs::read(&program).unwrap();
+    let elf = goblin::elf::Elf::parse(&bytes).unwrap();
+    let offers = |name: &str| {
+        elf.dynsyms
+            .iter()
+            .any(|s| s.st_shndx != 0 && elf.dynstrtab.get_at(s.st_name) == Some(name))
+    };
+    assert!(elf.soname.is_none() && !offers("coreclr_initialize"));
+    assert!(
+        offers("g_dacTable"),
+        "the program does not offer g_dacTable"
+    );
+
+    let run = |program: &Path| {
+        let out = dotnet(program, dir)
+            .output()
+            .expect("the published program");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    assert_eq!(
+        run(&program),
+        (Some(0), EXPECTED.to_string()),
+        "the original"
+    );
+    let rewritten = dir.join("rewritten");
+    let result =
+        truant::rewrite(&coverage_config(&program, &rewritten)).unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(
+        result.blocks_instrumented > 100_000,
+        "{} blocks",
+        result.blocks_instrumented
+    );
+    assert_eq!(
+        run(&rewritten),
+        (Some(0), EXPECTED.to_string()),
+        "the rewritten program"
     );
 }

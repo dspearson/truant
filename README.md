@@ -507,17 +507,22 @@ Things to know:
   code by address: a write barrier that is handed a null reference stores through it, and
   the fault becomes a `NullReferenceException` only if it happened inside the helper; an
   instruction of the helper that ran in a trampoline was not inside it, and the program
-  died of the fault. In a file that is the runtime (it calls itself `libcoreclr.so`, or
-  defines `coreclr_initialize`), the functions that hold a placeholder or read the text at
-  a distance are left as they are (15 in the runtime this was tried with), no instruction
-  that can fault is moved (which costs 7% of the blocks there), and a hook into a template
-  is refused. Tried with .NET 10.0.15: with `libcoreclr.so`, the compiler `libclrjit.so`
-  and the native parts of the class library rewritten, a test program gives the output it
-  gave before (objects, interface calls, exceptions, threads, tasks, a collection, and null
-  references found in six ways), and the .NET SDK builds a project on that
-  runtime. Other versions were not tried. The runtime for AArch64, and the one in a PE or
-  Mach-O file (`coreclr.dll`, `libcoreclr.dylib`), is refused with the reason: its templates
-  are not recognised there, and a rewritten one would not start.
+  died of the fault. In a file that is the runtime, the functions that hold a placeholder
+  or read the text at a distance are left as they are (15 in the runtime this was tried
+  with), no instruction that can fault is moved (which costs 7% of the blocks there), and a
+  hook into a template is refused. The runtime is the library that calls itself
+  `libcoreclr.so` or defines `coreclr_initialize`, and it is also every "single-file"
+  application: there the runtime is linked into the program, which has no name of a library
+  and offers no function to a host, and is known by the data that a debugger finds a
+  runtime by (`g_dacTable`, `DotNetRuntimeContractDescriptor`, `DotNetRuntimeInfo`). Tried
+  with .NET 10.0.15: with `libcoreclr.so`, the compiler `libclrjit.so` and the native parts
+  of the class library rewritten, a test program gives the output it gave before (objects,
+  interface calls, exceptions, threads, tasks, a collection, and null references found in
+  six ways), and the .NET SDK builds a project on that runtime; the same program published
+  as a single file of 74 MB gives that output after the rewrite of the file. Other versions
+  were not tried. The runtime for AArch64, and the one in a PE or Mach-O file (`coreclr.dll`,
+  `libcoreclr.dylib`, a single-file application for Windows or macOS), is refused with the
+  reason: its templates are not recognised there, and a rewritten one would not start.
 - Tracing probes (SDT, USDT) stay usable. A probe is a NOP in the code and a note in
   `.note.stapsdt` that says where it is; `perf`, bpftrace and SystemTap put a breakpoint over
   the NOP while the program is traced. No coverage patch reaches over a probe: on x86-64 a
@@ -921,7 +926,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `text_relocations_e2e` | A library and a position-independent program whose code holds addresses that the loader fills in (`DT_TEXTREL`) work after the rewrite; a hook over such an instruction is refused |
 | `trampoline_table_e2e` | A program that maps a page of trampolines from its own file at other addresses, as libffi does for its closures, and calls through every one of them: the same result after the rewrite, with symbols and stripped, and the table is the bytes it was; a hook that would reach into the table is refused |
 | `constants_in_code_e2e` | A function that reads a constant out of one of its own instructions, as the builtins of V8 do, and one with a constant behind its `ret`: the same results after the rewrite, natively and as a Windows program under Wine; a hook over such a constant is refused |
-| `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused |
+| `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused; the same program published as a single file with the runtime linked into it (when the runtime pack is in the package cache) gives the same output after the rewrite |
 | `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |

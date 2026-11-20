@@ -523,16 +523,37 @@ fn a_file_that_does_not_run_in_a_process_is_refused_with_what_it_is() {
 /// point that tells what it is.
 #[test]
 fn the_runtime_of_dotnet_is_refused_with_the_reason() {
-    for (name, b) in [
-        ("x86_64 dylib", MachoBuilder::dylib_x86_64()),
-        ("arm64 dylib", MachoBuilder::dylib_arm64()),
+    // The library by the function a host starts it with, and a program with the runtime
+    // linked into it (a single-file application) by the data a debugger finds it by.
+    for (name, b, symbol) in [
+        (
+            "x86_64 dylib",
+            MachoBuilder::dylib_x86_64(),
+            "_coreclr_initialize",
+        ),
+        (
+            "arm64 dylib",
+            MachoBuilder::dylib_arm64(),
+            "_coreclr_initialize",
+        ),
+        ("x86_64 exe", MachoBuilder::exe_x86_64(), "_g_dacTable"),
+        (
+            "arm64 exe",
+            MachoBuilder::exe_arm64(),
+            "_DotNetRuntimeContractDescriptor",
+        ),
+        (
+            "x86_64 exe",
+            MachoBuilder::exe_x86_64(),
+            "_DotNetRuntimeInfo",
+        ),
     ] {
         let va = b.text_va();
-        let built = b.symbol("_coreclr_initialize", va).build();
+        let built = b.symbol("_main", va).symbol(symbol, va + 0x40).build();
         let message = rewrite_bytes(&built.bytes).expect_err("the runtime of .NET");
         assert!(
             message.contains("runtime of .NET") && message.contains("would not start"),
-            "{name}: {message}"
+            "{name}, {symbol}: {message}"
         );
     }
     // A library that only has a name like it is rewritten.

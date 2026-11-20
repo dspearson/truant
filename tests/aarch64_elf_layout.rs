@@ -114,16 +114,21 @@ fn a_large_bss_within_reach_is_no_obstacle() {
 #[test]
 fn the_runtime_of_dotnet_is_refused_with_the_reason() {
     let text = words(&[0x5280_0000, RET]);
-    let runtime = build_elf(
-        &text,
-        TEXT_VA,
-        &[Sym::func("coreclr_initialize", TEXT_VA, 8)],
-    );
-    let message = rewrite_error(&runtime, |_| {});
-    assert!(
-        message.contains("runtime of .NET") && message.contains("x86-64 only"),
-        "{message}"
-    );
+    // The library by the function a host starts it with, and a program with the runtime
+    // linked into it (a single-file application) by the data a debugger finds it by.
+    for symbol in [
+        "coreclr_initialize",
+        "g_dacTable",
+        "DotNetRuntimeContractDescriptor",
+        "DotNetRuntimeInfo",
+    ] {
+        let runtime = build_elf(&text, TEXT_VA, &[Sym::func(symbol, TEXT_VA, 8)]);
+        let message = rewrite_error(&runtime, |_| {});
+        assert!(
+            message.contains("runtime of .NET") && message.contains("x86-64 only"),
+            "{symbol}: {message}"
+        );
+    }
     // A file that only has a name like it is rewritten.
     let other = build_elf(
         &text,

@@ -214,8 +214,12 @@ fn the_runtime_of_dotnet_is_refused_with_the_reason() {
         return;
     }
     let td = common::test_dir();
+    // The library by the function a host starts it with, and a program with the runtime
+    // linked into it (a single-file application) by the data a debugger finds it by.
     for (name, export, refused) in [
         ("coreclr", "coreclr_initialize", true),
+        ("singlefile", "DotNetRuntimeInfo", true),
+        ("contract", "DotNetRuntimeContractDescriptor", true),
         ("other", "coreclr_initialize_later", false),
     ] {
         let source = format!("__declspec(dllexport) int {export}(void) {{ return 0; }}\n");
