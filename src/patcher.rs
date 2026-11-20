@@ -45,3 +45,25 @@ pub struct PatchResult {
     /// with handlers from a library.
     pub hook_identity: Option<(u64, u64)>,
 }
+
+/// How many of the blocks that get no trampoline are named, each in a warning of its own.
+/// The rest are counted, and named only with `--verbose`.
+///
+/// A block is skipped when its instructions cannot be moved, or when the added code is out
+/// of its reach. In a big program for AArch64, where a branch reaches 128 MiB, that is most
+/// blocks: the rewrite of a Node wrote a warning for each of a million and a half of them,
+/// a third of a gigabyte.
+pub(crate) const SKIPPED_BLOCKS_NAMED: usize = 20;
+
+/// Say that the block at `va` gets no trampoline and why, when `already` blocks before it
+/// got none either.
+pub(crate) fn report_skipped_block(already: usize, va: u64, reason: &dyn std::fmt::Display) {
+    if already < SKIPPED_BLOCKS_NAMED {
+        tracing::warn!("skipping block at 0x{va:x}: {reason}");
+        return;
+    }
+    if already == SKIPPED_BLOCKS_NAMED {
+        tracing::warn!("more blocks are skipped: they are counted, and named only with --verbose");
+    }
+    tracing::debug!("skipping block at 0x{va:x}: {reason}");
+}

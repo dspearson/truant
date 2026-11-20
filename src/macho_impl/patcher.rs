@@ -575,7 +575,7 @@ fn generate_init_and_trampolines<'a>(
                 trampolines.push((block, tramp));
             }
             Err(e) => {
-                tracing::warn!("skipping block at 0x{:x}: {}", block.va, e);
+                crate::patcher::report_skipped_block(blocks_skipped, block.va, &e);
                 blocks_skipped += 1;
             }
         }

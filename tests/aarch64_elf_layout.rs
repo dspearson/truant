@@ -137,3 +137,63 @@ fn the_runtime_of_dotnet_is_refused_with_the_reason() {
     );
     rewrite_bytes(&other, |_| {}).expect("a file with another name");
 }
+
+/// A block that is out of the reach of the added code is skipped. Each such block got a
+/// warning of its own, and in a big program most blocks can be out of reach: the rewrite
+/// of a Node for AArch64 wrote a million and a half of them, a third of a gigabyte. The
+/// first few are named now, and the rest are counted.
+#[test]
+fn blocks_out_of_reach_are_counted_and_only_a_few_are_named() {
+    // A megabyte of text: 1,024 functions of 256 instructions.
+    let mut text = vec![NOP; 1 << 18];
+    for last in (255..text.len()).step_by(256) {
+        text[last] = RET;
+    }
+    let elf = build_elf_with_data(
+        &words(&text),
+        TEXT_VA,
+        &[Sym::func("start", TEXT_VA, 1024)],
+        &[1, 2, 3, 4],
+    );
+    // The new segment begins 126.5 MiB behind the data: within the reach of the end of
+    // the text, and out of the reach of its start.
+    let elf = with_bss_of(&elf, 0x7E8_0000);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (input, output) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::write(&input, &elf).expect("write the program");
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_truant"))
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .expect("run truant");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stdout}\n{stderr}");
+
+    // "rewritten: <file> (<n> blocks instrumented, <m> skipped)"
+    let number_before = |what: &str| -> usize {
+        let line = stdout.lines().find(|l| l.contains(what)).unwrap_or("");
+        let front = &line[..line.find(what).unwrap_or(0)];
+        let digits = front
+            .rsplit(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap_or("");
+        digits
+            .parse()
+            .unwrap_or_else(|_| panic!("no number before {what:?}: {stdout}"))
+    };
+    let instrumented = number_before(" blocks instrumented");
+    let skipped = number_before(" skipped)");
+    assert!(instrumented > 100 && skipped > 100, "{stdout}");
+    let named = stderr
+        .lines()
+        .filter(|l| l.contains("skipping block at"))
+        .count();
+    assert_eq!(named, 20, "blocks named in warnings, of {skipped} skipped");
+    assert!(
+        stderr.contains("counted") && stderr.contains(&format!("{skipped} blocks skipped")),
+        "the count is reported: {}",
+        stderr.lines().rev().take(4).collect::<Vec<_>>().join(" | ")
+    );
+}

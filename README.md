@@ -595,7 +595,9 @@ Things to know:
   between its code and the end of the image is refused with an explanation (on AArch64 a program
   whose code is only partly out of reach is rewritten, and the blocks that are too far are skipped).
   A big AArch64 file does this to itself: the code added to a library of 143 MB is 131 MB long,
-  and two thirds of its blocks were out of reach of it. The count of skipped blocks is reported.
+  and two thirds of its blocks were out of reach of it. The count of skipped blocks is reported,
+  and the first twenty are named in warnings (all of them with `--verbose`): a warning for each
+  was a million and a half lines, a third of a gigabyte, for one rewrite of Node.
 - Only the code in the section called `.text` is instrumented. An ELF file can keep code
   elsewhere: BOLT puts the parts of functions that seldom run into `.text.cold` and `.text.warm`
   and leaves what it did not move in `.bolt.org.text`; a link with `-z keep-text-section-prefix`
