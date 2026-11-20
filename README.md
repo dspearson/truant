@@ -481,8 +481,9 @@ Things to know:
   read gets the bytes of a jump. The builtins are instrumented when the file names them as
   functions, which the Node of nodejs.org does and the stripped library of a distribution
   does not: with the 2,384 names of the official build put on the builtins of Debian's
-  library (they are the same bytes), the rewritten Node died at start-up, and it runs now,
-  with its builtins instrumented. An instruction that reads from the text, at an address
+  library (they are the same bytes), the rewritten Node died at start-up, and ran with this
+  rule. (The builtins of V8 are left alone altogether now, for another reason: see the next
+  point.) An instruction that reads from the text, at an address
   relative to itself or at a plain one, marks what it reads as data: no patch covers it, and
   a hook or a persistent address whose patch would is refused. That is so for ELF, PE and
   Mach-O. On AArch64 a constant that an instruction loads from the text was kept out of
@@ -495,6 +496,38 @@ Things to know:
   read is a constant: in Valgrind and in libx265 an instruction that is never run reads the
   first bytes of a function, and that function start gets no patch now. The reads of the
   .NET runtime are those of its stub templates, which are dealt with on their own (next).
+- The builtins of V8 are left as they are. V8 compiles its builtins when it is built, and
+  every program with V8 in it (Node, Chromium, Electron, Qt's WebEngine) carries their code
+  in its text. V8 wants the code that it compiles at run time within the reach of a direct
+  call from them, and where it cannot have its code range near them it puts the builtins
+  into the code range instead: on Linux it opens its own file and maps their pages once
+  more there, on macOS it has the kernel map them again, on Windows it copies them. A patch
+  in a builtin is a jump to the added code, relative to where the jump stands, and from the
+  second mapping it leads somewhere else. The Node of nodejs.org for x86-64 Linux is loaded
+  at a fixed low address, where V8 never gets its code range near it: rewritten, Node 22
+  and Node 24 died of a segmentation fault every time they were started (and ran when told
+  to leave the builtins where they are, `--no-short-builtin-calls`; Node 18, whose V8 does
+  not move them, ran). So did the Node 24 for Windows under Wine, where V8 copies them. A
+  Node with V8 in a shared library has room near the library as a
+  rule and died only when that room was taken (tried with the library of Debian, with
+  names put on its builtins so that they were instrumented). On AArch64 a call reaches
+  128 MiB, not 2 GiB, which leaves V8 little room for the other way, and in the build of
+  Node for macOS on Apple silicon a rewrite put 20,503 patches into the builtins (seen in
+  the file; nothing was run there). The builtins are found by what the file says about
+  them, with or without symbols: behind the data
+  that V8 keeps about them stand the size of their code and the size of that data, the data
+  begins with a table of where each builtin lies and how long it is, and in the code there
+  is padding behind each builtin where the table says. They were found, at the addresses
+  that the symbols give where there are symbols, in the builds of Node 16, 18, 20, 22 and 24
+  (V8 9.4 to 13.6: four layouts of the table), in Node 24 for Linux on both machines, for
+  macOS and for Windows, in the Node library of Debian, in Chromium, in Qt's WebEngine and
+  in an Electron application. No patch is put
+  into them, a hook or a persistent address there is refused on x86-64, and they report no
+  coverage: in the Node of nodejs.org that is one block in twenty (88,684 of 1,821,302).
+  The five versions of Node for x86-64 Linux give the output of the original after the
+  rewrite, and so does the Node for Windows under Wine.
+  What the builtins read out of their own code (the point before) is inside them and needs
+  no rule of its own any more.
 - The runtime of .NET can be rewritten (`libcoreclr.so`, ELF for x86-64). It keeps
   templates of code in its text and copies them to other places when it starts: the write
   barriers of the garbage collector, into which it writes the bounds of the heap over
@@ -946,6 +979,8 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `other_systems_e2e` | An ELF file that its header or its interpreter marks as a program for FreeBSD, NetBSD, OpenBSD, Solaris or no operating system is refused with the reason |
 | `text_relocations_e2e` | A library and a position-independent program whose code holds addresses that the loader fills in (`DT_TEXTREL`) work after the rewrite; a hook over such an instruction is refused |
 | `trampoline_table_e2e` | A program that maps a page of trampolines from its own file at other addresses, as libffi does for its closures, and calls through every one of them: the same result after the rewrite, with symbols and stripped, and the table is the bytes it was; a hook that would reach into the table is refused |
+| `v8_builtins_e2e` | A program with a blob laid out as V8 lays out its builtins, which runs them where they are, from a copy and from a second mapping of its file, as V8 does: the same results after the rewrite, with symbols and stripped, the builtins byte for byte what they were and a hook in one refused; the same as a Windows program that copies them, under Wine |
+| `v8_builtins_blocks` | Such a blob in a Mach-O file for x86-64 and for arm64 and in an ELF file for AArch64: no block and no patch in the builtins, the code around them instrumented as ever; code whose padding is not where the table says is no blob |
 | `constants_in_code_e2e` | A function that reads a constant out of one of its own instructions, as the builtins of V8 do, and one with a constant behind its `ret`: the same results after the rewrite, natively and as a Windows program under Wine; a hook over such a constant is refused |
 | `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused; the same program published as a single file with the runtime linked into it, and compiled ahead of time (when the packs for that are in the package cache), gives the same output after the rewrite; a small C program that knows a fault by its address, as those runtimes do, still finds it |
 | `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |

@@ -345,8 +345,15 @@ pub fn find_basic_blocks(
             templates.len()
         );
     }
+    // So do the builtins of V8, which it runs from a second mapping or a copy when it
+    // cannot have its code range near them: see `v8_builtins`.
+    let builtins = crate::v8_builtins::in_text(data, region.file_offset, region.size, region.va);
+    excluded.extend(builtins.iter().copied());
+    replicated.extend(builtins.iter().copied());
+    crate::v8_builtins::report(&builtins);
     // And what the code reads as data out of its own text stays what it is. (What a
-    // trampoline or a template reads is behind its copy, not behind itself in the text.)
+    // trampoline or a template reads is behind its copy, not behind itself in the text,
+    // and what a builtin reads is in the builtins.)
     let read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &replicated);
     excluded.extend(read_as_data.iter().copied());
     report_read_as_data(&read_as_data);

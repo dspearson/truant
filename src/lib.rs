@@ -37,6 +37,7 @@ mod replicated;
 pub mod sidecar_preload;
 pub mod traits;
 pub mod trampoline;
+mod v8_builtins;
 pub mod x86_blocks;
 pub mod x86_reloc;
 

@@ -223,9 +223,9 @@ fn check_against_code(w: &Window, facts: &CodeFacts) -> Result<()> {
         bail!(
             "{} reaches into code that the program maps again or copies to other addresses \
              when it runs (0x{from:x}..0x{to:x}): a table of trampolines, as libffi has one \
-             for its closures, or a template of the .NET runtime. A patch in it would lead \
-             somewhere else from the copy. Choose the function that this code goes to \
-             instead",
+             for its closures, a template of the .NET runtime, or the builtins of V8. A \
+             patch in it would lead somewhere else from the copy. Choose the function that \
+             this code goes to instead",
             w.describe()
         );
     }

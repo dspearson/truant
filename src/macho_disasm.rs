@@ -322,8 +322,14 @@ pub fn find_basic_blocks_macho(
         .chain(hints.data_regions.iter().copied())
         .chain(tables.in_text.iter().copied())
         .collect();
-    // Nor is what the code reads as data out of its own text, whatever it decodes as.
-    let read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &[]);
+    // The builtins of V8 have to work wherever they lie: V8 runs them from a second
+    // mapping when it cannot have its code range near them (see `v8_builtins`).
+    let builtins = crate::v8_builtins::in_text(data, region.file_offset, region.size, region.va);
+    excluded.extend(builtins.iter().copied());
+    crate::v8_builtins::report(&builtins);
+    // Nor is what the code reads as data out of its own text code, whatever it decodes
+    // as. (What a builtin reads is in the builtins.)
+    let read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &builtins);
     excluded.extend(read_as_data.iter().copied());
     crate::disasm::report_read_as_data(&read_as_data);
 
@@ -378,7 +384,7 @@ pub fn find_basic_blocks_macho(
         restartable: Vec::new(),
         cancellable: Vec::new(),
         relocated: Vec::new(),
-        replicated: Vec::new(),
+        replicated: builtins,
         read_as_data,
         probes: BTreeSet::new(),
     });

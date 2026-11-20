@@ -652,6 +652,11 @@ impl Disassembler for AArch64Disassembler {
                 .collect();
         crate::disasm::report_trampoline_pages(&trampoline_pages);
         exclusive.extend(trampoline_pages.iter().copied());
+        // So have the builtins of V8, which it runs from a second mapping when it cannot
+        // have its code range within the reach of a call from them: see `v8_builtins`.
+        let builtins = crate::v8_builtins::in_text(binary_data, text_offset, text_size, text_va);
+        crate::v8_builtins::report(&builtins);
+        exclusive.extend(builtins.iter().copied());
         // And a word that the loader puts an address into is no place for a patch.
         exclusive.extend(relocated.iter().map(|&(from, to)| (from & !3, to)));
         let exclusive = Ranges::new(exclusive);
