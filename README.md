@@ -519,8 +519,13 @@ Things to know:
   of the class library rewritten, a test program gives the output it gave before (objects,
   interface calls, exceptions, threads, tasks, a collection, and null references found in
   six ways), and the .NET SDK builds a project on that runtime; the same program published
-  as a single file of 74 MB gives that output after the rewrite of the file. Other versions
-  were not tried. The runtime for AArch64, and the one in a PE or Mach-O file (`coreclr.dll`,
+  as a single file of 74 MB gives that output after the rewrite of the file. The runtime of
+  8.0.26 as Alpine Linux builds it (linked against musl, and not stripped) stopped with the
+  same assertion before and runs the program now, with all its native files rewritten: the
+  runtime, the compiler, the host, the collector. Both were also run with the collector for
+  servers, and with `DOTNET_EnableWriteXorExecute=0`, where the runtime patches its write
+  barrier in place and copies nothing. Other versions were not tried. The runtime for
+  AArch64, and the one in a PE or Mach-O file (`coreclr.dll`,
   `libcoreclr.dylib`, a single-file application for Windows or macOS), is refused with the
   reason: its templates are not recognised there, and a rewritten one would not start.
 - A .NET program compiled ahead of time ("Native AOT") keeps its faults where they are. Such
@@ -736,14 +741,14 @@ What is known not to work, or has not been run where it would have to run:
   libz, liblzma and libbz2 ran underneath their programs; AFL++ accepted the output and saw
   stable coverage. Not run: kernels with 16 or 64 KiB pages, a processor with GCS, and the AFL++
   campaign that looks for a planted crash.
-- **The runtime of .NET is rewritten for x86-64 Linux only, and was tried with one
-  version** (10.0.15). It copies templates of code out of its text when it starts (see
-  [Coverage instrumentation](#coverage-instrumentation)); they are recognised in an ELF file
-  for x86-64. For AArch64, and as a PE or Mach-O file, the runtime is refused. The native
-  libraries that a .NET program calls can be rewritten everywhere. A program compiled ahead
-  of time (Native AOT) has another runtime, which needs less: it was tried on x86-64 Linux
-  with one version of the compiler (10.0.14), and only its runtime is instrumented, not the
-  code that was compiled from the program.
+- **The runtime of .NET is rewritten for x86-64 Linux only, and was tried with two
+  versions** (10.0.15 and 8.0.26). It copies templates of code out of its text when it starts
+  (see [Coverage instrumentation](#coverage-instrumentation)); they are recognised in an ELF
+  file for x86-64. For AArch64, and as a PE or Mach-O file, the runtime is refused. The
+  native libraries that a .NET program calls can be rewritten everywhere. A program compiled
+  ahead of time (Native AOT) has another runtime, which needs less: it was tried on x86-64
+  Linux with one version of the compiler (10.0.14), and only its runtime is instrumented, not
+  the code that was compiled from the program.
 - **A backtrace that starts in the added code of an ELF file ends there.** The trampolines
   have no unwind information. A crash at an instruction that was displaced into one (one of
   the first instructions of a block) happens at an address in the added segment, and what
