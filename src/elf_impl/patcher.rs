@@ -1275,7 +1275,8 @@ fn choose_phdr_strategy(ctx: &ElfContext, file_len: u64) -> PhdrStrategy {
 }
 
 /// Whether the table can grow by one entry where it is: the bytes behind it are provably
-/// unused. Without section headers nothing is known about them.
+/// unused (without section headers nothing is known about them), and a loader has them
+/// in memory next to the table (see `room_for_the_table` in `elf.rs`).
 fn room_behind_the_table(ctx: &ElfContext, file_len: u64) -> bool {
     let table_end = ctx
         .e_phoff
@@ -1284,6 +1285,9 @@ fn room_behind_the_table(ctx: &ElfContext, file_len: u64) -> bool {
     one_more_entry(ctx.e_phnum).is_ok()
         && !ctx.occupied_file_ranges.is_empty()
         && new_end <= file_len
+        && ctx
+            .phdr_room_end
+            .is_some_and(|room_end| new_end <= room_end)
         && !ctx
             .occupied_file_ranges
             .iter()
@@ -2105,6 +2109,7 @@ mod tests {
                 table_end
             };
             ctx.occupied_file_ranges = vec![(0, 64), (behind, behind + 0x1c)];
+            ctx.phdr_room_end = Some(table_end + 0x1000);
             let strategy = choose_phdr_strategy(&ctx, data.len() as u64);
             // What the log says about it: only the loss of the build ID is a warning.
             let (words, costs) = phdr_entry_source(&ctx, data.len() as u64);
@@ -2162,6 +2167,29 @@ mod tests {
         assert_eq!(chosen(has), (converted(note.clone()), true));
         // And a file without notes has its table moved.
         assert_eq!(chosen(Has::default()), (PhdrStrategy::Relocate, false));
+
+        // Unused bytes behind the table are room for an entry only as far as a loader
+        // has them in memory with the table: for the whole entry, not for a part of it.
+        let room = Has {
+            room: true,
+            ..Has::default()
+        };
+        assert_eq!(chosen(room).0, PhdrStrategy::AppendInPlace);
+        ctx.occupied_file_ranges = vec![(0, 64)];
+        for (room_end, appended) in [
+            (Some(table_end + 56), true),
+            (Some(table_end + 55), false),
+            (Some(table_end), false),
+            (None, false),
+        ] {
+            ctx.phdr_room_end = room_end;
+            let strategy = choose_phdr_strategy(&ctx, data.len() as u64);
+            assert_eq!(
+                strategy == PhdrStrategy::AppendInPlace,
+                appended,
+                "{room_end:x?}"
+            );
+        }
     }
 
     const DT_NULL: i64 = goblin::elf::dynamic::DT_NULL as i64;

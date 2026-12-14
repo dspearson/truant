@@ -181,6 +181,9 @@ pub struct ElfContext {
     /// every section with contents and every non-`PT_LOAD` segment. Empty when the file has
     /// no section headers, in which case unused space cannot be proven.
     pub occupied_file_ranges: Vec<(u64, u64)>,
+    /// The file offset up to which a program header entry can be appended to the table:
+    /// see [`room_for_the_table`]. `None` when no loadable segment holds the table.
+    pub phdr_room_end: Option<u64>,
     /// The data that was appended to the file, as file offsets `(start, end)`: see
     /// [`appended_data`].
     pub appended: Option<(u64, u64)>,
@@ -427,6 +430,7 @@ impl ElfContext {
             spare_phdr,
             pt_phdr_offset,
             occupied_file_ranges,
+            phdr_room_end: room_for_the_table(&elf),
             appended: appended_data(&elf, data.len()),
         })
     }
@@ -463,6 +467,57 @@ fn find_text_section(elf: &Elf) -> Option<TextSection> {
         }
     }
     None
+}
+
+/// The file offset up to which the bytes behind the program header table are in memory
+/// next to the table once the file is loaded, and are nobody else's.
+///
+/// A loader and the program itself read the table from memory (`AT_PHDR`,
+/// `dl_iterate_phdr`), where the loadable segment that holds it has put it. An entry that
+/// is appended to the table has to be there as well: behind the end of that segment's
+/// contents it would be in the file and not in memory, and whoever reads as many entries
+/// as the header counts would read what lies behind the segment instead. The contents of
+/// a segment without zero-filled memory behind them are mapped up to the end of their
+/// page, so the room reaches that far (4 KiB, the smallest page there is). It ends where
+/// the contents of another loadable segment begin: those bytes are that segment's.
+///
+/// `None` when no loadable segment holds the whole table.
+fn room_for_the_table(elf: &Elf) -> Option<u64> {
+    const PAGE: u64 = 4096;
+    let loads = || {
+        elf.program_headers
+            .iter()
+            .filter(|ph| ph.p_type == program_header::PT_LOAD && ph.p_filesz > 0)
+    };
+    let table = elf.header.e_phoff;
+    let table_len = elf.program_headers.len() as u64 * u64::from(elf.header.e_phentsize);
+    let table_end = table.checked_add(table_len)?;
+    let holds = |ph: &&goblin::elf::ProgramHeader| {
+        ph.p_offset <= table
+            && ph
+                .p_offset
+                .checked_add(ph.p_filesz)
+                .is_some_and(|end| table_end <= end)
+    };
+    let holder = loads().find(holds)?;
+    let contents_end = holder.p_offset + holder.p_filesz;
+    let mapped_end = if holder.p_memsz == holder.p_filesz {
+        contents_end.checked_next_multiple_of(PAGE)?
+    } else {
+        contents_end
+    };
+    // Another segment whose contents begin behind the table ends the room, and one whose
+    // contents the table lies in leaves none.
+    let others = loads().filter(|ph| !std::ptr::eq(*ph, holder));
+    let end = others.fold(mapped_end, |end, ph| {
+        let other_end = ph.p_offset.saturating_add(ph.p_filesz);
+        if other_end <= table_end {
+            end
+        } else {
+            end.min(ph.p_offset.max(table_end))
+        }
+    });
+    Some(end)
 }
 
 /// The `PT_NOTE` entry that can become the entry of the new segment, and whether its notes
@@ -2293,6 +2348,7 @@ mod tests {
     use super::{
         AllocEntryKind, Elf, ElfContext, MergeableLoads, PT_GNU_PROPERTY, find_allocator_symbols,
         find_mergeable_loads, find_note_segment, holds_build_id, program_header,
+        room_for_the_table,
     };
 
     /// Program header table of an ELF64 file: (offset, entry size, count).
@@ -2885,6 +2941,63 @@ mod tests {
             merged(&[shifted(library[0]), shifted(library[1])], 0x4000),
             Some(0)
         );
+    }
+
+    /// An entry can be appended to the program header table where a loader has the bytes
+    /// in memory next to the table, and where they are no other segment's.
+    #[test]
+    fn the_room_behind_the_table_ends_where_the_loader_stops_seeing_it() {
+        let library = segments_of_a_library();
+        let room = |entries: &[Entry]| {
+            let file = file_with_segments(entries, 0x4000);
+            let elf = Elf::parse(&file).expect("the file parses");
+            room_for_the_table(&elf)
+        };
+        // The headers of a library, 0x2c0 bytes with the table at 64: the page they end
+        // in is mapped from the file, up to its end.
+        assert_eq!(room(&library), Some(0x1000));
+        // With zero-filled memory behind the contents, the rest of the page is zeros in
+        // memory: the room ends with the contents.
+        let with_bss = Entry {
+            memsz: 0x400,
+            ..library[0]
+        };
+        assert_eq!(room(&[with_bss, library[1]]), Some(0x2c0));
+        // Another segment has its contents from 0x300 of the file: they are its own.
+        let near = Entry {
+            vaddr: 0x1300,
+            ..load(R | X, 0x300, 0x10b)
+        };
+        assert_eq!(room(&[library[0], near]), Some(0x300));
+        // One whose contents begin inside the table leaves no room, and one that lies in
+        // front of the table (or holds nothing in the file) changes nothing.
+        let table_end = 64 + 2 * 56;
+        let over = Entry {
+            vaddr: 0x2000,
+            ..load(R, 0x60, 0x400)
+        };
+        assert_eq!(room(&[library[0], over]), Some(table_end));
+        let in_front = Entry {
+            vaddr: 0x3000,
+            ..load(R, 0x10, 0x20)
+        };
+        assert_eq!(room(&[library[0], in_front]), Some(0x1000));
+        let empty = Entry {
+            filesz: 0,
+            ..load(R | W, 0x400, 0x100)
+        };
+        assert_eq!(room(&[library[0], empty]), Some(0x1000));
+        // The segment has to hold the whole table: one that ends inside it does not, and
+        // neither does a file whose segments begin behind the table.
+        let short = load(R, 0, 64 + 56);
+        assert_eq!(room(&[short, library[1]]), None);
+        assert_eq!(room(&library[1..]), None);
+        // What is no loadable segment holds nothing for a loader.
+        let notes = Entry {
+            p_type: program_header::PT_NOTE,
+            ..library[0]
+        };
+        assert_eq!(room(&[notes, library[1]]), None);
     }
 
     /// What lies behind everything the headers describe was appended to the file. A file as
