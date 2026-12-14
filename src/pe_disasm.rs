@@ -428,6 +428,8 @@ pub fn find_basic_blocks_pe(
     // the exports are all the headers name, and one unresolved jump (a tail call through a
     // register is enough) would taint nearly all of the text; the targets of direct calls
     // stand in.
+    // (What the headers name, for the second look at the plan below.)
+    let named_starts = hints.function_starts.clone();
     let mut function_starts = hints.function_starts;
     if ctx.pdata_functions.is_empty() {
         function_starts.extend(direct_call_targets(&swept, &region));
@@ -499,6 +501,16 @@ pub fn find_basic_blocks_pe(
         },
         &swept,
         &leaders,
+    );
+    // A second look at the plan: the code is followed from the entries that the headers
+    // name, and a patch that does not agree with where its instructions begin and end is
+    // withdrawn.
+    crate::x86_descent::withdraw_what_disagrees(
+        &mut result,
+        code,
+        region.va,
+        bitness,
+        &named_starts,
     );
 
     for &va in &leaders {

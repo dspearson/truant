@@ -358,7 +358,7 @@ pub fn dotnet_templates(
 /// conditional jump, the callee of a call, and the fallback of an `xbegin`, which is
 /// entered when a transaction aborts. The instruction after a call is *not* one: the
 /// window rules deal with return addresses instead.
-fn direct_target(instr: &Instruction) -> Option<u64> {
+pub(crate) fn direct_target(instr: &Instruction) -> Option<u64> {
     match instr.flow_control() {
         FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
             Some(instr.near_branch_target())
@@ -899,7 +899,7 @@ pub fn tainted_ranges(
 /// True if the instruction behind `instr` runs once `instr` has: not behind a jump that
 /// is always taken, a return, or an instruction that only traps (`ud2`, `int3`, `hlt`). A
 /// call is taken to come back, and so is a system call.
-fn runs_on(instr: &Instruction) -> bool {
+pub(crate) fn runs_on(instr: &Instruction) -> bool {
     match instr.flow_control() {
         FlowControl::UnconditionalBranch
         | FlowControl::IndirectBranch

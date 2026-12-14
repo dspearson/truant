@@ -708,6 +708,20 @@ Things to know:
     fills when it starts. With every byte of the text taken for code, those numbers were decoded
     as instructions that run on into the routine, and a patch landed in the middle of the
     routine's first instruction: a rewritten `bun` died at its first line of JavaScript.
+- The finished plan of patches is looked at a second time (x86 and x86-64, in ELF, PE and Mach-O
+  files). The patches go where the linear sweep has the start of a block, and the sweep decodes
+  every byte of the text. A byte of data inside a function, which the code jumps over, is
+  decoded with the code; what follows it is decoded out of step until the sweep happens to meet
+  the real instructions again, and out of step a block can begin in the middle of a real
+  instruction. So the code is followed once more from the entries that are certain (what runs
+  on, what is jumped to and what is called; nothing else is decoded), and a patch whose first
+  or last displaced byte lies inside an instruction found that way, or that lies over a place
+  the code jumps to, is withdrawn with a warning (`N patch(es) withdrawn: ...`). The block
+  reports no coverage, and the code stays what it was. In a program with one such byte in a
+  function, a patch went over the number that a `mov` loads, and the rewritten program
+  computed something else. Of the 11,199 programs and libraries of the system this was counted
+  on, two have patches withdrawn: a prebuilt image library with the hand-written assembly of
+  several codecs in it (211 patches) and one program (1 patch).
 - The coverage code runs on the stack of the program: at every block it uses 152 bytes below the
   stack pointer on x86-64 (it steps over the 128 bytes of the red zone first) and 32 bytes on
   AArch64 (96 in a Go program, see below).
@@ -1110,6 +1124,7 @@ behind a pipe from being started.
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
 | `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
+| `data_in_function_e2e` | A function with a byte of data in it that the code jumps over: the patch that the sweep, out of step behind that byte, plans in the middle of an instruction is withdrawn, and the program computes what it computed |
 | `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes |
 | `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |

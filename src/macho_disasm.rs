@@ -364,6 +364,14 @@ pub fn find_basic_blocks_macho(
         &swept,
         &leaders,
     );
+    // A second look at the plan: the code is followed from the functions that the file
+    // names, and a patch that does not agree with where its instructions begin and end is
+    // withdrawn.
+    let mut named_starts = hints.function_starts.clone();
+    if region.contains(ctx.entry_point) {
+        named_starts.insert(ctx.entry_point);
+    }
+    crate::x86_descent::withdraw_what_disagrees(&mut result, code, region.va, 64, &named_starts);
 
     tracing::info!(
         "found {} instrumentable basic blocks ({} entry points; {} jump-table targets, \

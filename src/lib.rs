@@ -41,6 +41,7 @@ pub mod traits;
 pub mod trampoline;
 mod v8_builtins;
 pub mod x86_blocks;
+mod x86_descent;
 pub mod x86_reloc;
 
 pub use arch::{X86_64Disassembler, X86_64TrampolineGenerator};

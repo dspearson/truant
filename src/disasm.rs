@@ -32,6 +32,10 @@ pub enum SkipReason {
     /// The program has to find the address of an instruction that faults (a Go program),
     /// and every possible place for the patch holds an instruction that can.
     FaultInWindow,
+    /// Followed from its entries, the code has no instruction boundary where the patch
+    /// was to begin or end, or enters the bytes it was to displace (see
+    /// [`crate::x86_descent`]): the patch was withdrawn.
+    DisagreesWithTheCode,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -55,6 +59,9 @@ impl std::fmt::Display for SkipReason {
             }
             Self::FaultInWindow => {
                 write!(f, "instruction that can fault and must stay where it is")
+            }
+            Self::DisagreesWithTheCode => {
+                write!(f, "the code, followed from its entries, has no such block")
             }
         }
     }
@@ -465,6 +472,17 @@ pub fn find_basic_blocks(
         &swept,
         &leaders,
     );
+    // A second look at the plan: the code is followed from the entries that are certain,
+    // and a patch that does not agree with where its instructions begin and end is
+    // withdrawn.
+    let certain: BTreeSet<u64> = hints
+        .certain
+        .iter()
+        .chain(&from_other_code)
+        .chain(&probes)
+        .copied()
+        .collect();
+    crate::x86_descent::withdraw_what_disagrees(&mut result, code, region.va, 64, &certain);
 
     tracing::info!(
         "found {} instrumentable basic blocks ({} entry points; {} jump-table targets, \
