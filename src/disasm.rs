@@ -123,13 +123,41 @@ impl CodeFacts {
 pub struct DisassemblyResult {
     pub blocks: Vec<BasicBlock>,
     pub skipped: Vec<(u64, SkipReason)>,
+    /// The blocks that are shorter than a patch, with their length in bytes: they get no
+    /// patch and report no coverage of their own. (On AArch64 a patch is one instruction
+    /// and there are none.)
+    pub short: Vec<(u64, u8)>,
     /// Facts about the code for later consistency checks, when the builder has them.
     pub facts: Option<CodeFacts>,
 }
 
 impl DisassemblyResult {
+    /// What to say about the blocks that are too short for a patch, when there are any:
+    /// how many they are among the blocks that were found, and how long.
+    pub fn short_block_summary(&self) -> Option<String> {
+        if self.short.is_empty() {
+            return None;
+        }
+        let found = self.blocks.len() + self.skipped.len() + self.short.len();
+        let of_length = |bytes: u8| self.short.iter().filter(|&&(_, len)| len == bytes).count();
+        Some(format!(
+            "{} of the {} basic blocks ({}%) are shorter than a patch (five bytes) and report \
+             no coverage of their own: {} of one byte, {} of two, {} of three, {} of four",
+            self.short.len(),
+            found,
+            self.short.len() * 100 / found,
+            of_length(1),
+            of_length(2),
+            of_length(3),
+            of_length(4),
+        ))
+    }
+
     /// Log a summary of skipped blocks. Warns if >30% were skipped.
     pub fn log_skip_summary(&self) {
+        if let Some(summary) = self.short_block_summary() {
+            tracing::info!("{summary}");
+        }
         let total = self.blocks.len() + self.skipped.len();
         if self.skipped.is_empty() || total == 0 {
             return;

@@ -988,6 +988,7 @@ pub fn emit_blocks(
 ) -> DisassemblyResult {
     let text = input.text;
     let mut blocks = Vec::new();
+    let mut short: Vec<(u64, u8)> = Vec::new();
     let mut skipped: Vec<(u64, SkipReason)> = sweep
         .gaps
         .iter()
@@ -1043,8 +1044,17 @@ pub fn emit_blocks(
             }
         };
         let Some((at, total)) = placed else {
-            if let Some(reason) = refusal {
-                skipped.push((start, reason));
+            match refusal {
+                Some(reason) => skipped.push((start, reason)),
+                // The whole block is shorter than a patch.
+                None => {
+                    let bytes: usize = insns[first..]
+                        .iter()
+                        .take_while(|i| i.ip() < block_end)
+                        .map(|i| i.len())
+                        .sum();
+                    short.push((start, bytes.min(PATCH_LEN) as u8));
+                }
             }
             continue;
         };
@@ -1069,6 +1079,7 @@ pub fn emit_blocks(
     DisassemblyResult {
         blocks,
         skipped,
+        short,
         facts: None,
     }
 }
@@ -2036,6 +2047,28 @@ mod tests {
         let r = emit(&code, &[TEXT_VA + 2], &tainted);
         let starts: Vec<u64> = r.blocks.iter().map(|b| b.va).collect();
         assert_eq!(starts, vec![TEXT_VA + 2]);
+        assert_eq!(r.short, vec![(TEXT_VA, 2)]);
+    }
+
+    #[test]
+    fn blocks_shorter_than_a_patch_are_counted() {
+        // jmp to the next instruction (two bytes) ; ret (one byte) ; mov eax, 1 ; ret.
+        let code = [0xEB, 0x00, RET, 0xB8, 1, 0, 0, 0, RET];
+        let r = emit(&code, &[], &[]);
+        let starts: Vec<u64> = r.blocks.iter().map(|b| b.va).collect();
+        assert_eq!(starts, vec![TEXT_VA + 3]);
+        assert_eq!(r.short, vec![(TEXT_VA, 2), (TEXT_VA + 2, 1)]);
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        let said = r.short_block_summary().expect("a summary");
+        assert!(said.starts_with("2 of the 3 basic blocks (66%)"), "{said}");
+        assert!(
+            said.ends_with("1 of one byte, 1 of two, 0 of three, 0 of four"),
+            "{said}"
+        );
+
+        // Nothing is said where every block has room for its patch.
+        let r = emit(&[0xB8, 1, 0, 0, 0, RET], &[], &[]);
+        assert!(r.short.is_empty() && r.short_block_summary().is_none());
     }
 
     #[test]

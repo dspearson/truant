@@ -637,6 +637,11 @@ Things to know:
   everything before them falls through to them: in such a function the patch goes to the first
   instruction of five bytes or more. A block is skipped when no place in it will do, and the
   skipped count is reported.
+- A block that is shorter than the five bytes of a patch gets none and reports no coverage of
+  its own (x86 and x86-64; on AArch64 a patch is one instruction). That is between a twentieth
+  and a tenth of the blocks of the programs this was measured on: 8% in git, cargo and the
+  library of Node, 5% in python3, 10% in the C library. Most of them are two to four bytes
+  long. The rewrite says how many there are and how long.
 - Only what a file names as a function is instrumented, where the file names its functions. An
   ELF file says where its functions are through its unwind tables (`.eh_frame`, which a stripped
   file keeps) and through its function symbols. When these cover at least half of the text, what

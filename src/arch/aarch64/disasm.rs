@@ -913,6 +913,7 @@ impl Disassembler for AArch64Disassembler {
         );
 
         Ok(DisassemblyResult {
+            short: Vec::new(),
             blocks,
             skipped,
             facts: None,
