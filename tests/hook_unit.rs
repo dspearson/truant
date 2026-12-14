@@ -182,6 +182,7 @@ fn test_hook_coverage_excluded_at_hook_site() {
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: None,
         no_coverage: false,
     };
@@ -236,6 +237,7 @@ fn test_hook_error_symbol_not_found() {
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: Some(hooks_toml.clone()),
         no_coverage: false,
     };
@@ -321,6 +323,7 @@ fn test_hook_chaining_mixed_modes_supported() {
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: Some(hooks_toml.clone()),
         no_coverage: false,
     };
@@ -358,6 +361,7 @@ fn test_hook_error_handler_without_library() {
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: Some(hooks_toml.clone()),
         no_coverage: false,
     };

@@ -53,6 +53,7 @@ fn try_rewrite(
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: Some(hooks.to_path_buf()),
         no_coverage,
     };

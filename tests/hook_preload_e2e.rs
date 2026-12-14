@@ -572,6 +572,7 @@ fn handler_names_must_be_c_identifiers() {
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: Some(hooks),
         no_coverage: true,
     };

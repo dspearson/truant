@@ -147,6 +147,24 @@ fn main() -> Result<()> {
                     "Only instrument functions whose symbol name contains one of these \
                      strings (ELF and Mach-O)",
                 ),
+        )
+        .arg(
+            Arg::new("only")
+                .long("only")
+                .num_args(1..)
+                .value_name("RANGE")
+                .help(
+                    "Only patch the blocks that begin in one of these address ranges: \
+                     0xSTART-0xEND (the end is not part of it), 0xSTART+LENGTH, or 0xADDRESS \
+                     for one block",
+                ),
+        )
+        .arg(
+            Arg::new("exclude")
+                .long("exclude")
+                .num_args(1..)
+                .value_name("RANGE")
+                .help("Patch no block that begins in one of these address ranges (as --only)"),
         );
 
     let matches = cli.get_matches();
@@ -283,6 +301,23 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
     // The deferred forkserver is a forkserver: without one there is nothing to defer.
     let defer = persistent_addr.is_some() && !no_defer && !no_forkserver;
 
+    let ranges = |name: &str| -> Vec<(u64, u64)> {
+        matches
+            .get_many::<String>(name)
+            .into_iter()
+            .flatten()
+            .map(|text| {
+                truant::PatchFilter::parse_range(text).unwrap_or_else(|why| {
+                    eprintln!("error: --{name}: {why}");
+                    std::process::exit(2);
+                })
+            })
+            .collect()
+    };
+    let patch_filter = truant::PatchFilter {
+        only: ranges("only"),
+        exclude: ranges("exclude"),
+    };
     let instrument_modules: Option<Vec<String>> = matches
         .get_many::<String>("instrument_modules")
         .map(|vals| vals.cloned().collect());
@@ -304,6 +339,7 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
         #[cfg(feature = "coverage")]
         validate,
         instrument_modules,
+        patch_filter,
         hooks,
         no_coverage,
     };

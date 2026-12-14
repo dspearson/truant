@@ -735,6 +735,7 @@ int main(void) {
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: None,
         no_coverage: false,
     };
@@ -801,6 +802,7 @@ fn pe_heap_san_import_count_increases() {
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: None,
         no_coverage: false,
     };
@@ -1310,6 +1312,7 @@ int main(void) {
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: None,
         no_coverage: false,
     };
@@ -1359,6 +1362,7 @@ fn pe32_heap_san_import_injected() {
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: None,
         no_coverage: false,
     };

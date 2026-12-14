@@ -356,6 +356,19 @@ size ends at the next function. An imported function names no code in the file, 
 matches nothing is an error. The filter needs symbols, so it does nothing useful on a stripped
 executable; it is refused for PE files.
 
+`--only` and `--exclude` choose the blocks by address instead, in any file format: each takes
+one or more ranges, written `0xSTART-0xEND` (the end is not part of the range), `0xSTART+LENGTH`,
+or `0xADDRESS` for the one block whose patch begins there. With `--only`, only blocks that begin
+in one of its ranges are patched; no block that begins in a range of `--exclude` is. Both go by
+the address at which a patch begins, and both are applied to the finished plan: what is safe to
+patch is decided for the whole text first. A choice that leaves no block is an error. They are
+for leaving code alone that must not be touched, and for finding the patch that a program does
+not survive: halve the ranges until one block is left.
+
+```
+truant target -o target.cov --only 0x401000-0x420000 --exclude 0x40a3f0
+```
+
 Things to know:
 
 - Run truant on the original binary with every option you want at once. The output of a rewrite

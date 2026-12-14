@@ -30,6 +30,7 @@ fuzz_target!(|data: &[u8]| {
         defer: false,
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: None,
         no_coverage: flags & 0x80 != 0,
     };

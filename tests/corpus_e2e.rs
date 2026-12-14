@@ -460,6 +460,7 @@ fn try_rewrite_no_cov(
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: Some(hooks.to_path_buf()),
         no_coverage: true,
     };
@@ -495,6 +496,7 @@ fn try_rewrite_hooked(
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: Some(hooks.to_path_buf()),
         no_coverage: false,
     };
@@ -573,6 +575,7 @@ fn corpus_coverage_rewrite_preserves_behaviour() {
             #[cfg(feature = "coverage")]
             validate: false,
             instrument_modules: None,
+            patch_filter: Default::default(),
             hooks: None,
             no_coverage: false,
         };

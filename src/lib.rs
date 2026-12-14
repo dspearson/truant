@@ -69,6 +69,64 @@ pub const GO_HOOK_WARNING: &str = "hooks in a Go program are not reliable: the h
     on it, and a return hook leaves a return address on that stack which the Go runtime does \
     not know (see \"Go programs\" in the README)";
 
+/// Which of the blocks that could get a coverage patch do get one, by the address at which
+/// the patch would begin. Ranges are `[start, end)`.
+///
+/// The filter is applied to the finished plan: what is safe to patch is decided for the
+/// whole text first. It is for finding out which patch a program does not survive, and for
+/// leaving code alone that must not be touched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PatchFilter {
+    /// If not empty: only blocks whose patch begins in one of these ranges.
+    pub only: Vec<(u64, u64)>,
+    /// No block whose patch begins in one of these ranges.
+    pub exclude: Vec<(u64, u64)>,
+}
+
+impl PatchFilter {
+    /// True if the filter lets every block through.
+    pub fn is_empty(&self) -> bool {
+        self.only.is_empty() && self.exclude.is_empty()
+    }
+
+    /// True if a block whose patch begins at `va` is to be patched.
+    pub fn allows(&self, va: u64) -> bool {
+        let within =
+            |ranges: &[(u64, u64)]| ranges.iter().any(|&(start, end)| start <= va && va < end);
+        (self.only.is_empty() || within(&self.only)) && !within(&self.exclude)
+    }
+
+    /// A range as it is written on the command line: `0xSTART-0xEND` (the end is not part
+    /// of it), `0xSTART+LENGTH`, or `0xADDRESS` for the one block that begins there.
+    /// Numbers are hexadecimal with `0x` and decimal without.
+    pub fn parse_range(text: &str) -> std::result::Result<(u64, u64), String> {
+        let number = |text: &str| {
+            let text = text.trim();
+            let parsed = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                Some(hex) => u64::from_str_radix(hex, 16),
+                None => text.parse(),
+            };
+            parsed.map_err(|_| format!("`{text}` is no address"))
+        };
+        let (start, end) = if let Some((start, end)) = text.split_once('-') {
+            (number(start)?, number(end)?)
+        } else if let Some((start, length)) = text.split_once('+') {
+            let start = number(start)?;
+            let end = start
+                .checked_add(number(length)?)
+                .ok_or_else(|| format!("`{text}` runs over the end of the address space"))?;
+            (start, end)
+        } else {
+            let start = number(text)?;
+            (start, start.saturating_add(1))
+        };
+        if start >= end {
+            return Err(format!("`{text}` is an empty range"));
+        }
+        Ok((start, end))
+    }
+}
+
 /// Configuration for the rewrite operation.
 #[derive(Debug, Clone)]
 pub struct RewriteConfig {
@@ -106,6 +164,8 @@ pub struct RewriteConfig {
     /// Restrict coverage instrumentation to functions matching these module name substrings.
     /// None = instrument all blocks (default).
     pub instrument_modules: Option<Vec<String>>,
+    /// Which of the blocks that could get a coverage patch do get one, by address.
+    pub patch_filter: PatchFilter,
     /// Path to hook specification TOML file for arbitrary function hooking.
     pub hooks: Option<PathBuf>,
     /// Hook-only mode: apply hooks without coverage instrumentation.
@@ -352,6 +412,7 @@ pub fn validate_with_timeout(
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: config.instrument_modules.clone(),
+        patch_filter: config.patch_filter.clone(),
         hooks: config.hooks.clone(),
         no_coverage: config.no_coverage,
     };
@@ -750,11 +811,29 @@ fn rewrite_impl(
         let result = disasm
             .find_basic_blocks(&data, &*ctx, &config.instrument_modules)
             .context("basic block detection failed")?;
+        let mut result = result;
         result.log_skip_summary();
         tracing::info!(
             "detected {} instrumentable basic blocks",
             result.blocks.len()
         );
+        // What the user asked to have patched, or not patched. The analysis above went by
+        // the whole text all the same.
+        if !config.patch_filter.is_empty() {
+            let all = result.blocks.len();
+            result
+                .blocks
+                .retain(|block| config.patch_filter.allows(block.va));
+            if result.blocks.is_empty() && all > 0 {
+                return Err(TruantError::InvalidConfig(format!(
+                    "--only / --exclude leave none of the {all} blocks to be patched"
+                )));
+            }
+            tracing::info!(
+                "--only / --exclude leave {} of the {all} blocks to be patched",
+                result.blocks.len()
+            );
+        }
         code_facts = result.facts;
         if config.no_coverage {
             Vec::new()
@@ -1581,6 +1660,61 @@ fn codesign(program: &Path, file: &Path, identifier: &std::ffi::OsStr) -> Result
 
 #[cfg(test)]
 mod tests {
+    /// The address filter of coverage patches: ranges as they are written, and which
+    /// blocks they let through.
+    #[test]
+    fn the_filter_of_patches_goes_by_where_a_patch_begins() {
+        let range = PatchFilter::parse_range;
+        assert_eq!(range("0x1000-0x2000"), Ok((0x1000, 0x2000)));
+        assert_eq!(range("0x1000+0x20"), Ok((0x1000, 0x1020)));
+        assert_eq!(range("0X1000+32"), Ok((0x1000, 0x1020)));
+        assert_eq!(range("4096"), Ok((4096, 4097)));
+        assert_eq!(range("0xfffffffffffffffe"), Ok((u64::MAX - 1, u64::MAX)));
+        for bad in [
+            "",
+            "x",
+            "0x",
+            "0x10-",
+            "-0x10",
+            "0x20-0x10",
+            "0x10-0x10",
+            "0x10+0",
+            "1+2+3",
+        ] {
+            assert!(range(bad).is_err(), "{bad}");
+        }
+        assert!(range("0xffffffffffffffff+2").is_err());
+
+        let everything = PatchFilter::default();
+        assert!(everything.is_empty());
+        assert!(everything.allows(0) && everything.allows(u64::MAX));
+        let filter = PatchFilter {
+            only: vec![(0x1000, 0x2000), (0x3000, 0x3001)],
+            exclude: vec![(0x1800, 0x1900)],
+        };
+        assert!(!filter.is_empty());
+        for (va, allowed) in [
+            (0xfff, false),
+            (0x1000, true),
+            (0x17ff, true),
+            (0x1800, false),
+            (0x18ff, false),
+            (0x1900, true),
+            (0x1fff, true),
+            (0x2000, false),
+            (0x3000, true),
+            (0x3001, false),
+        ] {
+            assert_eq!(filter.allows(va), allowed, "{va:#x}");
+        }
+        // Without `only`, everything that is not excluded.
+        let filter = PatchFilter {
+            only: Vec::new(),
+            exclude: vec![(0x1800, 0x1900)],
+        };
+        assert!(filter.allows(0) && !filter.allows(0x1800) && filter.allows(0x1900));
+    }
+
     use super::*;
 
     /// `cmd.status()` for a program that was only just written. While another test thread
@@ -1786,6 +1920,7 @@ mod tests {
             #[cfg(feature = "coverage")]
             validate: false,
             instrument_modules: None,
+            patch_filter: Default::default(),
             hooks: None,
             no_coverage: false,
         };
@@ -2024,6 +2159,7 @@ mod tests {
             #[cfg(feature = "coverage")]
             validate: false,
             instrument_modules: None,
+            patch_filter: Default::default(),
             hooks: None,
             no_coverage: false,
         };
@@ -2107,6 +2243,7 @@ mod tests {
             #[cfg(feature = "coverage")]
             validate: false,
             instrument_modules: None,
+            patch_filter: Default::default(),
             hooks: None,
             no_coverage: false,
         };
@@ -2248,6 +2385,7 @@ int main(int argc, char **argv) {
                 persistent_count: 1000,
                 defer: false,
                 instrument_modules: None,
+                patch_filter: Default::default(),
                 hooks: None,
                 no_coverage: false,
             };
@@ -2311,6 +2449,7 @@ int main(int argc, char **argv) {
             #[cfg(feature = "coverage")]
             validate: false,
             instrument_modules: None,
+            patch_filter: Default::default(),
             hooks: None,
             no_coverage: false,
         };
@@ -2613,6 +2752,7 @@ int main(int argc, char **argv) {
             #[cfg(feature = "coverage")]
             validate: false,
             instrument_modules: None,
+            patch_filter: Default::default(),
             hooks: None,
             no_coverage: false,
         };
@@ -2725,6 +2865,7 @@ int main(int argc, char **argv) {
             #[cfg(feature = "coverage")]
             validate: false,
             instrument_modules: None,
+            patch_filter: Default::default(),
             hooks: None,
             no_coverage: false,
         };
@@ -2822,6 +2963,7 @@ int main(int argc, char **argv) {
             #[cfg(feature = "coverage")]
             validate: false,
             instrument_modules: None,
+            patch_filter: Default::default(),
             hooks: None,
             no_coverage: false,
         };

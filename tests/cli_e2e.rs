@@ -377,3 +377,88 @@ fn an_option_that_needs_another_one_is_refused_without_it() {
         assert!(!out_path.exists(), "{args:?}: nothing may be written");
     }
 }
+
+/// `--only` and `--exclude` choose the blocks that get a coverage patch by their
+/// addresses; the program runs the same with any choice.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn only_and_exclude_choose_the_blocks_that_are_patched() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let src = "#include <stdio.h>\nint main(int c, char **v) { for (int i = 0; i < c + 2; i++) printf(\"%d %s\\n\", i, v[0] ? \"x\" : \"y\"); return c; }\n";
+    let original = compile_bin_flags(dir.path(), "filtered", src, &["-O1"]);
+    let image = std::fs::read(&original).unwrap();
+    let elf = goblin::elf::Elf::parse(&image).unwrap();
+    let text = elf
+        .section_headers
+        .iter()
+        .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".text"))
+        .unwrap();
+    let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
+    let middle = start + text.sh_size / 2;
+    let blocks = |filter: truant::PatchFilter| {
+        let rewritten = dir.path().join("filtered.cov");
+        let config = truant::RewriteConfig {
+            patch_filter: filter,
+            ..coverage_config(&original, &rewritten)
+        };
+        let result = truant::rewrite(&config).map_err(|err| format!("{err:#}"))?;
+        assert_same_behaviour(&original, &rewritten, &[]);
+        Ok::<usize, String>(result.blocks_instrumented)
+    };
+    let filter = |only: &[(u64, u64)], exclude: &[(u64, u64)]| truant::PatchFilter {
+        only: only.to_vec(),
+        exclude: exclude.to_vec(),
+    };
+    let all = blocks(filter(&[], &[])).unwrap();
+    assert!(all >= 4, "{all} blocks");
+    assert_eq!(blocks(filter(&[(start, end)], &[])), Ok(all));
+    // A choice that leaves nothing is an error that says so.
+    for nothing in [
+        filter(&[], &[(start, end)]),
+        filter(&[(end, end + 0x1000)], &[]),
+    ] {
+        let err = blocks(nothing).expect_err("nothing is left to patch");
+        assert!(
+            err.contains(&format!("leave none of the {all} blocks")),
+            "{err}"
+        );
+    }
+    let (low, high) = (
+        blocks(filter(&[(start, middle)], &[])).unwrap(),
+        blocks(filter(&[], &[(start, middle)])).unwrap(),
+    );
+    assert!(
+        low > 0 && high > 0 && low + high == all,
+        "{low} + {high} of {all}"
+    );
+
+    // The same from the command line, and a range that is none.
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_truant"))
+            .args(args)
+            .arg("-o")
+            .arg(dir.path().join("cli.cov"))
+            .arg(&original)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("run truant")
+    };
+    let half = format!("{start:#x}-{middle:#x}");
+    let out = run(&["--only", &half]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains(&format!("leave {low} of the {all} blocks")),
+        "{said}"
+    );
+    let out = run(&["--exclude", "0x20-0x10"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("is an empty range"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

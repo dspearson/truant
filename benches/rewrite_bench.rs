@@ -230,6 +230,7 @@ fn bench_full_pipeline(c: &mut Criterion) {
                 #[cfg(feature = "coverage")]
                 validate: false,
                 instrument_modules: None,
+                patch_filter: Default::default(),
                 hooks: None,
                 no_coverage: false,
             };

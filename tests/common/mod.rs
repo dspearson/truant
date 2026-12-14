@@ -202,6 +202,7 @@ pub fn rewrite_hooked(input: &Path, output: &Path, hooks: &Path) -> truant::Rewr
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: Some(hooks.to_path_buf()),
         no_coverage: false,
     };
@@ -223,6 +224,7 @@ pub fn rewrite_no_cov(input: &Path, output: &Path, hooks: &Path) -> truant::Rewr
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: Some(hooks.to_path_buf()),
         no_coverage: true,
     };
@@ -363,6 +365,7 @@ pub fn rewrite_pe(input: &Path, output: &Path) -> truant::RewriteResult {
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: None,
         no_coverage: false,
     };
@@ -384,6 +387,7 @@ pub fn rewrite_pe_hooked(input: &Path, output: &Path, hooks: &Path) -> truant::R
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: Some(hooks.to_path_buf()),
         no_coverage: false,
     };
@@ -405,6 +409,7 @@ pub fn rewrite_pe_no_cov(input: &Path, output: &Path, hooks: &Path) -> truant::R
         #[cfg(feature = "coverage")]
         validate: false,
         instrument_modules: None,
+        patch_filter: Default::default(),
         hooks: Some(hooks.to_path_buf()),
         no_coverage: true,
     };
