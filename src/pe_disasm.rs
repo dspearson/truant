@@ -494,6 +494,8 @@ pub fn find_basic_blocks_pe(
             tainted: &tainted,
             keep: None,
             faults_in_place,
+            // Whatever the sweep decodes is taken for code here.
+            reached: None,
         },
         &swept,
         &leaders,

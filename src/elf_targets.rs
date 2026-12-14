@@ -79,6 +79,12 @@ impl ImageView for ElfImage<'_> {
 pub struct ElfHints {
     /// Addresses in the text that may be entered indirectly.
     pub seeds: BTreeSet<u64>,
+    /// Those of the seeds that are code for certain: the entry point, what a symbol or an
+    /// unwind table names as a function, and landing pads. The others are addresses that
+    /// the data of the file holds (a pointer, a relocation, a word that happens to equal
+    /// an address of the text) and symbols without a type: mostly functions, but a table
+    /// in the text has a symbol and pointers to it as well.
+    pub certain: BTreeSet<u64>,
     /// Known function entry points, for sizing tainted functions.
     pub function_starts: BTreeSet<u64>,
     /// The ranges of the text that the file names as functions (see
@@ -101,6 +107,18 @@ pub struct HintStats {
 pub struct OtherCode {
     pub name: String,
     pub region: TextRegion,
+}
+
+/// Where `elf` has code at all, as `[start, end)`: every section that is loaded and may be
+/// run, the text and the PLT among them.
+pub fn executable_sections(elf: &Elf) -> Vec<(u64, u64)> {
+    use goblin::elf::section_header::{SHF_ALLOC, SHF_EXECINSTR};
+    let flags = u64::from(SHF_ALLOC | SHF_EXECINSTR);
+    elf.section_headers
+        .iter()
+        .filter(|sh| sh.sh_flags & flags == flags)
+        .filter_map(|sh| Some((sh.sh_addr, sh.sh_addr.checked_add(sh.sh_size)?)))
+        .collect()
 }
 
 /// The sections of `elf` that hold code, besides `text` and the PLT (whose stubs go
@@ -433,7 +451,9 @@ fn collect_in(
         |hints: &mut ElfHints, va: u64| -> bool { text.contains(va) && hints.seeds.insert(va) };
 
     // Entry point.
-    add_seed(&mut hints, ctx.entry_point);
+    if add_seed(&mut hints, ctx.entry_point) {
+        hints.certain.insert(ctx.entry_point);
+    }
 
     // Symbols.
     for sym in elf.syms.iter().chain(elf.dynsyms.iter()) {
@@ -443,6 +463,7 @@ fn collect_in(
         match sym.st_type() {
             STT_FUNC | STT_GNU_IFUNC => {
                 hints.function_starts.insert(sym.st_value);
+                hints.certain.insert(sym.st_value);
                 if add_seed(&mut hints, sym.st_value) {
                     hints.stats.symbols += 1;
                 }
@@ -459,12 +480,16 @@ fn collect_in(
     for &(start, _end) in &unwind.functions {
         if text.contains(start) {
             hints.function_starts.insert(start);
+            hints.certain.insert(start);
             if add_seed(&mut hints, start) {
                 hints.stats.fde_starts += 1;
             }
         }
     }
     for &pad in &unwind.landing_pads {
+        if text.contains(pad) {
+            hints.certain.insert(pad);
+        }
         if add_seed(&mut hints, pad) {
             hints.stats.landing_pads += 1;
         }

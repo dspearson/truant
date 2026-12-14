@@ -358,6 +358,8 @@ pub fn find_basic_blocks_macho(
             tainted: &tainted,
             keep: allowed.is_some().then_some(&keep),
             faults_in_place,
+            // Whatever the sweep decodes is taken for code here.
+            reached: None,
         },
         &swept,
         &leaders,

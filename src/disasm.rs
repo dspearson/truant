@@ -127,6 +127,10 @@ pub struct DisassemblyResult {
     /// patch and report no coverage of their own. (On AArch64 a patch is one instruction
     /// and there are none.)
     pub short: Vec<(u64, u8)>,
+    /// How many blocks get no patch because nothing that is known leads to them: in a
+    /// file that names few of its functions such a block is not taken for code (see
+    /// [`x86_blocks::reached_from`]). They are not among the skipped blocks.
+    pub unreached: usize,
     /// Facts about the code for later consistency checks, when the builder has them.
     pub facts: Option<CodeFacts>,
 }
@@ -199,6 +203,10 @@ pub struct BasicBlock {
 /// entries. Functions with an indirect jump whose table cannot be found only get
 /// single-instruction patches. See [`crate::x86_blocks`] and [`crate::elf_targets`].
 ///
+/// A file that names its functions (symbols, unwind tables) has what lies between them
+/// left alone. In a file that names few of them, only what the known entries lead to is
+/// taken for code: see [`x86_blocks::reached_from`].
+///
 /// When `instrument_modules` is `Some(names)`, only blocks within functions whose
 /// symbol name contains any of the given substrings are reported. The filter applies to
 /// the output only; safety decisions always use the whole text. Fails if no symbols match
@@ -248,19 +256,10 @@ pub fn find_basic_blocks(
 
     // Non-PIE code can take absolute addresses as immediates.
     let absolute_addresses = elf.header.e_type == goblin::elf::header::ET_EXEC;
-    let mut entries = swept.entries.clone();
-    entries.extend(x86_blocks::code_pointer_targets(
-        &swept.instructions,
-        &region,
-        absolute_addresses,
-    ));
     let other_code_ranges: Vec<(u64, u64)> = other_code
         .iter()
         .map(|other| (other.region.va, other.region.end()))
         .collect();
-    let tables = x86_blocks::resolve_jump_tables(&swept, &region, &image, &other_code_ranges);
-    entries.extend(tables.targets.iter().copied());
-    let tainted = x86_blocks::tainted_ranges(&tables.unresolved, &hints.function_starts, &region);
 
     // Code in other sections is not instrumented, but it enters the text: the cold part of
     // a function jumps back into the middle of the part it was split from. Those places
@@ -270,23 +269,21 @@ pub fn find_basic_blocks(
         text_sweep: &swept,
         image: &image,
         other_code: &other_code_ranges,
+        executable: &elf_targets::executable_sections(&elf),
         bitness: 64,
         absolute_addresses,
     };
-    let mut entered_from_other_code = 0usize;
+    let mut from_other_code: BTreeSet<u64> = BTreeSet::new();
     for (other, other_hints) in other_code.iter().zip(&hints_of_others) {
         let bytes = &data[other.region.file_offset..other.region.file_offset + other.region.size];
-        let targets =
-            x86_blocks::targets_from_other_code(&scan, bytes, other.region.va, &other_hints.seeds);
-        entered_from_other_code += targets.into_iter().filter(|&t| entries.insert(t)).count();
+        from_other_code.extend(x86_blocks::targets_from_other_code(
+            &scan,
+            bytes,
+            other.region.va,
+            &other_hints.seeds,
+        ));
     }
-
-    // A block ends at any entry or boundary.
-    let mut leaders = entries.clone();
-    leaders.extend(swept.boundaries.iter().copied());
-    // And in front of a tracing probe: a tracer writes a breakpoint there, which must not
-    // fall into the middle of a patch. (The probe is a NOP, and what follows a NOP is an
-    // entry: the block that begins at the probe is that one byte, too short for a patch.)
+    // A tracer writes a breakpoint over a tracing probe.
     let probes: BTreeSet<u64> = elf_targets::tracing_probes(&elf, data)
         .into_iter()
         .filter(|&probe| region.va <= probe && probe < region.end())
@@ -297,6 +294,49 @@ pub fn find_basic_blocks(
             probes.len()
         );
     }
+
+    // A file that names its functions says where its code is, and what lies between them
+    // is left alone (below). A file that names few of them says too little for that. In
+    // such a file only what its known entries lead to is taken for code: what the sweep
+    // decodes elsewhere may be data, and says nothing about where blocks begin.
+    let between =
+        elf_targets::between_functions(hints.function_ranges.clone(), region.va, region.end());
+    let reached = between.is_none().then(|| {
+        let also: BTreeSet<u64> = from_other_code.union(&probes).copied().collect();
+        x86_blocks::reached_from(&scan, &hints.seeds, &hints.certain, &also)
+    });
+    let of_the_whole_sweep;
+    let (mut entries, boundaries, tables) = match &reached {
+        Some(reached) => (
+            reached.entries.clone(),
+            &reached.boundaries,
+            &reached.tables,
+        ),
+        None => {
+            let mut entries = swept.entries.clone();
+            entries.extend(x86_blocks::code_pointer_targets(
+                &swept.instructions,
+                &region,
+                absolute_addresses,
+            ));
+            of_the_whole_sweep =
+                x86_blocks::resolve_jump_tables(&swept, &region, &image, &other_code_ranges);
+            entries.extend(of_the_whole_sweep.targets.iter().copied());
+            (entries, &swept.boundaries, &of_the_whole_sweep)
+        }
+    };
+    let tainted = x86_blocks::tainted_ranges(&tables.unresolved, &hints.function_starts, &region);
+    let entered_from_other_code = from_other_code
+        .iter()
+        .filter(|&&target| entries.insert(target))
+        .count();
+
+    // A block ends at any entry or boundary.
+    let mut leaders = entries.clone();
+    leaders.extend(boundaries.iter().copied());
+    // And in front of a tracing probe: a tracer writes a breakpoint there, which must not
+    // fall into the middle of a patch. (The probe is a NOP, and what follows a NOP is an
+    // entry: the block that begins at the probe is that one byte, too short for a patch.)
     leaders.extend(probes.iter().copied());
 
     // The PLT is not application code, and a jump table in the text is not code at all.
@@ -308,8 +348,6 @@ pub fn find_basic_blocks(
         .collect();
     // Nor is what lies between the functions, in a file that names its functions: padding,
     // or data that decodes as instructions like everything does on this machine.
-    let between =
-        elf_targets::between_functions(hints.function_ranges.clone(), region.va, region.end());
     let outside_functions = between.as_ref().map_or(0, Vec::len);
     excluded.extend(between.into_iter().flatten());
     // A restartable sequence has to run where its descriptor says it is, and the signature
@@ -422,6 +460,7 @@ pub fn find_basic_blocks(
             tainted: &tainted,
             keep: allowed.is_some().then_some(&keep),
             faults_in_place,
+            reached: reached.as_ref(),
         },
         &swept,
         &leaders,
@@ -438,6 +477,29 @@ pub fn find_basic_blocks(
         swept.gaps.len(),
         outside_functions,
     );
+    if let Some(reached) = &reached {
+        tracing::info!(
+            "the symbols and unwind tables of this file name less than half of its text as \
+             functions, so only what its known entries lead to is taken for code ({} of {} \
+             bytes). Of the addresses that the code takes or the data holds, {} lead on \
+             and {} lead to what does not pass for code. {} block(s) that nothing is known \
+             to enter are left as they are",
+            reached.bytes,
+            text_len,
+            reached.taken,
+            reached.refused,
+            result.unreached,
+        );
+        if reached.bytes < text_len as u64 / 2 {
+            tracing::warn!(
+                "less than half of the text of this file is known to be code ({} of {} \
+                 bytes): most of the program reports no coverage. A file with symbols or \
+                 unwind tables says where its functions are",
+                reached.bytes,
+                text_len,
+            );
+        }
+    }
     tracing::debug!("entry-point sources: {:?}", hints.stats);
     report_other_code(&other_code, text_len, entered_from_other_code);
 

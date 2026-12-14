@@ -22,6 +22,9 @@
 //!
 //! A format supplies its own *seeds* (symbols, unwind-table function starts, landing
 //! pads, pointers in data, ...), which are also resynchronisation points.
+//!
+//! The sweep takes every byte of the text for code. Where nothing else says what is code
+//! and what is data, [`reached_from`] does: only what the known entries lead to counts.
 
 use std::collections::BTreeSet;
 
@@ -351,6 +354,39 @@ pub fn dotnet_templates(
     templates
 }
 
+/// The address that `instr` names as the place it goes to: the target of a jump or of a
+/// conditional jump, the callee of a call, and the fallback of an `xbegin`, which is
+/// entered when a transaction aborts. The instruction after a call is *not* one: the
+/// window rules deal with return addresses instead.
+fn direct_target(instr: &Instruction) -> Option<u64> {
+    match instr.flow_control() {
+        FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+            Some(instr.near_branch_target())
+        }
+        // (A system call is a call as well, and names no address.)
+        FlowControl::Call if instr.is_call_near() => Some(instr.near_branch_target()),
+        FlowControl::XbeginXabortXend if instr.mnemonic() == Mnemonic::Xbegin => {
+            Some(instr.near_branch_target())
+        }
+        _ => None,
+    }
+}
+
+/// True if whatever follows `instr` starts a new block.
+fn ends_block(instr: &Instruction) -> bool {
+    matches!(
+        instr.flow_control(),
+        FlowControl::ConditionalBranch
+            | FlowControl::UnconditionalBranch
+            | FlowControl::Return
+            | FlowControl::Exception
+            | FlowControl::Interrupt
+            | FlowControl::IndirectBranch
+            | FlowControl::IndirectCall
+            | FlowControl::XbeginXabortXend
+    )
+}
+
 /// Decode `code` (mapped at `text_va`) and collect leaders.
 ///
 /// `seeds` are addresses known to be entered from elsewhere. Those inside the text
@@ -409,40 +445,13 @@ pub fn sweep(code: &[u8], text_va: u64, bitness: u32, seeds: &BTreeSet<u64>) -> 
         }
         prev_was_nop = is_nop(&instr);
 
-        let flow = instr.flow_control();
-        let mut entry = |a: u64| {
-            if in_text(a) {
-                entries.insert(a);
-            }
-        };
-        match flow {
-            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
-                entry(instr.near_branch_target());
-            }
-            // The callee is a function entry. The instruction after the call is *not*
-            // an entry: the window rules deal with return addresses instead.
-            FlowControl::Call => entry(instr.near_branch_target()),
-            // `xbegin` names a fallback address that is entered when a transaction aborts.
-            FlowControl::XbeginXabortXend if instr.mnemonic() == Mnemonic::Xbegin => {
-                entry(instr.near_branch_target());
-            }
-            _ => {}
+        if let Some(target) = direct_target(&instr).filter(|&a| in_text(a)) {
+            entries.insert(target);
         }
         // Whatever follows a block-ending instruction starts a new block. Only a branch
         // target or the like can make it an entry, and that was recorded above or by
         // whoever supplied the seeds.
-        if matches!(
-            flow,
-            FlowControl::ConditionalBranch
-                | FlowControl::UnconditionalBranch
-                | FlowControl::Return
-                | FlowControl::Exception
-                | FlowControl::Interrupt
-                | FlowControl::IndirectBranch
-                | FlowControl::IndirectCall
-                | FlowControl::XbeginXabortXend
-        ) && in_text(instr.next_ip())
-        {
+        if ends_block(&instr) && in_text(instr.next_ip()) {
             boundaries.insert(instr.next_ip());
         }
 
@@ -512,7 +521,9 @@ fn pointers_taken(
     }
 }
 
-/// What a scan of code outside the text needs to know about the file.
+/// What a scan of code needs to know about the file: of code outside the text
+/// ([`targets_from_other_code`]), and of the text for what is reached in it
+/// ([`reached_from`]).
 pub struct OtherCodeScan<'a> {
     pub text: &'a TextRegion,
     /// The sweep of the text: a jump table entry counts if an instruction starts there.
@@ -520,6 +531,9 @@ pub struct OtherCodeScan<'a> {
     pub image: &'a dyn ImageView,
     /// Where the file has code besides the text, as `[start, end)`.
     pub other_code: &'a [(u64, u64)],
+    /// Where the file has code at all, the text and the PLT included: what a jump or a
+    /// call of real code can go to ([`reached_from`]).
+    pub executable: &'a [(u64, u64)],
     pub bitness: u32,
     /// Non-PIE code can take absolute addresses as immediates.
     pub absolute_addresses: bool,
@@ -642,33 +656,62 @@ pub fn resolve_jump_tables(
     other_code: &[(u64, u64)],
 ) -> JumpTables {
     let other_code = &Ranges::new(other_code.to_vec());
-    let insns = &sweep.instructions;
     let mut out = JumpTables::default();
-
-    for (idx, jmp) in insns.iter().enumerate() {
-        let lookback = &insns[idx.saturating_sub(JUMP_LOOKBACK)..idx];
-        let Some(candidates) = table_candidates(jmp, lookback, text) else {
-            continue;
-        };
-
-        let mut resolved = false;
-        for table in candidates {
-            let (entries, read) = read_table(table, text, image, sweep, other_code);
-            if !entries.is_empty() {
-                let (base, entry_size) = table.layout();
-                if text.contains(base) {
-                    let end = base.saturating_add(read as u64 * entry_size);
-                    out.in_text.push((base, end));
-                }
-                out.targets.extend(entries);
-                resolved = true;
-            }
-        }
-        if !resolved {
-            out.unresolved.push(jmp.ip());
+    for (idx, jmp) in sweep.instructions.iter().enumerate() {
+        if let Some(found) = table_jump(sweep, idx, text, image, other_code) {
+            out.add(jmp.ip(), found);
         }
     }
     out
+}
+
+/// What the tables behind one indirect jump hold.
+struct TableJump {
+    /// The targets that were read. None: the targets of the jump are unknown.
+    targets: Vec<u64>,
+    /// The tables that lie in the text, as in [`JumpTables::in_text`].
+    in_text: Vec<(u64, u64)>,
+}
+
+impl JumpTables {
+    /// Take in what was found for the indirect jump at `jmp`.
+    fn add(&mut self, jmp: u64, found: TableJump) {
+        if found.targets.is_empty() {
+            self.unresolved.push(jmp);
+        }
+        self.targets.extend(found.targets);
+        self.in_text.extend(found.in_text);
+    }
+}
+
+/// The tables that instruction `idx` of `sweep` jumps through, read. `None` if it is no
+/// jump through a table (see [`table_candidates`]).
+fn table_jump(
+    sweep: &Sweep,
+    idx: usize,
+    text: &TextRegion,
+    image: &dyn ImageView,
+    other_code: &Ranges,
+) -> Option<TableJump> {
+    let insns = &sweep.instructions;
+    let lookback = &insns[idx.saturating_sub(JUMP_LOOKBACK)..idx];
+    let candidates = table_candidates(&insns[idx], lookback, text)?;
+    let mut found = TableJump {
+        targets: Vec::new(),
+        in_text: Vec::new(),
+    };
+    for table in candidates {
+        let (entries, read) = read_table(table, text, image, sweep, other_code);
+        if !entries.is_empty() {
+            let (base, entry_size) = table.layout();
+            if text.contains(base) {
+                let end = base.saturating_add(read as u64 * entry_size);
+                found.in_text.push((base, end));
+            }
+            found.targets.extend(entries);
+        }
+    }
+    Some(found)
 }
 
 /// The tables `jmp` may go through, judged by the instructions before it. `None` if `jmp`
@@ -853,6 +896,473 @@ pub fn tainted_ranges(
     ranges
 }
 
+/// True if the instruction behind `instr` runs once `instr` has: not behind a jump that
+/// is always taken, a return, or an instruction that only traps (`ud2`, `int3`, `hlt`). A
+/// call is taken to come back, and so is a system call.
+fn runs_on(instr: &Instruction) -> bool {
+    match instr.flow_control() {
+        FlowControl::UnconditionalBranch
+        | FlowControl::IndirectBranch
+        | FlowControl::Return
+        | FlowControl::Exception => false,
+        // `int $0x80` is a system call. `int3`, `int1` and `into` are traps.
+        FlowControl::Interrupt => instr.mnemonic() == Mnemonic::Int,
+        _ => instr.mnemonic() != Mnemonic::Hlt,
+    }
+}
+
+/// The part of a sweep that the entries which are known lead to: see [`reached_from`].
+pub struct Reached {
+    /// For every instruction of the sweep, in its order, whether it is reached.
+    instructions: Vec<bool>,
+    /// The entries that the reached part of the sweep has: what [`Sweep::entries`],
+    /// [`code_pointer_targets`] and the targets of [`resolve_jump_tables`] are together
+    /// for a sweep that is taken whole.
+    pub entries: BTreeSet<u64>,
+    /// [`Sweep::boundaries`], of the reached instructions alone.
+    pub boundaries: BTreeSet<u64>,
+    /// The jump tables of the reached jumps: their targets, and the jumps whose targets
+    /// are unknown. The tables that lie in the text are those of every jump of the sweep:
+    /// a table is not patched, whoever uses it.
+    pub tables: JumpTables,
+    /// What the instructions that are not reached branch to, call, take the address of
+    /// and jump to through a table. Those are no entries and start no block: they may
+    /// come from data. They may also be what they look like (a function whose address is
+    /// only ever taken is not reached, and it calls others), so no patch reaches over one.
+    pub kept_clear: BTreeSet<u64>,
+    /// How many bytes of the text the reached instructions are.
+    pub bytes: u64,
+    /// How many addresses that are not certain to be code (the code takes them, or the
+    /// data of the file holds them) led on, because what they lead to passes for code.
+    pub taken: usize,
+    /// How many such addresses led nowhere: what lies there does not pass for code.
+    pub refused: usize,
+}
+
+impl Reached {
+    /// Entries and boundaries together, as [`Sweep::leaders`].
+    pub fn leaders(&self) -> BTreeSet<u64> {
+        self.entries.union(&self.boundaries).copied().collect()
+    }
+
+    /// Where the reached instructions that begin with instruction `first` of `insns` end,
+    /// at `limit` at the latest: in front of the first instruction that is not reached,
+    /// or of bytes that are no instruction.
+    fn end_of_run(&self, insns: &[Instruction], first: usize, limit: u64) -> u64 {
+        let mut last = first;
+        while let Some(next) = insns.get(last + 1).filter(|next| next.ip() < limit) {
+            if !self.instructions[last + 1] || next.ip() != insns[last].next_ip() {
+                return insns[last].next_ip();
+            }
+            last += 1;
+        }
+        limit
+    }
+}
+
+/// An address in the text that an instruction takes without going there.
+struct Taken {
+    address: u64,
+    /// The register that holds the address afterwards, if it is put into one.
+    into: Option<Register>,
+}
+
+/// The address in `text` that `instr` takes the way code takes the address of a function:
+/// `lea reg, [rip+label]`, and where `absolute_addresses` is set (non-PIE code) a `mov` or
+/// a `push` of an immediate that is an address of the text. The other immediates and the
+/// absolute displacements that [`pointers_taken`] finds are operands of arithmetic and
+/// places that are read.
+fn address_taken(
+    instr: &Instruction,
+    text: &TextRegion,
+    absolute_addresses: bool,
+) -> Option<Taken> {
+    let address = match instr.mnemonic() {
+        Mnemonic::Lea if instr.is_ip_rel_memory_operand() => instr.ip_rel_memory_address(),
+        Mnemonic::Mov | Mnemonic::Push if absolute_addresses => {
+            let last = instr.op_count().checked_sub(1)?;
+            match instr.op_kind(last) {
+                OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => {
+                    instr.immediate(last)
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let into = (instr.mnemonic() != Mnemonic::Push && instr.op0_kind() == OpKind::Register)
+        .then(|| instr.op0_register().full_register());
+    text.contains(address).then_some(Taken { address, into })
+}
+
+/// True if one of the instructions that follow instruction `at` in a row reads or writes
+/// memory at an address made from `register`, before the register is given another value
+/// and before the row ends at a jump or a call. That is what is done with the address of
+/// a table, not with that of a function: `lea rdx, [rip+table]`, `mov eax, [rdx+rax*4]`.
+fn addresses_memory_next(insns: &[Instruction], at: usize, register: Register) -> bool {
+    /// How far the use of an address is looked for.
+    const AHEAD: usize = 12;
+    let same = |r: Register| r != Register::None && r.full_register() == register;
+    for pair in insns[at..].windows(2).take(AHEAD) {
+        let (before, instr) = (&pair[0], &pair[1]);
+        if instr.ip() != before.next_ip() {
+            return false;
+        }
+        let memory = (0..instr.op_count()).any(|n| instr.op_kind(n) == OpKind::Memory);
+        if memory
+            && instr.mnemonic() != Mnemonic::Lea
+            && (same(instr.memory_base()) || same(instr.memory_index()))
+        {
+            return true;
+        }
+        let replaced = instr.op0_kind() == OpKind::Register
+            && same(instr.op0_register())
+            && matches!(
+                instr.mnemonic(),
+                Mnemonic::Mov
+                    | Mnemonic::Lea
+                    | Mnemonic::Pop
+                    | Mnemonic::Movzx
+                    | Mnemonic::Movsx
+                    | Mnemonic::Movsxd
+                    | Mnemonic::Xchg
+            );
+        if replaced || instr.flow_control() != FlowControl::Next {
+            return false;
+        }
+    }
+    false
+}
+
+/// True if `instr` is one that the code of a program does not contain, so that bytes
+/// which decode as it are data: an instruction that only the kernel may run or that
+/// reads and writes ports, a far jump, call or return, a software interrupt other than
+/// the old system call, a load of a segment register or a look at the descriptor tables,
+/// and what two zero bytes decode as (`add [rax], al`).
+///
+/// `hlt` is for the kernel alone too, and it is what programs put where they must never
+/// get to: it passes.
+fn not_of_a_program(instr: &Instruction) -> bool {
+    use iced_x86::Code;
+    let mnemonic = instr.mnemonic();
+    if mnemonic == Mnemonic::Hlt {
+        return false;
+    }
+    let far = instr.is_jmp_far()
+        || instr.is_call_far()
+        || instr.is_jmp_far_indirect()
+        || instr.is_call_far_indirect();
+    let interrupt = match mnemonic {
+        Mnemonic::Int => instr.immediate8() != 0x80,
+        Mnemonic::Int1 | Mnemonic::Into => true,
+        _ => false,
+    };
+    let segment_loaded = matches!(mnemonic, Mnemonic::Mov | Mnemonic::Pop)
+        && instr.op0_kind() == OpKind::Register
+        && instr.op0_register().is_segment_register();
+    let zeros = instr.code() == Code::Add_rm8_r8
+        && instr.len() == 2
+        && instr.memory_base() == Register::RAX
+        && instr.op1_register() == Register::AL;
+    instr.is_privileged()
+        || far
+        || interrupt
+        || segment_loaded
+        || zeros
+        || matches!(
+            mnemonic,
+            Mnemonic::Retf
+                | Mnemonic::Iret
+                | Mnemonic::Iretd
+                | Mnemonic::Iretq
+                | Mnemonic::Sgdt
+                | Mnemonic::Sidt
+                | Mnemonic::Sldt
+                | Mnemonic::Str
+                | Mnemonic::Smsw
+                | Mnemonic::Lar
+                | Mnemonic::Lsl
+                | Mnemonic::Verr
+                | Mnemonic::Verw
+        )
+}
+
+/// Decides whether what an address leads to passes for code: see [`reached_from`].
+struct Claims<'a> {
+    insns: &'a [Instruction],
+    text: &'a TextRegion,
+    /// Where the file has code at all.
+    executable: Ranges,
+    /// What the code reads as data ([`read_as_data`]).
+    read: Ranges,
+    /// For every instruction, the last claim that looked at it.
+    seen_by: Vec<u32>,
+    claim: u32,
+    /// The instructions at which a claim began that did not pass.
+    refused: BTreeSet<usize>,
+}
+
+impl Claims<'_> {
+    /// So many instructions without anything that speaks against them are code.
+    const ENOUGH: usize = 100_000;
+
+    fn index_of(&self, va: u64) -> Option<usize> {
+        self.insns.binary_search_by_key(&va, |i| i.ip()).ok()
+    }
+
+    /// Whether what instruction `start` leads to passes for code. Followed is what runs
+    /// on and what is jumped to, through the instructions that are not `reached` yet (the
+    /// others have passed); a call is looked at and not followed. It does not pass when
+    ///
+    /// * the address is read as data, or the claim began there before and did not pass;
+    /// * one of the instructions is not of a program ([`not_of_a_program`]);
+    /// * one runs on into bytes that are no instruction, or over the end of the text;
+    /// * one jumps to or calls a place in the text where the sweep has no instruction,
+    ///   or a place outside the code of the file;
+    /// * one lies across an address of `out_of_step`: a place that is known to be
+    ///   entered, and where the sweep has no instruction. Data in front of that place
+    ///   was decoded into it.
+    fn passes(&mut self, start: usize, reached: &[bool], out_of_step: &BTreeSet<u64>) -> bool {
+        let passes = !self.refused.contains(&start)
+            && !self.read.contains(self.insns[start].ip())
+            && self.leads_to_code(start, reached, out_of_step);
+        if !passes {
+            self.refused.insert(start);
+        }
+        passes
+    }
+
+    /// What [`Claims::passes`] follows.
+    fn leads_to_code(
+        &mut self,
+        start: usize,
+        reached: &[bool],
+        out_of_step: &BTreeSet<u64>,
+    ) -> bool {
+        self.claim += 1;
+        let mut looked_at = 0usize;
+        let mut work = vec![start];
+        while let Some(mut at) = work.pop() {
+            while !reached[at] && std::mem::replace(&mut self.seen_by[at], self.claim) != self.claim
+            {
+                looked_at += 1;
+                if looked_at > Self::ENOUGH {
+                    return true;
+                }
+                let instr = &self.insns[at];
+                let across = out_of_step
+                    .range(instr.ip() + 1..instr.next_ip())
+                    .next()
+                    .is_some();
+                if across || not_of_a_program(instr) {
+                    return false;
+                }
+                if let Some(target) = direct_target(instr) {
+                    let goes_to_code = if self.text.contains(target) {
+                        let index = self.index_of(target);
+                        if instr.flow_control() != FlowControl::Call {
+                            work.extend(index);
+                        }
+                        index.is_some()
+                    } else {
+                        self.executable.contains(target)
+                    };
+                    if !goes_to_code {
+                        return false;
+                    }
+                }
+                if !runs_on(instr) {
+                    break;
+                }
+                match self.insns.get(at + 1) {
+                    Some(next) if next.ip() == instr.next_ip() => at += 1,
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+}
+
+/// What of the text the entries that are known lead to.
+///
+/// The sweep decodes the text from its first byte to its last, and whatever it decodes
+/// is taken for code. A file that names its functions puts that right: what lies between
+/// them is left alone. A file that names few of them has nothing to put it right with,
+/// and its text need not be code throughout. JavaScriptCore keeps the number of every
+/// operation of its interpreter in the four bytes in front of the routine for it. Decoded
+/// as instructions, those bytes run on into the routine: what follows them is decoded
+/// out of step, and a patch at such an instruction cuts a real one in two. The routine
+/// itself is reached through a table that the program fills when it starts. Nothing in
+/// the file leads to it.
+///
+/// So in such a file an instruction of the sweep counts as code only if something that is
+/// known leads to it:
+///
+/// * it is entered for certain: one of `certain` (the entry point, what a symbol or an
+///   unwind table names as a function, landing pads) or of `also` (what else is known to
+///   be entered and is no entry of the sweep: the places where other code sections enter
+///   the text, tracing probes);
+/// * or the instruction in front of it is reached and runs on into it (it is not a jump
+///   that is always taken, a return or a trap);
+/// * or a reached instruction branches to it, calls it or jumps to it through a table;
+/// * or it is an address that may be the start of code, and what it leads to passes for
+///   code ([`Claims::passes`]). Such addresses are the other `seeds` (pointers in data
+///   and in relocations, symbols without a type) and what a reached instruction takes
+///   the address of ([`address_taken`]): the address of a function that is handed on
+///   (`main` to the C library, a callback, a function literal), and just as well that
+///   of a table in the text. An address whose register is used to address memory right
+///   away is that of a table and leads nowhere.
+///
+/// An address counts where the sweep has an instruction; decoding does not start again
+/// at one where it has none. What is certain is followed to its end first, so that an
+/// address of the other kind is judged by what is left.
+pub fn reached_from(
+    scan: &OtherCodeScan<'_>,
+    seeds: &BTreeSet<u64>,
+    certain: &BTreeSet<u64>,
+    also: &BTreeSet<u64>,
+) -> Reached {
+    let (sweep, text) = (scan.text_sweep, scan.text);
+    let insns = &sweep.instructions;
+    let other_code = &Ranges::new(scan.other_code.to_vec());
+    let index_of = |va: u64| insns.binary_search_by_key(&va, |i| i.ip()).ok();
+    let entered = |instr: &Instruction| direct_target(instr).filter(|&a| text.contains(a));
+
+    let mut reached = vec![false; insns.len()];
+    let mut tables = JumpTables::default();
+    let mut claims = Claims {
+        insns,
+        text,
+        executable: Ranges::new(scan.executable.to_vec()),
+        read: Ranges::new(read_as_data(insns, text, &[])),
+        seen_by: vec![0; insns.len()],
+        claim: 0,
+        refused: BTreeSet::new(),
+    };
+    // The places that are entered and where the sweep has no instruction.
+    let mut out_of_step: BTreeSet<u64> = BTreeSet::new();
+    let (mut taken, mut refused) = (0usize, 0usize);
+    let mut work: Vec<usize> = Vec::new();
+    for &va in certain.iter().chain(also).filter(|&&va| text.contains(va)) {
+        match index_of(va) {
+            Some(index) => work.push(index),
+            None => {
+                out_of_step.insert(va);
+            }
+        }
+    }
+    // What may be the start of code, and may be something else: where the sweep has an
+    // instruction. (An address of this kind where it has none says nothing: it may be a
+    // number that happens to equal an address of the text.)
+    let mut maybe: Vec<usize> = seeds
+        .difference(certain)
+        .filter_map(|&va| index_of(va))
+        .collect();
+    loop {
+        while let Some(mut at) = work.pop() {
+            // Along what runs on, up to where something else led before.
+            while !std::mem::replace(&mut reached[at], true) {
+                let instr = &insns[at];
+                let mut goes_to = |target: u64| match index_of(target) {
+                    Some(index) => work.push(index),
+                    None => {
+                        out_of_step.insert(target);
+                    }
+                };
+                if let Some(target) = entered(instr) {
+                    goes_to(target);
+                }
+                if let Some(found) = table_jump(sweep, at, text, scan.image, other_code) {
+                    found.targets.iter().for_each(|&target| goes_to(target));
+                    tables.add(instr.ip(), found);
+                }
+                if let Some(address) = address_taken(instr, text, scan.absolute_addresses) {
+                    let of_a_table = address
+                        .into
+                        .is_some_and(|register| addresses_memory_next(insns, at, register));
+                    match index_of(address.address) {
+                        Some(index) if !of_a_table => maybe.push(index),
+                        Some(_) => {}
+                        // An address that `lea` takes is one that the code means, of a
+                        // function or of a table: nothing that is code lies across it.
+                        None if instr.mnemonic() == Mnemonic::Lea => {
+                            out_of_step.insert(address.address);
+                        }
+                        None => {}
+                    }
+                }
+                match insns.get(at + 1) {
+                    Some(next) if runs_on(instr) && next.ip() == instr.next_ip() => at += 1,
+                    _ => break,
+                }
+            }
+        }
+        // Nothing that is certain is left to follow.
+        let Some(start) = maybe.pop() else {
+            break;
+        };
+        if reached[start] || claims.refused.contains(&start) {
+            continue;
+        }
+        if claims.passes(start, &reached, &out_of_step) {
+            taken += 1;
+            work.push(start);
+        } else {
+            refused += 1;
+        }
+    }
+
+    // What the sweep and `code_pointer_targets` record for every instruction, for the
+    // reached ones; and what the others would enter, to be kept clear of.
+    let mut entries: BTreeSet<u64> = seeds
+        .iter()
+        .copied()
+        .filter(|&a| text.contains(a))
+        .collect();
+    entries.insert(text.va);
+    let mut boundaries = BTreeSet::new();
+    let mut kept_clear = BTreeSet::new();
+    let mut bytes = 0u64;
+    for (at, instr) in insns.iter().enumerate() {
+        if !reached[at] {
+            kept_clear.extend(entered(instr));
+            pointers_taken(instr, text, scan.absolute_addresses, &mut kept_clear);
+            if let Some(found) = table_jump(sweep, at, text, scan.image, other_code) {
+                kept_clear.extend(found.targets);
+                tables.in_text.extend(found.in_text);
+            }
+            continue;
+        }
+        bytes += instr.len() as u64;
+        // As in the sweep: an `endbr`, and the first instruction behind padding.
+        let behind_padding = at > 0
+            && is_nop(&insns[at - 1])
+            && insns[at - 1].next_ip() == instr.ip()
+            && !is_nop(instr);
+        if behind_padding || matches!(instr.mnemonic(), Mnemonic::Endbr64 | Mnemonic::Endbr32) {
+            entries.insert(instr.ip());
+        }
+        entries.extend(entered(instr));
+        pointers_taken(instr, text, scan.absolute_addresses, &mut entries);
+        if ends_block(instr) && text.contains(instr.next_ip()) {
+            boundaries.insert(instr.next_ip());
+        }
+    }
+    entries.extend(tables.targets.iter().copied());
+
+    Reached {
+        instructions: reached,
+        entries,
+        boundaries,
+        tables,
+        kept_clear,
+        bytes,
+        taken,
+        refused,
+    }
+}
+
 /// The range sets of an [`EmitInput`], prepared for a lookup per block. A big program has
 /// tens of thousands of excluded ranges (the stretches between its functions) and a
 /// million blocks: walking through the ranges for every block took a minute where the
@@ -879,6 +1389,11 @@ pub struct EmitInput<'a> {
     /// to turn a nil pointer into a panic), so no instruction that can fault on a bad
     /// pointer may be moved. The patch is then put further into the block where needed.
     pub faults_in_place: bool,
+    /// If set, only what the known entries lead to is taken for code (see
+    /// [`reached_from`]): a block that begins with an instruction that is not reached is
+    /// not emitted, and no patch takes in such an instruction. For a file that does not
+    /// say where its functions are.
+    pub reached: Option<&'a Reached>,
 }
 
 /// True if `instr` reads or writes memory at an address taken from a general register, so
@@ -953,7 +1468,10 @@ fn window_at(
     }
 
     // Another entry point strictly inside the window would land in the middle of the patch.
-    if leaders.range(start + 1..window_end).next().is_some() {
+    // So would what is no entry only because the instruction that names it is not reached.
+    let inside = |entries: &BTreeSet<u64>| entries.range(start + 1..window_end).next().is_some();
+    let kept_clear = input.reached.map(|reached| &reached.kept_clear);
+    if inside(leaders) || kept_clear.is_some_and(inside) {
         return Err(Some(SkipReason::InteriorTarget));
     }
 
@@ -989,9 +1507,21 @@ pub fn emit_blocks(
     let text = input.text;
     let mut blocks = Vec::new();
     let mut short: Vec<(u64, u8)> = Vec::new();
+    let mut unreached = 0usize;
+    let insns = &sweep.instructions;
+    // Bytes that are no instruction are a finding where code runs into them. Where only
+    // what is reached counts as code, those behind what is not reached are data like
+    // what stands in front of them.
+    let behind_code = |gap: u64| {
+        input.reached.is_none_or(|reached| {
+            let behind = insns.partition_point(|i| i.ip() < gap);
+            behind > 0 && insns[behind - 1].next_ip() == gap && reached.instructions[behind - 1]
+        })
+    };
     let mut skipped: Vec<(u64, SkipReason)> = sweep
         .gaps
         .iter()
+        .filter(|&&(start, _)| behind_code(start))
         .map(|&(start, _)| (start, SkipReason::Undecodable))
         .collect();
 
@@ -999,12 +1529,19 @@ pub fn emit_blocks(
         excluded: Ranges::new(input.excluded.to_vec()),
         tainted: Ranges::new(input.tainted.to_vec()),
     };
-    let insns = &sweep.instructions;
     for &start in leaders {
         let Ok(first) = insns.binary_search_by_key(&start, |i| i.ip()) else {
             continue; // not an instruction boundary (or inside a gap)
         };
         if lookup.excluded.contains(start) {
+            continue;
+        }
+        // What no known entry leads to is not taken for code.
+        if input
+            .reached
+            .is_some_and(|reached| !reached.instructions[first])
+        {
+            unreached += 1;
             continue;
         }
 
@@ -1013,6 +1550,11 @@ pub fn emit_blocks(
             .next()
             .copied()
             .unwrap_or_else(|| text.end());
+        // Nor is what follows where the reached instructions end: behind one that does
+        // not run on (`hlt`), or behind bytes that are no instruction.
+        let block_end = input.reached.map_or(block_end, |reached| {
+            reached.end_of_run(insns, first, block_end)
+        });
 
         // The patch goes to the start of the block. Where a window is refused there, it
         // goes further in: to the first instruction from which there is one, as long as
@@ -1080,6 +1622,7 @@ pub fn emit_blocks(
         blocks,
         skipped,
         short,
+        unreached,
         facts: None,
     }
 }
@@ -1243,6 +1786,7 @@ mod tests {
             text_sweep: &swept,
             image: &image,
             other_code: &other_code,
+            executable: &[],
             bitness: 64,
             absolute_addresses: false,
         };
@@ -1700,6 +2244,7 @@ mod tests {
                 tainted: &[],
                 keep: None,
                 faults_in_place: false,
+                reached: None,
             };
             emit_blocks(&input, &swept, &swept.leaders())
         };
@@ -1762,6 +2307,7 @@ mod tests {
             tainted: &tainted,
             keep: None,
             faults_in_place: false,
+            reached: None,
         };
         let begun = std::time::Instant::now();
         let result = emit_blocks(&input, &swept, &swept.leaders());
@@ -1809,8 +2355,575 @@ mod tests {
             tainted,
             keep: None,
             faults_in_place,
+            reached: None,
         };
         emit_blocks(&input, &swept, &swept.leaders())
+    }
+
+    /// The blocks of `code` as a file that names few of its functions gets them: only
+    /// what the entries in `known` lead to is taken for code. With them, what is reached.
+    fn emit_reached(code: &[u8], known: &[u64]) -> (DisassemblyResult, Reached) {
+        let nothing = FlatImage {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        emit_reached_in(code, known, &nothing)
+    }
+
+    /// [`emit_reached`] where the tables of jumps are read from `image`.
+    fn emit_reached_in(
+        code: &[u8],
+        known: &[u64],
+        image: &FlatImage,
+    ) -> (DisassemblyResult, Reached) {
+        emit_reached_as(code, known, &[], image, false)
+    }
+
+    /// [`emit_reached_in`] for a file that also has the addresses in `maybe` in its data
+    /// (they may be the start of code and may be something else), and whose code takes
+    /// absolute addresses if `absolute` is set (a program that is not position
+    /// independent). The file has code in its text and in the sixteen bytes behind it.
+    fn emit_reached_as(
+        code: &[u8],
+        known: &[u64],
+        maybe: &[u64],
+        image: &FlatImage,
+        absolute: bool,
+    ) -> (DisassemblyResult, Reached) {
+        let certain: BTreeSet<u64> = known.iter().copied().collect();
+        let seeds: BTreeSet<u64> = known.iter().chain(maybe).copied().collect();
+        let swept = sweep(code, TEXT_VA, 64, &seeds);
+        let r = region(code);
+        let text_end = TEXT_VA + code.len() as u64;
+        let scan = OtherCodeScan {
+            text: &r,
+            text_sweep: &swept,
+            image,
+            other_code: &[],
+            executable: &[(TEXT_VA, text_end + 16)],
+            bitness: 64,
+            absolute_addresses: absolute,
+        };
+        let reached = reached_from(&scan, &seeds, &certain, &no_seeds());
+        // No function start is known: a jump of unknown targets taints the whole text.
+        let tainted = tainted_ranges(&reached.tables.unresolved, &no_seeds(), &r);
+        let input = EmitInput {
+            text: &r,
+            code,
+            bitness: 64,
+            excluded: &[],
+            tainted: &tainted,
+            keep: None,
+            faults_in_place: false,
+            reached: Some(&reached),
+        };
+        let result = emit_blocks(&input, &swept, &reached.leaders());
+        (result, reached)
+    }
+
+    /// Where the patches are, and how long.
+    fn placed(result: &DisassemblyResult) -> Vec<(u64, usize)> {
+        result
+            .blocks
+            .iter()
+            .map(|b| (b.va - TEXT_VA, b.displaced_len))
+            .collect()
+    }
+
+    /// JavaScriptCore keeps the number of an operation of its interpreter in the four
+    /// bytes in front of the routine for it, and the routine is reached through a table
+    /// that is filled when the program starts. These are the bytes of one such place in
+    /// a program that has JavaScriptCore in it, and that is where it was patched: in the
+    /// middle of the first instruction of the routine.
+    #[test]
+    fn data_in_front_of_a_routine_that_only_a_table_knows_is_not_patched() {
+        let mut code = vec![0x43, 0x0F, 0xB6, 0x44, 0x05, 0x00]; // movzx eax, byte [r13+r8]
+        code.extend_from_slice(&[0x48, 0x8D, 0x35, 0x00, 0x00, 0x01, 0x00]); // lea rsi, [rip+0x10000]
+        code.extend_from_slice(&[0xFF, 0x24, 0xC6]); // jmp [rsi+rax*8]
+        let number = code.len() as u64;
+        code.extend_from_slice(&[0x5D, 0x00, 0x00, 0x00]); // the number of the operation
+        let routine = code.len() as u64;
+        code.extend_from_slice(&[0x4B, 0x0F, 0xBE, 0x54, 0x05, 0x02]); // movsx rdx, byte [r13+r8+2]
+        code.extend_from_slice(&[0x43, 0x0F, 0xB6, 0x4C, 0x05, 0x01]); // movzx ecx, byte [r13+r8+1]
+        code.extend_from_slice(&[0x48, 0x01, 0xCA, RET]); // add rdx, rcx; ret
+        let end = code.len() as u64;
+
+        // The number decodes as `pop rbp; add [rax], al; add [rbx+0xf], cl`, which takes
+        // in two bytes of the routine. The four bytes that follow and one of the next
+        // instruction make a `mov esi, imm32`, and that is an instruction a patch fits
+        // in, also in a text whose indirect jumps lead nobody knows where.
+        let everywhere = [(TEXT_VA, TEXT_VA + end)];
+        let whole = emit(&code, &[], &everywhere);
+        assert_eq!(placed(&whole), vec![(0, 6), (routine + 2, 5)]);
+
+        // The entry leads to the jump and no further: nothing is known to enter what
+        // lies behind it, and nothing of it is patched or taken for a block.
+        let (result, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert_eq!(placed(&result), vec![(0, 6)]);
+        assert_eq!(result.unreached, 1, "the block that begins at the number");
+        assert!(result.skipped.is_empty(), "{:?}", result.skipped);
+        assert!(result.short.is_empty(), "{:?}", result.short);
+        assert_eq!(reached.bytes, number);
+        assert_eq!(reached.tables.unresolved, vec![TEXT_VA + number - 3]);
+        assert_eq!(
+            reached.leaders().into_iter().collect::<Vec<_>>(),
+            vec![TEXT_VA, TEXT_VA + number]
+        );
+    }
+
+    #[test]
+    fn what_a_reached_call_leads_to_is_code_and_what_nothing_leads_to_is_not() {
+        let code = [
+            0xB8, 1, 0, 0, 0, // 0x00  mov eax, 1       the known entry
+            0xE8, 1, 0, 0, 0,   // 0x05  call 0x0b
+            RET, // 0x0a
+            0xB9, 2, 0, 0, 0,   // 0x0b  mov ecx, 2       behind a `ret`, and called
+            RET, // 0x10
+            0xBA, 3, 0, 0, 0,   // 0x11  mov edx, 3       behind a `ret`, and that is all
+            RET, // 0x16
+        ];
+        // Taken whole, every one of the three is a block.
+        assert_eq!(
+            placed(&emit(&code, &[], &[])),
+            vec![(0, 5), (0x0b, 5), (0x11, 5)]
+        );
+
+        let (result, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert_eq!(placed(&result), vec![(0, 5), (0x0b, 5)]);
+        assert_eq!(result.unreached, 1);
+        assert_eq!(reached.bytes, 0x11);
+        // With no known entry nothing is code, the first byte of the text no more than
+        // the rest.
+        let (result, reached) = emit_reached(&code, &[]);
+        assert!(result.blocks.is_empty(), "{:?}", result.blocks);
+        assert_eq!((result.unreached, reached.bytes), (1, 0));
+        // A known entry where the sweep has no instruction leads nowhere: decoding does
+        // not start again there. It is still an entry.
+        let (result, reached) = emit_reached(&code, &[TEXT_VA + 0x0c]);
+        assert!(result.blocks.is_empty(), "{:?}", result.blocks);
+        assert!(reached.entries.contains(&(TEXT_VA + 0x0c)));
+    }
+
+    #[test]
+    fn a_branch_that_is_not_reached_names_no_entry() {
+        let code = [
+            0xB8, 1, 0, 0, 0, // 0x00  mov eax, 1       the known entry
+            0xB9, 2, 0, 0, 0, // 0x05  mov ecx, 2
+            0xBA, 3, 0, 0, 0,   // 0x0a  mov edx, 3
+            RET, // 0x0f
+            0x74, 0xF3, // 0x10  je 0x05          behind the `ret`: data, for all anyone knows
+            RET,  // 0x12
+        ];
+        // Taken whole, the branch makes a block of the second instruction.
+        assert_eq!(placed(&emit(&code, &[], &[])), vec![(0, 5), (0x05, 5)]);
+
+        let (result, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert_eq!(placed(&result), vec![(0, 5)]);
+        assert_eq!(result.unreached, 1);
+        assert_eq!(
+            reached.entries.iter().copied().collect::<Vec<_>>(),
+            vec![TEXT_VA]
+        );
+        assert_eq!(
+            reached.boundaries.iter().copied().collect::<Vec<_>>(),
+            vec![TEXT_VA + 0x10],
+            "what follows the branch begins no block either"
+        );
+
+        // The branch may be one after all. No patch reaches over the place it names: the
+        // window of two instructions is given up for the one behind that place.
+        let code = [
+            0x31, 0xC0, // 0x00  xor eax, eax     the known entry
+            0xB9, 2, 0, 0, 0,   // 0x02  mov ecx, 2
+            RET, // 0x07
+            0x74, 0xF8, // 0x08  je 0x02
+            RET,  // 0x0a
+        ];
+        let (result, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert_eq!(placed(&result), vec![(0x02, 5)]);
+        assert!(!reached.entries.contains(&(TEXT_VA + 2)));
+        assert!(reached.kept_clear.contains(&(TEXT_VA + 2)));
+    }
+
+    #[test]
+    fn a_patch_does_not_run_on_behind_an_instruction_that_only_traps() {
+        // `hlt` ends no block for the sweep, and nothing runs behind it.
+        let code = [
+            0x31, 0xC0, // 0x00  xor eax, eax     the known entry
+            0xF4, // 0x02  hlt
+            0xB9, 2, 0, 0, 0,   // 0x03  mov ecx, 2       not reached
+            RET, // 0x08
+        ];
+        assert_eq!(placed(&emit(&code, &[], &[])), vec![(0, 8)]);
+        let (result, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert!(result.blocks.is_empty(), "{:?}", result.blocks);
+        assert_eq!(result.short, vec![(TEXT_VA, 3)]);
+        assert_eq!(reached.bytes, 3);
+
+        // Nor over bytes that are no instruction, to where the sweep goes on: that place
+        // is known from a jump which is not reached itself.
+        let code = [
+            0xEB, 0x05, // 0x00  jmp 0x07         not reached: the text begins here, no more
+            0x31, 0xC0, // 0x02  xor eax, eax     the known entry
+            0x90, 0x90, // 0x04  nop; nop
+            0x06, // 0x06  no instruction in 64-bit code
+            0xB9, 2, 0, 0, 0,   // 0x07  mov ecx, 2
+            RET, // 0x0c
+        ];
+        let (result, reached) = emit_reached(&code, &[TEXT_VA + 2]);
+        assert!(result.blocks.is_empty(), "{:?}", result.blocks);
+        assert_eq!(result.short, vec![(TEXT_VA + 2, 4)]);
+        assert_eq!((result.unreached, reached.bytes), (1, 4));
+
+        // Nothing runs behind `ud2`, `int3`, a return or a jump either. Behind a call and
+        // a system call something does: they come back, as far as anyone can tell.
+        for (what, stops, instruction) in [
+            ("ud2", true, &[0x0F, 0x0B][..]),
+            ("int3", true, &[0xCC]),
+            ("ret", true, &[RET]),
+            ("jmp rax", true, &[0xFF, 0xE0]),
+            ("jmp +0", true, &[0xEB, 0x00]),
+            ("call rax", false, &[0xFF, 0xD0]),
+            ("syscall", false, &[0x0F, 0x05]),
+            ("int 0x80", false, &[0xCD, 0x80]),
+            ("je +0", false, &[0x74, 0x00]),
+        ] {
+            // mov eax, 1; the instruction; mov ecx, 2; ret. A jump to the next instruction
+            // reaches it as its target, so that one goes over the rest.
+            let mut code = [&[0xB8, 1, 0, 0, 0][..], instruction].concat();
+            if what == "jmp +0" {
+                *code.last_mut().unwrap() = 6;
+            }
+            let behind = code.len() as u64;
+            code.extend_from_slice(&[0xB9, 2, 0, 0, 0, RET]);
+            let (_, reached) = emit_reached(&code, &[TEXT_VA]);
+            let all = code.len() as u64;
+            assert_eq!(reached.bytes, if stops { behind } else { all }, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_cases_of_a_jump_table_are_reached_when_the_jump_is() {
+        // The table names the first two of three cases.
+        let table_va = 0x2000u64;
+        let code = pic_switch(table_va, 3);
+        let case = |n: u64| 16 + 8 * n;
+        let mut table = Vec::new();
+        for target in [TEXT_VA + case(0), TEXT_VA + case(1), 0x7000] {
+            table.extend_from_slice(&((target as i64 - table_va as i64) as i32).to_le_bytes());
+        }
+        let image = FlatImage {
+            base: table_va,
+            bytes: table,
+        };
+
+        // A case is seven one-byte nops and a `ret`, which follows padding and begins a
+        // block of its own.
+        let (result, reached) = emit_reached_in(&code, &[TEXT_VA], &image);
+        assert_eq!(placed(&result), vec![(0, 7), (case(0), 5), (case(1), 5)]);
+        assert_eq!(result.unreached, 1, "the third case");
+        assert_eq!(reached.tables.targets.len(), 2);
+        assert!(reached.tables.unresolved.is_empty());
+
+        // A jump that nothing leads to leads nowhere itself. What its table names is
+        // kept clear of all the same.
+        let (result, reached) = emit_reached_in(&code, &[], &image);
+        assert!(result.blocks.is_empty(), "{:?}", placed(&result));
+        assert!(reached.tables.targets.is_empty());
+        assert!(reached.kept_clear.contains(&(TEXT_VA + case(1))));
+    }
+
+    /// `lea rax, [rip+..]` at offset `at` of the text, which takes the address of offset
+    /// `to`.
+    fn lea_rax(at: usize, to: usize) -> [u8; 7] {
+        let distance = (to as i32 - (at as i32 + 7)).to_le_bytes();
+        [
+            0x48,
+            0x8D,
+            0x05,
+            distance[0],
+            distance[1],
+            distance[2],
+            distance[3],
+        ]
+    }
+
+    /// A text whose entry takes the address of what stands at offset 0x10 and returns:
+    /// `lea rax, [rip+..]; ret`, padding that is never run, and `there` from 0x10 on.
+    fn takes_the_address_of(there: &[u8]) -> Vec<u8> {
+        let mut code = lea_rax(0, 0x10).to_vec();
+        code.push(RET);
+        code.resize(0x10, 0xCC);
+        code.extend_from_slice(there);
+        code
+    }
+
+    const MOV_EDX_3: [u8; 5] = [0xBA, 3, 0, 0, 0];
+
+    /// A function whose address the code takes is not called by anything in the file:
+    /// `main` is handed to the C library, a callback to whoever calls it back. What the
+    /// address leads to passes for code, and is taken for code.
+    #[test]
+    fn an_address_that_the_code_takes_leads_on_where_code_lies() {
+        let code = takes_the_address_of(&[MOV_EDX_3.as_slice(), &[RET]].concat());
+        let (result, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert_eq!(placed(&result), vec![(0, 7), (0x10, 5)]);
+        assert_eq!((reached.taken, reached.refused), (1, 0));
+        // The padding between the two is reached by nothing.
+        assert_eq!(reached.bytes, 8 + 6);
+
+        // What it leads to is followed like everything else: a jump, and a call whose
+        // callee nothing else names.
+        let mut code = takes_the_address_of(&[0xEB, 0x0E]); // 0x10  jmp 0x20
+        code.resize(0x20, 0xCC);
+        code.extend_from_slice(&[0xE8, 0x0B, 0, 0, 0, RET]); // 0x20  call 0x30; ret
+        code.resize(0x30, 0xCC);
+        code.extend_from_slice(&MOV_EDX_3); // 0x30
+        code.push(RET);
+        let (result, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert_eq!(placed(&result), vec![(0, 7), (0x20, 5), (0x30, 5)]);
+        assert_eq!((reached.taken, reached.refused), (1, 0));
+    }
+
+    /// The address that the code takes is that of a table in the text as often as that
+    /// of a function. What lies there is taken for code only if it passes for code.
+    #[test]
+    fn an_address_of_what_does_not_pass_for_code_leads_nowhere() {
+        // What stands at the address, and whether it passes.
+        let cases: [(&str, &[u8], bool); 19] = [
+            ("text", b"hello, world\n\0", false),
+            ("zeros", &[0; 8], false),
+            // The first constants of SHA-256: the second byte is no instruction.
+            (
+                "constants",
+                &[0x98, 0x2F, 0x8A, 0x42, 0x91, 0x44, 0x37, 0x71],
+                false,
+            ),
+            ("a small number", &[1, 0, 0, 0, RET], false),
+            ("it runs over the end of the text", &MOV_EDX_3, false),
+            ("in al, dx", &[0xEC, RET], false),
+            ("out dx, al", &[0xEE, RET], false),
+            ("cli", &[0xFA, RET], false),
+            ("iretq", &[0x48, 0xCF], false),
+            ("retf", &[0xCB], false),
+            ("int 0x21", &[0xCD, 0x21, RET], false),
+            ("mov ds, eax", &[0x8E, 0xD8, RET], false),
+            ("a jump out of the file", &[0xE9, 0, 0, 0, 0x10], false),
+            ("a call out of the file", &[0xE8, 0, 0, 0, 0x10, RET], false),
+            ("hlt", &[0xF4], true),
+            ("int 0x80", &[0xCD, 0x80, RET], true),
+            ("syscall", &[0x0F, 0x05, RET], true),
+            ("ud2", &[0x0F, 0x0B], true),
+            // Into the code that the file has behind its text (another section).
+            ("a jump into other code", &[0xE9, 0x08, 0, 0, 0], true),
+        ];
+        for (what, there, passes) in cases {
+            let code = takes_the_address_of(there);
+            let (result, reached) = emit_reached(&code, &[TEXT_VA]);
+            assert_eq!(
+                (reached.taken, reached.refused),
+                if passes { (1, 0) } else { (0, 1) },
+                "{what}"
+            );
+            let patched_there = result.blocks.iter().any(|b| b.va >= TEXT_VA + 0x10);
+            assert!(!patched_there || passes, "{what}: {:?}", placed(&result));
+            // It is an entry all the same: no patch of what is reached lies across it.
+            assert!(reached.entries.contains(&(TEXT_VA + 0x10)), "{what}");
+            if !passes {
+                assert_eq!(reached.bytes, 8, "{what}");
+                assert!(result.skipped.is_empty(), "{what}: {:?}", result.skipped);
+            }
+        }
+
+        // A jump or a call to where the sweep has no instruction: into the `mov` at 0x20.
+        for goes in [[0xEB, 0x0F], [0x74, 0x0F]] {
+            let mut code = takes_the_address_of(&goes); // 0x10  jmp / je 0x21
+            code.push(RET);
+            code.resize(0x20, 0xCC);
+            code.extend_from_slice(&[MOV_EDX_3.as_slice(), &[RET]].concat());
+            let (_, reached) = emit_reached(&code, &[TEXT_VA]);
+            assert_eq!((reached.taken, reached.refused), (0, 1), "{goes:x?}");
+        }
+        // What it jumps to is judged with it.
+        let mut code = takes_the_address_of(&[0x74, 0x0E, RET]); // 0x10  je 0x20; ret
+        code.resize(0x20, 0xCC);
+        code.extend_from_slice(&[0xEC, RET]); // 0x20  in al, dx
+        let (_, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert_eq!((reached.taken, reached.refused), (0, 1));
+    }
+
+    /// What is entered for certain is followed first, and what an address leads to is
+    /// judged by the rest: an instruction that real code has is real, also one that a
+    /// program seldom has.
+    #[test]
+    fn what_is_certain_is_not_judged() {
+        let mut code = takes_the_address_of(&[0xEB, 0x0E]); // 0x10  jmp 0x20
+        code.resize(0x20, 0xCC);
+        code.extend_from_slice(&[0xEC, RET]); // 0x20  in al, dx; ret
+        let (_, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert_eq!((reached.taken, reached.refused), (0, 1));
+        let (_, reached) = emit_reached(&code, &[TEXT_VA, TEXT_VA + 0x20]);
+        assert_eq!((reached.taken, reached.refused), (1, 0));
+        assert_eq!(reached.bytes, 8 + 2 + 2);
+    }
+
+    /// The address of a table is used to read from the table: the register it was put
+    /// into addresses memory right away. Such an address is not asked what it leads to.
+    #[test]
+    fn an_address_that_memory_is_read_through_is_that_of_a_table() {
+        // 0x00  lea rax, [rip+..]    the address of 0x20
+        // 0x07  <what is done with rax>
+        //       ret
+        // 0x20  mov edx, 3; ret      what would pass for code
+        let text = |with_rax: &[u8]| {
+            let mut code = lea_rax(0, 0x20).to_vec();
+            code.extend_from_slice(with_rax);
+            code.push(RET);
+            code.resize(0x20, 0xCC);
+            code.extend_from_slice(&MOV_EDX_3);
+            code.push(RET);
+            code
+        };
+        let asked = |with_rax: &[u8]| {
+            let (_, reached) = emit_reached(&text(with_rax), &[TEXT_VA]);
+            (reached.taken, reached.refused)
+        };
+        // mov ecx, [rax+rcx*4]: a read through the address.
+        assert_eq!(asked(&[0x8B, 0x0C, 0x88]), (0, 0));
+        // add rax, rcx; mov cl, [rax]: through what was made from it.
+        assert_eq!(asked(&[0x48, 0x01, 0xC8, 0x8A, 0x08]), (0, 0));
+        // mov [rcx+rax*8], rdx: a write, with the address as the index.
+        assert_eq!(asked(&[0x48, 0x89, 0x14, 0xC1]), (0, 0));
+        // mov [rcx], rax: the address itself is stored, which is what is done with the
+        // address of a function.
+        assert_eq!(asked(&[0x48, 0x89, 0x01]), (1, 0));
+        // mov rax, rcx; mov ecx, [rax]: the register has another value by then.
+        assert_eq!(asked(&[0x48, 0x89, 0xC8, 0x8B, 0x08]), (1, 0));
+        // lea rcx, [rax+8]: an address is made from it, nothing is read.
+        assert_eq!(asked(&[0x48, 0x8D, 0x48, 0x08]), (1, 0));
+        // call rax
+        assert_eq!(asked(&[0xFF, 0xD0]), (1, 0));
+    }
+
+    /// What an instruction reads is data, whatever else takes its address.
+    #[test]
+    fn what_the_code_reads_is_no_code() {
+        // 0x00  lea rax, [rip+..]    the address of 0x20
+        // 0x07  mov ecx, [rip+..]    reads the four bytes at 0x20
+        // 0x0d  ret
+        // 0x20  mov edx, 3; ret
+        let mut code = lea_rax(0, 0x20).to_vec();
+        code.extend_from_slice(&[0x8B, 0x0D, 0x13, 0, 0, 0, RET]);
+        code.resize(0x20, 0xCC);
+        code.extend_from_slice(&MOV_EDX_3);
+        code.push(RET);
+        let (result, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert_eq!((reached.taken, reached.refused), (0, 1));
+        assert_eq!(placed(&result), vec![(0, 7)]);
+    }
+
+    /// A pointer in the data of the file is the address of a function in most cases, and
+    /// can be that of anything in the text. It leads on where code lies. An entry that a
+    /// symbol or an unwind table names is not asked.
+    #[test]
+    fn a_pointer_in_data_leads_on_where_code_lies() {
+        let nothing = FlatImage {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        let mut code = vec![RET]; // 0x00  the entry point
+        code.resize(0x10, 0xCC);
+        code.extend_from_slice(&[MOV_EDX_3.as_slice(), &[RET]].concat()); // 0x10  code
+        code.resize(0x20, 0xCC);
+        code.extend_from_slice(b"hello, world\n\0"); // 0x20  a text
+        code.push(RET);
+        let (function, text) = (TEXT_VA + 0x10, TEXT_VA + 0x20);
+
+        let (result, reached) =
+            emit_reached_as(&code, &[TEXT_VA], &[function, text], &nothing, false);
+        assert_eq!(placed(&result), vec![(0x10, 5)]);
+        assert_eq!((reached.taken, reached.refused), (1, 1));
+        // Named as a function, the text is taken for one.
+        let (_, reached) = emit_reached_as(&code, &[TEXT_VA, text], &[function], &nothing, false);
+        assert_eq!((reached.taken, reached.refused), (1, 0));
+        assert!(reached.bytes > 1 + 6 + 14);
+    }
+
+    /// A program that is not position independent takes the address of a function as a
+    /// number: `mov edi, offset main`, `push offset handler`. Such a number is asked what
+    /// it leads to; one that is compared or added is a number.
+    #[test]
+    fn an_immediate_that_is_moved_or_pushed_may_be_an_address() {
+        let nothing = FlatImage {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        let there = (TEXT_VA as u32 + 0x10).to_le_bytes();
+        let text = |opcode: &[u8]| {
+            let mut code = [opcode, there.as_slice(), &[RET]].concat();
+            code.resize(0x10, 0xCC);
+            code.extend_from_slice(&MOV_EDX_3);
+            code.push(RET);
+            code
+        };
+        let asked = |opcode: &[u8], absolute: bool| {
+            let (_, reached) = emit_reached_as(&text(opcode), &[TEXT_VA], &[], &nothing, absolute);
+            (reached.taken, reached.refused)
+        };
+        assert_eq!(asked(&[0xBF], true), (1, 0), "mov edi, imm32");
+        assert_eq!(asked(&[0x68], true), (1, 0), "push imm32");
+        assert_eq!(
+            asked(&[0x48, 0xC7, 0x01], true),
+            (1, 0),
+            "mov qword [rcx], imm32"
+        );
+        assert_eq!(asked(&[0x3D], true), (0, 0), "cmp eax, imm32");
+        assert_eq!(asked(&[0x05], true), (0, 0), "add eax, imm32");
+        // In a position-independent file such a number is no address.
+        assert_eq!(asked(&[0xBF], false), (0, 0));
+        assert_eq!(asked(&[0x68], false), (0, 0));
+    }
+
+    /// Data in front of a routine whose address the code takes (JavaScriptCore again,
+    /// where the routines are found by `lea`). Where the data decodes into the routine,
+    /// the sweep has no instruction at the start of the routine: the routine is known to
+    /// be entered there, and nothing that lies across that place passes for code. Where
+    /// the data ends with an instruction, the routine is taken for code from its start,
+    /// and the data in front of it is not.
+    #[test]
+    fn data_in_front_of_a_routine_whose_address_is_taken_is_not_patched() {
+        // 0x00  lea rax, [rip+..]   the address of the routine at 0x24
+        // 0x07  lea rax, [rip+..]   the address of the number in front of it, at 0x20
+        // 0x0e  ret
+        // 0x20  .long number
+        // 0x24  mov rax, rdi; add rax, rax; add rax, rax; ret
+        let text = |number: [u8; 4]| {
+            let mut code = lea_rax(0, 0x24).to_vec();
+            code.extend_from_slice(&lea_rax(7, 0x20));
+            code.push(RET);
+            code.resize(0x20, 0xCC);
+            code.extend_from_slice(&number);
+            code.extend_from_slice(&[0x48, 0x89, 0xF8, 0x48, 0x01, 0xC0, 0x48, 0x01, 0xC0, RET]);
+            code
+        };
+
+        // `mov eax, imm32` with the first byte of the routine as its last: what follows
+        // is `mov eax, edi` and the rest of the routine, all of which is of a program.
+        // The whole sweep has a patch over the number and the start of the routine.
+        let code = text([0xB8, 1, 2, 3]);
+        let whole = emit(&code, &[], &[]);
+        assert!(placed(&whole).contains(&(0x20, 5)), "{:?}", placed(&whole));
+        let (result, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert_eq!(placed(&result), vec![(0, 7)]);
+        assert_eq!((reached.taken, reached.refused), (0, 1));
+        assert_eq!(reached.bytes, 15);
+
+        // `add [rax], eax; add [rax], al` ends where the routine begins.
+        let code = text([1, 0, 0, 0]);
+        let (result, reached) = emit_reached(&code, &[TEXT_VA]);
+        assert_eq!(placed(&result), vec![(0, 7), (0x24, 6)]);
+        assert_eq!((reached.taken, reached.refused), (1, 1));
+        assert_eq!(reached.bytes, 15 + 10);
     }
 
     const MOV_RCX_AT_RAX_8: [u8; 4] = [0x48, 0x8B, 0x48, 0x08]; // mov rcx, [rax+8]
@@ -2000,6 +3113,7 @@ mod tests {
             tainted: &[],
             keep: Some(&keep),
             faults_in_place: false,
+            reached: None,
         };
         let out = emit_blocks(&input, &swept, &swept.leaders());
         assert_eq!(out.blocks.len(), 1);

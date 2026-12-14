@@ -671,13 +671,42 @@ Things to know:
   text, their bytes decode as instructions, and a rewrite that takes them for code overwrites
   them (in the libcrypto of one distribution that hit SHA-256 and SHA-512 round constants on
   AArch64 and the strings of `RC4_options()` on x86-64). A file that names less than half of its
-  text (a stripped program that was built without unwind tables, a stripped Go program) leaves no
-  choice but to go by its bytes: there, data in the text that decodes as code can still be
-  patched. On AArch64 a word that an instruction loads as a literal is never patched, and in a
-  file that names little a block that runs into a word that is no instruction is not either. In
-  an arm64 Mach-O file the data-in-code table says where the jump tables are. The rule is not
-  applied to PE files, which have no table that names every function; data in their text is
-  recognised from symbols, relocations and jump tables.
+  text (a stripped program that was built without unwind tables, a stripped Go program) says
+  too little for that rule: see the next point for x86-64. On AArch64 such a file leaves no
+  choice but to go by its bytes, and data in its text that decodes as code can still be
+  patched; a word that an instruction loads as a literal is never patched, and in a file that
+  names little a block that runs into a word that is no instruction is not either. In an arm64
+  Mach-O file the data-in-code table says where the jump tables are. The rule is not applied to
+  PE files, which have no table that names every function; data in their text is recognised
+  from symbols, relocations and jump tables.
+- In an ELF file for x86-64 that names less than half of its text, only what the known entries
+  lead to is taken for code. Entered for certain are the entry point, what a symbol or an
+  unwind table does name, landing pads, the places where other code sections enter the text,
+  and tracing probes. From them an instruction is reached when the one in front of it runs on
+  into it, when a reached instruction branches to it or calls it, and when a reached jump goes
+  to it through a table. What nothing leads to is left as it is and reports no coverage.
+  - An address that the code takes (`lea`, and in a program at a fixed address a `mov` or
+    `push` of a number that is an address of the text) or that the data of the file holds (a
+    pointer, a relocation, a symbol without a type) is the address of a function in most
+    cases: `main`, which the start-up code hands to the C library, a callback, a function
+    literal. It can be that of a table in the text as well. It leads on when what it leads to
+    passes for code. It does not pass when the code reads memory through the address right
+    away, or reads what lies there; when what lies there decodes as something that the code of
+    a program does not contain (an instruction for the kernel alone or for ports, a far jump,
+    two zero bytes) or runs on into bytes that are no instruction; when it jumps to or calls a
+    place where no instruction begins or that is not code of the file; or when it lies across a
+    place that is known to be entered.
+  - The rewrite says how much of the text it takes for code (`... is taken for code (N of M
+    bytes)`), how many such addresses led on and how many did not, and it warns when less than
+    half of the text is reached. In `busybox` 99% of the text is reached (24,554 blocks, of
+    24,780 when every byte is taken for code), in `bun` 98% (2,040,009 of 2,079,047), in a
+    static program with musl that was built without unwind tables 92% (792 of 936 blocks;
+    without the addresses that the code takes it would be 108, because nothing calls `main`).
+  - The reason: JavaScriptCore keeps the number of every operation of its interpreter in the
+    four bytes in front of the routine for it, and reaches the routines through a table that it
+    fills when it starts. With every byte of the text taken for code, those numbers were decoded
+    as instructions that run on into the routine, and a patch landed in the middle of the
+    routine's first instruction: a rewritten `bun` died at its first line of JavaScript.
 - The coverage code runs on the stack of the program: at every block it uses 152 bytes below the
   stack pointer on x86-64 (it steps over the 128 bytes of the red zone first) and 32 bytes on
   AArch64 (96 in a Go program, see below).
@@ -844,9 +873,15 @@ What is known not to work, or has not been run where it would have to run:
   the original code. Look at a crash with the original program and the same input.
 - **Hooks in Go programs are not reliable**, and the coverage map of a Go program is noisy: see
   [Go programs](#go-programs).
-- **Data in the text of a file that names few functions** (no unwind tables, no symbols) can be
-  patched as code where it decodes as code: see "Things to know" under
-  [Coverage instrumentation](#coverage-instrumentation).
+- **A file that names few functions** (no unwind tables, no symbols) is instrumented as far as
+  its known entries lead, when it is an ELF file for x86-64 (see "Things to know" under
+  [Coverage instrumentation](#coverage-instrumentation)). Code that is entered only through an
+  address which the program computes while it runs reports no coverage: the routines of the
+  interpreter of JavaScriptCore are an example. A table in the text of such a file is still
+  patched as code when the code hands its address on (or the data of the file holds it) and its
+  bytes pass for code from there to a return or a jump. In a file of that kind for AArch64, and
+  in a PE or Mach-O file, every byte of the text is taken for code as before, and data in it
+  that decodes as code can be patched.
 - **Return hooks on AArch64 are not reliable.** A return hook supports one activation at a time
   (see [Hook modes](#hook-modes)). On the machine above, a return hook with a handler that does
   nothing ended the program with a fatal signal (SIGILL, in one case SIGSEGV) on 6 of the 322
@@ -1061,6 +1096,7 @@ behind a pipe from being started.
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
 | `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
+| `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes |
 | `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
 
