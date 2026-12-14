@@ -910,6 +910,9 @@ fn a_dynamic_section_without_a_spare_entry_moves_and_survives_strip() {
 /// that was written into it: the loader read the section the file came with, which names
 /// no companion (and, for a library, has no entry for the code that finds the coverage
 /// map).
+///
+/// (The library has its code in the segment of its headers: with two segments that can
+/// share a program header entry, the table stays where it is.)
 #[test]
 fn a_moved_dynamic_section_is_found_through_a_moved_program_header_table() {
     if !require_tools(&["gcc"]) {
@@ -919,8 +922,8 @@ fn a_moved_dynamic_section_is_found_through_a_moved_program_header_table() {
         let td = test_dir();
         let dir = td.path();
         let host = gcc(dir, "host", HOST_SRC, &[]).expect("compile the host");
-        let Some(built) = without_spare_entries(dir, "built.so", PLUGIN_SRC, &["-shared", "-fPIC"])
-        else {
+        let flags = ["-shared", "-fPIC", CODE_WITH_THE_HEADERS];
+        let Some(built) = without_spare_entries(dir, "built.so", PLUGIN_SRC, &flags) else {
             return;
         };
         let plugin = dir.join("plugin.so");

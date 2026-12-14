@@ -949,6 +949,28 @@ pub fn patch(
                 );
             }
         }
+        PhdrStrategy::MergeLoads(ref pair) => {
+            describe_two_loads_with_one_entry(&mut data, pair)?;
+            // The entry of the second segment is free now. The new segment is written
+            // over it and put behind the loadable segments that follow: they move up by
+            // one, and the table is as long as it was.
+            let (first, freed) = (pair.phdr_index, pair.phdr_index + 1);
+            patch_phdr_note_to_load(
+                &mut data,
+                pair.phdr_offset.saturating_add(ctx.phdr_entry_size),
+                segment_va,
+                file_end,
+                segment_size,
+            )?;
+            keep_loads_in_order(&mut data, ctx, freed)?;
+            tracing::info!(
+                "no program header entry is spare, and no note entry without a build ID: \
+                 entry {first} describes the segments of entries {first} and {freed} now \
+                 (flags 0x{:x}, 0x{:x} bytes), and the new segment has the entry this frees",
+                pair.flags,
+                pair.size,
+            );
+        }
         PhdrStrategy::AppendInPlace => {
             let new_phdr_offset = ctx.e_phoff + (ctx.e_phnum as u64) * ctx.phdr_entry_size;
             patch_phdr_note_to_load(
@@ -1204,8 +1226,10 @@ fn plan_dynamic_edit(
 /// How the program header entry for the new segment is obtained.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PhdrStrategy {
-    /// Repurpose an entry that is not needed: `PT_NOTE`, else `PT_GNU_PROPERTY`/`PT_NULL`.
+    /// Repurpose an entry: a `PT_NOTE`, a `PT_GNU_PROPERTY` or a `PT_NULL` entry.
     Convert(crate::elf::NoteSegment),
+    /// Describe two loadable segments with one entry, and use the entry that this frees.
+    MergeLoads(crate::elf::MergeableLoads),
     /// Add an entry after the table, in bytes that nothing else uses.
     AppendInPlace,
     /// Copy the table to the end of the new segment, with the new entry, and point the
@@ -1215,30 +1239,80 @@ enum PhdrStrategy {
 
 /// Pick the least intrusive way to get a program header entry.
 ///
-/// A spare entry costs nothing. Appending in place is only safe when the bytes after the
-/// table are provably unused: in a typical dynamic executable `.interp` starts right after
-/// the table, and growing the table would overwrite it. Otherwise the table moves.
+/// 1. A `PT_NOTE` entry that costs nothing: one whose notes another entry describes as
+///    well, or one without a build ID (see `find_note_segment` in `elf.rs`).
+/// 2. A spare entry, `PT_GNU_PROPERTY` or `PT_NULL`, which costs nothing either.
+/// 3. An entry behind the table, where the bytes there are provably unused. That costs
+///    nothing as well, and few files have the room: in a typical dynamic executable
+///    `.interp` starts right after the table, and growing the table would overwrite it.
+/// 4. The entry that is left over when one entry describes two loadable segments that lie
+///    next to each other. Every note is still found through the program headers, and
+///    every byte is loaded where it was. The two segments are allowed the same from then
+///    on: the headers of the file, say, may be run like the code behind them.
+/// 5. The first `PT_NOTE` entry, when each one holds a build ID. A program that looks its
+///    own build ID up does not find it then.
+/// 6. Without a note entry, the table moves into the new segment (an output that needs
+///    Linux 5.18, and that GNU strip breaks).
 fn choose_phdr_strategy(ctx: &ElfContext, file_len: u64) -> PhdrStrategy {
-    if let Some(note) = &ctx.note_segment {
+    if let Some(note) = &ctx.note_segment
+        && !ctx.note_holds_build_id
+    {
         return PhdrStrategy::Convert(note.clone());
     }
     if let Some(spare) = &ctx.spare_phdr {
         return PhdrStrategy::Convert(spare.clone());
     }
+    if room_behind_the_table(ctx, file_len) {
+        return PhdrStrategy::AppendInPlace;
+    }
+    if let Some(pair) = &ctx.mergeable_loads {
+        return PhdrStrategy::MergeLoads(pair.clone());
+    }
+    match &ctx.note_segment {
+        Some(note) => PhdrStrategy::Convert(note.clone()),
+        None => PhdrStrategy::Relocate,
+    }
+}
+
+/// Whether the table can grow by one entry where it is: the bytes behind it are provably
+/// unused. Without section headers nothing is known about them.
+fn room_behind_the_table(ctx: &ElfContext, file_len: u64) -> bool {
     let table_end = ctx
         .e_phoff
         .saturating_add(u64::from(ctx.e_phnum) * ctx.phdr_entry_size);
     let new_end = table_end.saturating_add(ctx.phdr_entry_size);
-    let provably_free = !ctx.occupied_file_ranges.is_empty()
+    !ctx.occupied_file_ranges.is_empty()
         && new_end <= file_len
         && !ctx
             .occupied_file_ranges
             .iter()
-            .any(|&(start, end)| start < new_end && table_end < end);
-    if provably_free {
-        PhdrStrategy::AppendInPlace
-    } else {
-        PhdrStrategy::Relocate
+            .any(|&(start, end)| start < new_end && table_end < end)
+}
+
+/// Where the program header entry of the new segment of this file comes from, in words
+/// for the log, and whether the file loses something by it that a user should hear of.
+pub(crate) fn phdr_entry_source(ctx: &ElfContext, file_len: u64) -> (&'static str, bool) {
+    match choose_phdr_strategy(ctx, file_len) {
+        PhdrStrategy::Convert(entry) if ctx.spare_phdr.as_ref() == Some(&entry) => {
+            ("a spare entry of the table", false)
+        }
+        PhdrStrategy::Convert(_) if ctx.note_holds_build_id => (
+            "the note entry of the build ID. The table has no other entry to give, no room \
+             behind it and no two segments that can share an entry: a program that looks \
+             its own build ID up will not find it (`file`, `readelf` and a debugger still do)",
+            true,
+        ),
+        PhdrStrategy::Convert(_) => ("a note entry that nothing misses", false),
+        PhdrStrategy::AppendInPlace => ("an entry appended to the table, in unused bytes", false),
+        PhdrStrategy::MergeLoads(_) => (
+            "the entry of a loadable segment, which shares the entry of the one in front",
+            false,
+        ),
+        // The patcher warns when it moves the table.
+        PhdrStrategy::Relocate => (
+            "an entry of a table that is moved into the new segment",
+            false,
+        ),
     }
 }
 
@@ -1284,6 +1358,35 @@ fn move_behind_last_load(table: &mut [u8], entry: usize, index: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// Make the entry of the first of two loadable segments describe both (see
+/// [`crate::elf::MergeableLoads`]): it keeps its file offset and its address, reaches to
+/// the end of the second segment and allows what either was allowed. Nothing needs the
+/// entry of the second segment afterwards.
+///
+///   +4: p_flags   +32: p_filesz   +40: p_memsz   +48: p_align
+fn describe_two_loads_with_one_entry(
+    data: &mut [u8],
+    pair: &crate::elf::MergeableLoads,
+) -> Result<()> {
+    use crate::binary_patch::PatchSet;
+    let off = usize::try_from(pair.phdr_offset)
+        .ok()
+        .filter(|off| off.checked_add(56).is_some_and(|end| end <= data.len()))
+        .with_context(|| {
+            format!(
+                "program header entry {} is not in the file",
+                pair.phdr_index
+            )
+        })?;
+    let mut ps = PatchSet::new();
+    ps.write_u32(off + 4, pair.flags, "p_flags of two segments");
+    ps.write_u64(off + 32, pair.size, "p_filesz of two segments");
+    ps.write_u64(off + 40, pair.size, "p_memsz of two segments");
+    ps.write_u64(off + 48, pair.align, "p_align of two segments");
+    ps.apply(data)
+        .context("one program header entry cannot be made to describe two segments")
 }
 
 /// Move the program header table into the new segment (at `table_va`, near its end), add
@@ -1833,6 +1936,217 @@ mod tests {
         let mut table = alone.clone();
         assert!(!move_behind_last_load(&mut table, 56, 1));
         assert_eq!(table, alone);
+    }
+
+    /// One entry for two loadable segments keeps where the first begins and gets the
+    /// length, the flags and the alignment of both. No other entry changes.
+    #[test]
+    fn one_entry_is_made_to_describe_two_loadable_segments() {
+        const LOAD: u32 = 1;
+        const NOTE: u32 = 4;
+        let untouched = phdr_table(&[(LOAD, 0), (LOAD, 0x1000), (LOAD, 0x2000), (NOTE, 0x1238)]);
+        let pair = crate::elf::MergeableLoads {
+            phdr_index: 1,
+            phdr_offset: 56,
+            flags: 5,
+            size: 0x1fff,
+            align: 0x1_0000,
+        };
+        let mut table = untouched.clone();
+        describe_two_loads_with_one_entry(&mut table, &pair).unwrap();
+        let entry = &table[56..112];
+        assert_eq!(entry[..4], LOAD.to_le_bytes());
+        assert_eq!(entry[4..8], 5u32.to_le_bytes(), "p_flags");
+        assert_eq!(
+            entry[8..32],
+            untouched[64..88],
+            "p_offset, p_vaddr, p_paddr"
+        );
+        assert_eq!(entry[32..40], 0x1fffu64.to_le_bytes(), "p_filesz");
+        assert_eq!(entry[40..48], 0x1fffu64.to_le_bytes(), "p_memsz");
+        assert_eq!(entry[48..56], 0x1_0000u64.to_le_bytes(), "p_align");
+        assert_eq!(table[..56], untouched[..56]);
+        assert_eq!(table[112..], untouched[112..]);
+
+        // An entry that does not lie in the file is an error, wherever it is said to be.
+        for phdr_offset in [3 * 56 + 1, u64::MAX - 8, u64::MAX] {
+            let nowhere = crate::elf::MergeableLoads {
+                phdr_offset,
+                ..pair.clone()
+            };
+            let mut table = untouched.clone();
+            assert!(describe_two_loads_with_one_entry(&mut table, &nowhere).is_err());
+            assert_eq!(table, untouched);
+        }
+    }
+
+    /// The entry of the second of the two segments is free then. The new segment gets it
+    /// and goes behind the loadable segments that follow, which move up by one: the table
+    /// is as long as it was, and what stood in front of the segments and behind them
+    /// stands where it did.
+    #[test]
+    fn the_entry_that_two_segments_free_is_the_one_of_the_new_segment() {
+        const PHDR: u32 = 6;
+        const INTERP: u32 = 3;
+        const LOAD: u32 = 1;
+        const DYNAMIC: u32 = 2;
+        const NOTE: u32 = 4;
+        const STACK: u32 = 0x6474_e551;
+        let merged = |index: usize| crate::elf::MergeableLoads {
+            phdr_index: index,
+            phdr_offset: index as u64 * 56,
+            flags: 5,
+            size: 0x1175,
+            align: 0x1000,
+        };
+
+        // A program as GNU ld writes it: headers, code, constants, data. The headers and
+        // the code share entry 2, and entry 3 is free.
+        let mut table = phdr_table(&[
+            (PHDR, 0x40),
+            (INTERP, 0x318),
+            (LOAD, 0),
+            (LOAD, 0x1000),
+            (LOAD, 0x2000),
+            (LOAD, 0x3df8),
+            (DYNAMIC, 0x3e08),
+            (NOTE, 0x338),
+            (STACK, 0),
+        ]);
+        describe_two_loads_with_one_entry(&mut table, &merged(2)).unwrap();
+        patch_phdr_note_to_load(&mut table, 3 * 56, 0x6000, 0x5000, 0x2000).unwrap();
+        assert!(move_behind_last_load(&mut table, 56, 3));
+        assert_eq!(
+            phdr_entries(&table),
+            [
+                (PHDR, 0x40),
+                (INTERP, 0x318),
+                (LOAD, 0),
+                (LOAD, 0x2000),
+                (LOAD, 0x3df8),
+                (LOAD, 0x6000),
+                (DYNAMIC, 0x3e08),
+                (NOTE, 0x338),
+                (STACK, 0),
+            ]
+        );
+
+        // The two last loadable segments of a table: the new one stands where the second
+        // stood.
+        let mut table = phdr_table(&[(LOAD, 0), (LOAD, 0x1000), (NOTE, 0x338)]);
+        describe_two_loads_with_one_entry(&mut table, &merged(0)).unwrap();
+        patch_phdr_note_to_load(&mut table, 56, 0x6000, 0x5000, 0x2000).unwrap();
+        assert!(!move_behind_last_load(&mut table, 56, 1));
+        assert_eq!(
+            phdr_entries(&table),
+            [(LOAD, 0), (LOAD, 0x6000), (NOTE, 0x338)]
+        );
+    }
+
+    /// Where the entry of the new segment comes from, in the order of what it costs: an
+    /// entry that nothing misses, unused bytes behind the table, two segments in one
+    /// entry, then the build ID, and a moved table only for a file without notes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_entry_is_taken_from_where_it_costs_the_least() {
+        use crate::elf::{MergeableLoads, NoteSegment};
+        let data = std::fs::read("/usr/bin/true").expect("cannot read /usr/bin/true");
+        let mut ctx = ElfContext::parse(&data).expect("failed to parse ELF");
+        let entry = |index: usize| NoteSegment {
+            phdr_index: index,
+            phdr_offset: 64 + index as u64 * 56,
+        };
+        let (note, spare) = (entry(6), entry(8));
+        let pair = MergeableLoads {
+            phdr_index: 2,
+            phdr_offset: 64 + 2 * 56,
+            flags: 5,
+            size: 0x2000,
+            align: 0x1000,
+        };
+        let table_end = ctx.e_phoff + u64::from(ctx.e_phnum) * ctx.phdr_entry_size;
+        /// What a file has to give.
+        #[derive(Clone, Copy, Default)]
+        struct Has {
+            /// A note entry, and whether it holds a build ID (every one does then).
+            note: Option<bool>,
+            /// A spare entry.
+            spare: bool,
+            /// Unused bytes behind the table.
+            room: bool,
+            /// Two segments for one entry.
+            pair: bool,
+        }
+        let mut chosen = |has: Has| {
+            ctx.note_segment = has.note.map(|_| note.clone());
+            ctx.note_holds_build_id = has.note == Some(true);
+            ctx.spare_phdr = has.spare.then(|| spare.clone());
+            ctx.mergeable_loads = has.pair.then(|| pair.clone());
+            // Something behind the table (the name of the loader, in most programs), or
+            // nothing that a header describes up to the first section far behind it.
+            let behind = if has.room {
+                table_end + 0x1000
+            } else {
+                table_end
+            };
+            ctx.occupied_file_ranges = vec![(0, 64), (behind, behind + 0x1c)];
+            let strategy = choose_phdr_strategy(&ctx, data.len() as u64);
+            // What the log says about it: only the loss of the build ID is a warning.
+            let (words, costs) = phdr_entry_source(&ctx, data.len() as u64);
+            assert_eq!(costs, words.contains("build ID"), "{words}");
+            (strategy, costs)
+        };
+        let converted = PhdrStrategy::Convert;
+        let merged = PhdrStrategy::MergeLoads(pair.clone());
+        let everything = Has {
+            note: Some(true),
+            spare: true,
+            room: true,
+            pair: true,
+        };
+
+        // A note entry that costs nothing, whatever else there is: as it always was.
+        for (spare, room, pair) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let has = Has {
+                note: Some(false),
+                spare,
+                room,
+                pair,
+            };
+            assert_eq!(chosen(has), (converted(note.clone()), false));
+        }
+        // Every note entry holds a build ID, or there is none: a spare entry, then unused
+        // bytes behind the table, then two segments in one entry.
+        for note_entry in [Some(true), None] {
+            let has = Has {
+                note: note_entry,
+                ..everything
+            };
+            assert_eq!(chosen(has), (converted(spare.clone()), false));
+            let has = Has {
+                spare: false,
+                ..has
+            };
+            assert_eq!(chosen(has), (PhdrStrategy::AppendInPlace, false));
+            let has = Has { room: false, ..has };
+            assert_eq!(chosen(has), (merged.clone(), false));
+        }
+        // No two segments can share an entry either (a file with code and data only):
+        // the note entry of the build ID is given up, as it was before segments were
+        // merged, and that is said as a warning.
+        let has = Has {
+            note: Some(true),
+            ..Has::default()
+        };
+        assert_eq!(chosen(has), (converted(note.clone()), true));
+        // And a file without notes has its table moved.
+        assert_eq!(chosen(Has::default()), (PhdrStrategy::Relocate, false));
     }
 
     const DT_NULL: i64 = goblin::elf::dynamic::DT_NULL as i64;

@@ -4,6 +4,39 @@
 const PT_NOTE: u32 = 4;
 const PT_GNU_PROPERTY: u32 = 0x6474_e553;
 
+/// Asks the linker for a segment that holds the code alone, behind a read-only segment
+/// with the headers: two segments that one program header entry can describe, which is
+/// where a file without an entry to spare gets the entry of its new segment from. GNU ld
+/// writes them for x86-64 unasked.
+pub const CODE_APART: &str = "-Wl,-z,separate-code";
+
+/// Asks the linker for the code in the segment of the headers, as GNU ld wrote it until
+/// it began to keep the code apart, and still writes it for AArch64. Such a file has a
+/// segment of code and one of data, and no two that can share an entry: the entry of the
+/// new segment has to come from elsewhere.
+pub const CODE_WITH_THE_HEADERS: &str = "-Wl,-z,noseparate-code";
+
+/// Whether the first two loadable segments of an ELF64 file are its headers, which are
+/// only read, and the code behind them, at one distance from their file offsets: what a
+/// linker writes that keeps the code apart ([`CODE_APART`]).
+pub fn headers_and_code_are_two_segments(data: &[u8]) -> bool {
+    let phoff = phoff(data) as usize;
+    let entsize = u16::from_le_bytes(data[0x36..0x38].try_into().unwrap()) as usize;
+    let word = |entry: &[u8], at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().unwrap());
+    // (flags, the distance between address and file offset)
+    let loads: Vec<(u32, u64)> = data[phoff..phoff + usize::from(phnum(data)) * entsize]
+        .chunks_exact(entsize)
+        .filter(|entry| entry[..4] == 1u32.to_le_bytes())
+        .map(|entry| {
+            let flags = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+            (flags, word(entry, 16).wrapping_sub(word(entry, 8)))
+        })
+        .collect();
+    const R: u32 = 4;
+    const X: u32 = 1;
+    matches!(&loads[..], [(R, headers), (code, at), ..] if *code == R | X && headers == at)
+}
+
 /// What to do with a program header entry.
 pub enum PhdrEdit {
     Keep,
@@ -61,7 +94,8 @@ pub fn notes_deleted(data: &[u8]) -> Vec<u8> {
 }
 
 /// Turn `PT_NOTE` and `PT_GNU_PROPERTY` into an unknown type that loaders ignore. No
-/// spare entry and no free space remain, so the table has to move to grow.
+/// spare entry and no free space remain: two segments have to share an entry, and where
+/// no two can, the table has to move to grow.
 pub fn notes_to_unknown(data: &[u8]) -> Vec<u8> {
     edit_phdrs(data, |ty| match ty {
         PT_NOTE | PT_GNU_PROPERTY => PhdrEdit::SetType(0x6fff_0001),
@@ -160,4 +194,24 @@ pub fn build_id_entry_first(data: &[u8]) -> (Vec<u8>, usize) {
             .copy_from_slice(entry(first));
     }
     (out, notes.len())
+}
+
+/// Leave a file the one note entry that most shared libraries have, the one of the build
+/// ID: every other `PT_NOTE` entry, `PT_GNU_PROPERTY` and `PT_NULL` get an unknown type
+/// that loaders ignore. No entry of the table is spare then, and the only note entry is
+/// one that a program misses.
+pub fn only_the_build_id_note(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    let phoff = phoff(data) as usize;
+    let entsize = u16::from_le_bytes(data[0x36..0x38].try_into().unwrap()) as usize;
+    for i in 0..usize::from(phnum(data)) {
+        let entry = &data[phoff + i * entsize..phoff + (i + 1) * entsize];
+        let ty = u32::from_le_bytes(entry[..4].try_into().unwrap());
+        let spare = ty == PT_GNU_PROPERTY || ty == 0;
+        if spare || (ty == PT_NOTE && !describes_build_id(data, entry)) {
+            out[phoff + i * entsize..phoff + i * entsize + 4]
+                .copy_from_slice(&0x6fff_0001u32.to_le_bytes());
+        }
+    }
+    out
 }

@@ -370,20 +370,41 @@ Things to know:
   file without section headers has always been refused, because its code cannot be found. A file
   with two `PT_DYNAMIC`, `PT_PHDR` or `PT_INTERP` entries is refused as well: loaders do not
   agree on which of two they read (no linker writes such a file, and none of 11,672 has one).
-- An ELF without a spare program header entry has its program header table moved into the new
-  segment. Such a binary needs Linux 5.18 or later to run (earlier kernels pass the loader a wrong
-  address for the table); truant warns when it does this.
-- The program header entry of one note becomes the entry of the new segment. The notes it
-  described stay in the file, with their sections, but are no longer found through the program
-  headers, which is where a running program looks for its own (`dl_iterate_phdr`). The entry that
-  is taken is one that costs nothing, where the file has one: an entry that describes what
-  `PT_GNU_PROPERTY` describes as well, or one without a build ID. A file whose note entries all
-  hold a build ID gives up the first. `file`, `readelf` and a debugger still show its build ID; a
-  program that looks its own build ID up while it runs does not find it. That is the case for
-  most shared libraries (5,754 libraries and 307 programs of the 10,266 files with notes on the
-  system this was counted on). Few programs mind. Mesa's Vulkan drivers for Intel and for
-  Nouveau do: they refuse to start without their build ID (`Failed to find build-id` is in the
-  drivers; this was not tried, as it needs the hardware).
+- The new segment of an ELF file needs a program header entry, and the table of a file has none
+  to spare. The entry comes from where it costs the file the least, and the log says from where
+  (`the program header entry of the new segment is ...`). In this order:
+  1. A note entry that nothing misses: one that describes what `PT_GNU_PROPERTY` describes as
+     well, or one without a build ID. The notes of that entry stay in the file, with their
+     sections, but are no longer found through the program headers, which is where a running
+     program looks for its own (`dl_iterate_phdr`).
+  2. A spare entry: `PT_NULL`, or `PT_GNU_PROPERTY` in a file without such a note entry.
+  3. Unused bytes behind the table, where the table can grow by an entry: bytes that no header
+     describes and that a loader has in memory next to the table. Few files have them.
+  4. Two loadable segments that lie next to each other get one entry, and the new segment gets
+     the entry of the second. Every byte is loaded where it was, and every note is still found.
+     The two segments are allowed the same from then on. They are segments that cannot be
+     written, at one distance from their file offsets and without zero-filled memory behind
+     them: in a file as GNU ld writes it for x86-64, the read-only segment of the headers and
+     the code behind it, which become one segment that is read and run (what linkers wrote
+     before they kept the code apart).
+  5. The note entry of the build ID, when every note entry holds one and no two segments can
+     share an entry. `file`, `readelf` and a debugger still show the build ID; a program that
+     looks its own build ID up while it runs does not find it, and truant warns. Few programs
+     mind. Mesa's Vulkan drivers for Intel and for Nouveau do: they refuse to start without
+     their build ID (`Failed to find build-id` is in the drivers; this was not tried, as it
+     needs the hardware).
+  6. In a file without notes, the table is moved into the new segment, with one entry more.
+     Such an output needs Linux 5.18 or later to run (earlier kernels pass the loader a wrong
+     address for the table), and GNU `strip` breaks it (see below); truant warns.
+
+  Of the 11,199 programs and libraries for x86-64 and AArch64 on the system this was counted
+  on, 4,762 give a note entry that nothing misses, 5,799 have two of their segments share an
+  entry (most shared libraries: they have one note entry, the one of the build ID, and gave it
+  up before), 4 have room behind their table, 605 give up the note entry of their build ID and
+  29 have their table moved. The 605 are what lld links (Chromium, Firefox, the tools of LLVM,
+  the runtime of .NET, Electron applications): lld begins every segment on a new page of
+  memory and at the next byte of the file, so no two of them lie at one distance from their
+  file offsets. A table of 0xfffe entries cannot take another, and such a file is refused.
 - The output file gets the permissions that the umask of the user leaves, like the output of
   a linker (755 under the usual umask, 700 under `umask 077`). When the output replaces a
   file, it keeps who may read and write that file, and whoever may read it may run it. Nothing
@@ -880,8 +901,13 @@ What is known not to work, or has not been run where it would have to run:
   in a systemd unit with `MemoryDenyWriteExecute=yes` and under `prctl(PR_SET_MDWE)`, which
   children inherit; an SELinux policy without `execmem` is expected to do the same and was not
   tried. Run a rewritten service outside such a sandbox, or with that setting off.
-- **The program header table of some ELF files is moved** (see above): such an output needs Linux
-  5.18 or later, and GNU `strip` and `objcopy` turn it into a file that does not run.
+- **A file that lld linked loses the program header entry of its build ID**, and the program
+  header table of a file without notes is moved (see "The new segment of an ELF file needs a
+  program header entry" above): a program that looks its own build ID up does not find it,
+  and an output with a moved table needs Linux 5.18 or later, and GNU `strip` and `objcopy`
+  turn it into a file that does not run. truant warns in both cases.
+- **Two segments of an ELF file may become one** (the same passage): the headers of such a file,
+  which could only be read, can be run like the code behind them.
 - **Rewriting twice** is refused, but only the output of this version is recognised: do not feed
   the output of an older truant to a newer one.
 
@@ -1007,7 +1033,7 @@ behind a pipe from being started.
 | `corpus_e2e` | 24 binary shapes x 7 hook types (~170 combos), multiple optimisation levels, rewrites of system binaries |
 | `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, hooks combined with coverage and persistent mode |
 | `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, and what is said about code that is not instrumented |
-| `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output with the permissions the umask leaves, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry in front of the loadable segments or without a spare dynamic entry, a program that looks up its own build ID, rewriting an already rewritten binary, command-line behaviour |
+| `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output with the permissions the umask leaves, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry or their only spare entry in front of the loadable segments, with a full program header table or without a spare dynamic entry, a program and a library that look up their own build ID (with several note entries, and with the one that most libraries have: two segments share an entry then, and the table says what it did), rewriting an already rewritten binary, command-line behaviour |
 | `appended_data_e2e` | A program that reads data appended to its own file (from the end of the file and behind its image) finds it after the rewrite: ELF natively, PE under Wine |
 | `restartable_sequence_e2e` | A restartable sequence (`rseq(2)`) that waits for a signal is aborted by the kernel every time, before and after the rewrite; the sequence, the instruction that announces it and the signature of its abort handler are the bytes they were; a hook that would reach into them is refused |
 | `tracing_probe_e2e` | A tracing probe (SDT) is traced by hand, the breakpoint written over it as the kernel does for a tracer: the probe is hit as often after the rewrite as before, and is the NOP it was |

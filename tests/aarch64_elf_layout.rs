@@ -62,6 +62,85 @@ fn the_rewritten_file_keeps_the_original_segment_intact() {
     assert_eq!(new[0], orig[0], "the first PT_LOAD is not touched");
 }
 
+/// [`small_binary`] as a linker writes it that keeps the code apart: the headers in a
+/// read-only segment of their own, the code in the next one, and behind them one note
+/// entry, which describes a build ID.
+fn binary_with_its_code_apart_and_a_build_id() -> Vec<u8> {
+    let mut elf = small_binary();
+    let put = |elf: &mut Vec<u8>, at: usize, bytes: &[u8]| {
+        elf[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    let (headers, code, note) = (64, 64 + 56, 64 + 2 * 56);
+    let code_size = load_segments(&elf)[0].2 - TEXT_OFF as u64;
+
+    // A build ID of 20 bytes where the file has its note of 16 bytes (and nothing behind
+    // it up to the code). Its entry becomes the third.
+    let mut build_id = [4u32, 20, 3].map(u32::to_le_bytes).concat();
+    build_id.extend_from_slice(b"GNU\0");
+    build_id.extend_from_slice(&[0xAB; 20]);
+    put(&mut elf, 0x100, &build_id);
+    elf.copy_within(code..code + 56, note);
+    for size in [note + 32, note + 40] {
+        put(&mut elf, size, &(build_id.len() as u64).to_le_bytes());
+    }
+    // The second entry is the code: what the first one says, from the code on.
+    elf.copy_within(headers..headers + 56, code);
+    put(&mut elf, code + 8, &(TEXT_OFF as u64).to_le_bytes());
+    for address in [code + 16, code + 24] {
+        put(&mut elf, address, &TEXT_VA.to_le_bytes());
+    }
+    for size in [code + 32, code + 40] {
+        put(&mut elf, size, &code_size.to_le_bytes());
+    }
+    // The first entry is left the headers and the note, to be read only.
+    put(&mut elf, headers + 4, &4u32.to_le_bytes());
+    for size in [headers + 32, headers + 40] {
+        put(&mut elf, size, &0x200u64.to_le_bytes());
+    }
+    put(&mut elf, 0x38, &3u16.to_le_bytes()); // e_phnum
+    elf
+}
+
+/// A file whose only note entry describes its build ID keeps that entry, on AArch64 as
+/// on x86-64. One entry describes the headers and the code, which lie next to each other,
+/// and the new segment has the entry of the code: aligned to 64 KiB like every segment
+/// that is added, and behind the segments that were there.
+#[test]
+fn two_segments_share_an_entry_and_the_note_of_the_build_id_stays() {
+    let elf = binary_with_its_code_apart_and_a_build_id();
+    let (orig, entry) = (load_segments(&elf), |file: &[u8], i: usize| {
+        file[64 + i * 56..64 + (i + 1) * 56].to_vec()
+    });
+    assert_eq!(orig.len(), 2, "headers and code: {orig:x?}");
+
+    let (_, out) = rewrite_bytes(&elf, |_| {}).expect("rewrite");
+    assert_eq!(out[0x38..0x3a], elf[0x38..0x3a], "the length of the table");
+    assert_eq!(entry(&out, 2), entry(&elf, 2), "the note entry");
+
+    // Entry 0: what the headers were allowed and what the code was, from where the
+    // headers begin to where the code ends.
+    let segments = load_segments(&out);
+    assert_eq!(segments.len(), 2, "{segments:x?}");
+    let code_end = orig[1].0 + orig[1].2;
+    assert_eq!(segments[0], (BASE_VA, 0, code_end - BASE_VA, 0x1_0000));
+    let merged = entry(&out, 0);
+    assert_eq!(merged[..8], [1u32, 5].map(u32::to_le_bytes).concat());
+    assert_eq!(
+        merged[32..40],
+        merged[40..48],
+        "no memory behind the contents"
+    );
+
+    // Entry 1: the new segment.
+    let (vaddr, offset, filesz, align) = segments[1];
+    assert!(filesz > 0 && vaddr >= code_end, "{segments:x?}");
+    assert_eq!(
+        (align, vaddr % 0x1_0000, offset % 0x1_0000),
+        (0x1_0000, 0, 0)
+    );
+    assert_eq!(entry(&out, 1)[24..32], *b"TRUANT\x00\x01");
+}
+
 /// A real program (clang -O2, see `aarch64_real_programs`): code, data and a small `.bss`.
 const PROGRAM: &[u8] = include_bytes!("fixtures/aarch64/prog_O2.elf");
 

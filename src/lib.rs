@@ -710,11 +710,16 @@ fn rewrite_impl(
         return Err(TruantError::AlreadyRewritten);
     }
 
-    // PT_NOTE warning: ELF-specific. Check via downcast; suppress if not ELF.
-    if let Some(elf_ctx) = ctx.as_any().downcast_ref::<ElfBinaryContext>()
-        && elf_ctx.inner().note_segment.is_none()
-    {
-        tracing::info!("no PT_NOTE segment — will reuse a spare program header entry or add one");
+    // Where the program header entry of the new segment comes from (ELF only), which is
+    // what a rewrite costs the file besides its patches.
+    if let Some(elf_ctx) = ctx.as_any().downcast_ref::<ElfBinaryContext>() {
+        let (source, costs) =
+            elf_impl::patcher::phdr_entry_source(elf_ctx.inner(), data.len() as u64);
+        if costs {
+            tracing::warn!("the program header entry of the new segment is {source}");
+        } else {
+            tracing::info!("the program header entry of the new segment is {source}");
+        }
     }
 
     // Create architecture-specific disassembler

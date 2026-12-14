@@ -339,18 +339,45 @@ fn a_program_that_got_its_header_entry_another_way_can_be_stripped() {
     }
     let dir = test_dir();
     type Edit = fn(&[u8]) -> Vec<u8>;
-    let edits: [(&str, Edit); 2] = [
-        ("a spare entry", notes_to_null),
-        ("an entry appended in place", notes_deleted),
+    // What is done to the note entries, where the linker is to put the code, and what the
+    // table has more afterwards: entries, and loadable segments among them.
+    type Way = (&'static str, Edit, &'static [&'static str], (usize, usize));
+    let edits: [Way; 3] = [
+        ("a spare entry", notes_to_null, &[], (0, 1)),
+        (
+            "two segments in one entry",
+            notes_to_unknown,
+            &[CODE_APART],
+            (0, 0),
+        ),
+        ("an entry appended in place", notes_deleted, &[], (1, 1)),
     ];
-    for (what, edit) in edits {
+    for (what, edit, layout, more) in edits {
         for link in ["-pie", "-no-pie"] {
-            let built = compile_bin_flags(dir.path(), "built", PROGRAM, &["-O1", link]);
+            let flags = [&["-O1", link], layout].concat();
+            let built = compile_bin_flags(dir.path(), "built", PROGRAM, &flags);
+            let before = edit(&std::fs::read(&built).unwrap());
+            if layout == [CODE_APART] && !headers_and_code_are_two_segments(&before) {
+                eprintln!("SKIP {what} {link}: this linker does not keep the code apart");
+                continue;
+            }
             let edited = dir.path().join("edited");
-            std::fs::write(&edited, edit(&std::fs::read(&built).unwrap())).unwrap();
+            std::fs::write(&edited, &before).unwrap();
             let rewritten = dir.path().join("rewritten");
             truant::rewrite(&coverage_config(&edited, &rewritten)).expect("rewrite");
             assert_sections_describe_the_new_segment(&rewritten);
+            let after = std::fs::read(&rewritten).unwrap();
+            assert_eq!(
+                phoff(&after),
+                phoff(&before),
+                "{what} {link}: the table moved"
+            );
+            let size = |image: &[u8]| (usize::from(phnum(image)), load_addresses(image).len());
+            assert_eq!(
+                size(&after),
+                (size(&before).0 + more.0, size(&before).1 + more.1),
+                "{what} {link}: the entry came from elsewhere"
+            );
 
             let place = dir.path().join("program");
             let run_at_place = |file: &Path| {
@@ -378,6 +405,9 @@ fn a_program_that_got_its_header_entry_another_way_can_be_stripped() {
 /// When the program header table had to move into the new segment, the section headers
 /// still describe the segment. (binutils cannot write such a file: its tools put the table
 /// behind the ELF header, where there was no room for it. The README says so.)
+///
+/// The table of a file moves when it has no entry to spare and no two segments that can
+/// share one: the programs have their code in the segment of their headers.
 #[test]
 fn a_moved_program_header_table_is_inside_the_described_segment() {
     if !require_tools(&["gcc"]) {
@@ -385,7 +415,8 @@ fn a_moved_program_header_table_is_inside_the_described_segment() {
     }
     let dir = test_dir();
     for link in ["-pie", "-no-pie", "-static"] {
-        let built = compile_bin_flags(dir.path(), "built", PROGRAM, &["-O1", link]);
+        let flags = ["-O1", link, CODE_WITH_THE_HEADERS];
+        let built = compile_bin_flags(dir.path(), "built", PROGRAM, &flags);
         let edited = dir.path().join("edited");
         std::fs::write(&edited, notes_to_unknown(&std::fs::read(&built).unwrap())).unwrap();
         let rewritten = dir.path().join("rewritten");

@@ -3,8 +3,10 @@
 //!
 //! Normally a `PT_NOTE` is repurposed. Without one, the new entry used to be written
 //! directly after the program header table, over whatever follows: `.interp` in a
-//! dynamic executable, which then no longer ran. The strategies, in order: reuse a spare
-//! entry, append in unused bytes, and otherwise move the table into the new segment.
+//! dynamic executable, which then no longer ran. The strategies, in order: reuse an entry
+//! that nothing misses (a note entry without a build ID, a spare entry), have two
+//! loadable segments share an entry, give up the note entry of the build ID, append in
+//! unused bytes, and otherwise move the table into the new segment.
 
 mod common;
 
@@ -22,6 +24,10 @@ const PROGRAM: &str = "#include <stdio.h>\n\
 enum Placement {
     /// A spare entry was reused: same table, same entry count.
     Spare,
+    /// One entry describes two loadable segments now, and the new segment has the entry
+    /// of the second: same table, same entry count, and as many loadable segments as
+    /// before.
+    Merged,
     /// One entry was appended to the table where it already was.
     InPlace,
     /// The table was moved (into the new segment) to make room for one more entry.
@@ -41,7 +47,13 @@ fn placement(before: &[u8], after: &[u8]) -> Placement {
         );
         Placement::Moved
     } else if phnum(after) == phnum(before) {
-        Placement::Spare
+        // An entry that was reused is one loadable segment more. Two segments in one
+        // entry make up for that.
+        if load_addresses(after).len() == load_addresses(before).len() {
+            Placement::Merged
+        } else {
+            Placement::Spare
+        }
     } else {
         assert_eq!(
             phnum(after),
@@ -52,9 +64,10 @@ fn placement(before: &[u8], after: &[u8]) -> Placement {
     }
 }
 
-/// For each link style, build the program, remove its notes in the given way, rewrite it
-/// and require both that the result behaves like the edited original and that the room
-/// was found the expected way.
+/// For each link style, build the program (with `layout`, which says where the linker is
+/// to put the code: [`CODE_APART`], [`CODE_WITH_THE_HEADERS`] or as it likes), remove its
+/// notes in the given way, rewrite it and require both that the result behaves like the
+/// edited original and that the room was found the expected way.
 ///
 /// A moved table needs Linux 5.18 or later: older kernels derive `AT_PHDR` from the first
 /// `PT_LOAD` and would hand the program a table that is not there.
@@ -62,10 +75,11 @@ fn placement(before: &[u8], after: &[u8]) -> Placement {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn check(name: &str, edit: fn(&[u8]) -> Vec<u8>, expected: Placement) {
-    for link in [["-pie"].as_slice(), &["-no-pie"], &["-static"]] {
+fn check(name: &str, layout: &[&str], edit: fn(&[u8]) -> Vec<u8>, expected: Placement) {
+    for style in ["-pie", "-no-pie", "-static"] {
         let dir = test_dir();
-        let built = compile_bin_flags(dir.path(), "src", PROGRAM, link);
+        let link = [&[style], layout].concat();
+        let built = compile_bin_flags(dir.path(), "src", PROGRAM, &link);
         let edited_path = dir.path().join("edited");
         let data = std::fs::read(&built).unwrap();
         std::fs::write(&edited_path, edit(&data)).unwrap();
@@ -99,6 +113,9 @@ fn check(name: &str, edit: fn(&[u8]) -> Vec<u8>, expected: Placement) {
             "{name} {link:?}: the loadable segments are not in the order of their addresses: \
              {loads:x?}"
         );
+        if expected == Placement::Merged {
+            assert_the_table_describes_what_it_did(&before, &after, &format!("{name} {link:?}"));
+        }
     }
 }
 
@@ -117,9 +134,12 @@ fn a_spare_null_entry_is_reused() {
     if !require_tools(&["gcc"]) {
         return;
     }
-    check("notes->null", notes_to_null, Placement::Spare);
+    check("notes->null", &[], notes_to_null, Placement::Spare);
 }
 
+/// (Whether or not two segments of the file could share an entry: an entry in unused
+/// bytes costs the file nothing, and two segments in one entry are allowed the same from
+/// then on.)
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -129,7 +149,14 @@ fn an_entry_is_appended_only_into_provably_unused_space() {
     if !require_tools(&["gcc"]) {
         return;
     }
-    check("notes deleted", notes_deleted, Placement::InPlace);
+    for layout in [CODE_WITH_THE_HEADERS, CODE_APART] {
+        check(
+            "notes deleted",
+            &[layout],
+            notes_deleted,
+            Placement::InPlace,
+        );
+    }
 }
 
 /// The running kernel as (major, minor), from `/proc/sys/kernel/osrelease`.
@@ -143,6 +170,8 @@ fn kernel_version() -> Option<(u32, u32)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
+/// (With the code in the segment of the headers, as for the appended entry: where two
+/// segments can share an entry, the table does not have to move.)
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -158,7 +187,144 @@ fn the_table_moves_when_there_is_no_room() {
         eprintln!("skipping: a moved program header table needs Linux 5.18 or later");
         return;
     }
-    check("notes->unknown", notes_to_unknown, Placement::Moved);
+    check(
+        "notes->unknown",
+        &[CODE_WITH_THE_HEADERS],
+        notes_to_unknown,
+        Placement::Moved,
+    );
+}
+
+/// The program headers of an ELF file.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn program_headers(image: &[u8]) -> Vec<goblin::elf::ProgramHeader> {
+    goblin::elf::Elf::parse(image)
+        .expect("an ELF file")
+        .program_headers
+}
+
+/// What a rewrite may do to the program header table of a file that has no entry to
+/// spare, where two of its segments can share one:
+///
+/// * the table is where it was and as long as it was;
+/// * every entry that is no loadable segment says what it said and stands in the same
+///   order, the note entries among them, and what stood in front of the segments stands
+///   there (the entry of a dynamic section that was moved into the new segment aside);
+/// * the loadable segments stand in the order of their addresses, the new one last;
+/// * every byte that was loaded is loaded at the same address from the same place in the
+///   file, and may do at least what it might.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn assert_the_table_describes_what_it_did(before: &[u8], after: &[u8], what: &str) {
+    use goblin::elf::ProgramHeader;
+    use goblin::elf::program_header::{PT_DYNAMIC, PT_LOAD, PT_NOTE};
+    const NEW_SEGMENT: u64 = u64::from_le_bytes(*b"TRUANT\x00\x01");
+    let (old, new) = (program_headers(before), program_headers(after));
+    let only = |table: &[ProgramHeader], wanted: fn(&ProgramHeader) -> bool| {
+        let chosen: Vec<ProgramHeader> = table.iter().filter(|ph| wanted(ph)).cloned().collect();
+        chosen
+    };
+
+    assert_eq!(phoff(after), phoff(before), "{what}: the table moved");
+    assert_eq!(new.len(), old.len(), "{what}: the length of the table");
+
+    let notes = |table: &[ProgramHeader]| only(table, |ph| ph.p_type == PT_NOTE);
+    assert_eq!(notes(&new), notes(&old), "{what}: the note entries");
+    let others =
+        |table: &[ProgramHeader]| only(table, |ph| ph.p_type != PT_LOAD && ph.p_type != PT_DYNAMIC);
+    assert_eq!(
+        others(&new),
+        others(&old),
+        "{what}: the entries that are no loadable segments"
+    );
+    let in_front = |table: &[ProgramHeader]| {
+        let first_load = table.iter().position(|ph| ph.p_type == PT_LOAD);
+        table[..first_load.expect("a loadable segment")].to_vec()
+    };
+    assert_eq!(
+        in_front(&new),
+        in_front(&old),
+        "{what}: the entries in front of the loadable segments"
+    );
+
+    let loads = |table: &[ProgramHeader]| only(table, |ph| ph.p_type == PT_LOAD);
+    let (old_loads, new_loads) = (loads(&old), loads(&new));
+    assert!(
+        new_loads.is_sorted_by_key(|ph| ph.p_vaddr),
+        "{what}: the loadable segments are not in the order of their addresses: {new_loads:x?}"
+    );
+    let (added, kept) = new_loads.split_last().expect("loadable segments");
+    assert_eq!(
+        added.p_paddr, NEW_SEGMENT,
+        "{what}: the new segment is not the last loadable one: {new_loads:x?}"
+    );
+    assert!(
+        kept.iter().all(|ph| ph.p_paddr != NEW_SEGMENT),
+        "{what}: {new_loads:x?}"
+    );
+    for was in &old_loads {
+        let (start, end) = (was.p_vaddr, was.p_vaddr + was.p_memsz);
+        let now = kept
+            .iter()
+            .find(|now| now.p_vaddr <= start && end <= now.p_vaddr + now.p_memsz)
+            .unwrap_or_else(|| {
+                panic!("{what}: 0x{start:x}..0x{end:x} is not loaded any more: {kept:x?}")
+            });
+        assert_eq!(
+            now.p_vaddr.wrapping_sub(now.p_offset),
+            start.wrapping_sub(was.p_offset),
+            "{what}: 0x{start:x} is loaded from another place in the file"
+        );
+        // What was filled from the file still is, and what was filled with zeros is not
+        // filled from the file now.
+        let (contents, contents_now) = (start + was.p_filesz, now.p_vaddr + now.p_filesz);
+        assert!(
+            contents <= contents_now && (contents == end || contents == contents_now),
+            "{what}: 0x{start:x}..0x{end:x} has its contents up to 0x{contents:x}, and the \
+             segment it is in now up to 0x{contents_now:x}"
+        );
+        assert_eq!(
+            now.p_flags & was.p_flags,
+            was.p_flags,
+            "{what}: 0x{start:x} may do less than it might"
+        );
+        assert!(
+            now.p_align >= was.p_align,
+            "{what}: 0x{start:x} is aligned less strictly than it was"
+        );
+    }
+}
+
+/// A file without a note entry, without a spare one and without room behind its table
+/// had the table moved into the new segment (an output that needs Linux 5.18, and that
+/// GNU strip turns into a file which does not run). Where two of its segments can share
+/// an entry, the table stays as it is.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn two_segments_share_an_entry_before_the_table_moves() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let probe = compile_bin_flags(dir.path(), "probe", PROGRAM, &[CODE_APART]);
+    if !headers_and_code_are_two_segments(&std::fs::read(&probe).unwrap()) {
+        eprintln!("SKIP: this linker does not keep the code apart from the headers");
+        return;
+    }
+    check(
+        "notes->unknown",
+        &[CODE_APART],
+        notes_to_unknown,
+        Placement::Merged,
+    );
 }
 
 /// A library whose dynamic section has neither an entry for init code nor a spare one gets
@@ -205,13 +371,15 @@ fn a_moved_table_says_where_a_moved_dynamic_section_is() {
     };
     // No start files: no `_init`, so no DT_INIT. How many entries GNU ld leaves behind the
     // end of the section for a number it is given depends on the file: take what gives
-    // none.
+    // none. The code goes into the segment of the headers: a library with two segments
+    // that can share an entry keeps its table where it is.
     let built = dir.path().join("built.so");
     let original = ["-Wl,--spare-dynamic-tags=1", "-Wl,--spare-dynamic-tags=0"]
         .into_iter()
         .find_map(|spare| {
             let linked = Command::new("gcc")
-                .args(["-shared", "-fPIC", "-nostartfiles", spare, "-o"])
+                .args(["-shared", "-fPIC", "-nostartfiles"])
+                .args([CODE_WITH_THE_HEADERS, spare, "-o"])
                 .arg(&built)
                 .arg(&source)
                 .output()
@@ -307,12 +475,16 @@ fn a_note_entry_in_front_of_the_segments_leaves_them_in_order() {
     if !require_tools(&["gcc"]) {
         return;
     }
-    check("notes first", notes_first, Placement::Spare);
+    check("notes first", &[], notes_first, Placement::Spare);
 }
 
 /// The loader of glibc sizes the mapping of a library from its first and its last
 /// loadable segment, in the order of the table. A rewritten library whose note entry had
 /// stood in front of them was refused: "failed to map segment from shared object".
+///
+/// (The library has its code in the segment of its headers, so that its note entry is
+/// the one that is taken: with two segments that can share an entry, a library whose
+/// only note is its build ID keeps the note entry where it stands.)
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -331,7 +503,7 @@ fn a_library_whose_note_entry_stands_first_still_loads() {
     std::fs::write(&source, "int answer(void) { return 42; }\n").unwrap();
     let built = dir.path().join("built.so");
     let linked = Command::new("gcc")
-        .args(["-shared", "-fPIC", "-o"])
+        .args(["-shared", "-fPIC", CODE_WITH_THE_HEADERS, "-o"])
         .arg(&built)
         .arg(&source)
         .status()
@@ -448,8 +620,8 @@ fn a_program_still_finds_its_own_build_id() {
         let (image, notes) = build_id_entry_first(&std::fs::read(&built).unwrap());
         if notes < 2 {
             eprintln!(
-                "SKIP {link:?}: this linker writes one note entry, and a file with no other \
-                 entry to spare loses that one"
+                "SKIP {link:?}: this linker writes one note entry, and this test is about \
+                 the choice among several"
             );
             continue;
         }
@@ -467,6 +639,356 @@ fn a_program_still_finds_its_own_build_id() {
         rewrite_coverage(&original, &rewritten);
         assert_same_behaviour(&original, &rewritten, &[]);
     }
+}
+
+/// A library that finds its own build ID as [`BUILD_ID_PROGRAM`] does, through the
+/// `PT_NOTE` entries of the object that holds the function, and writes it where it is
+/// told. It is linked without the C library and its start files, whose notes would give
+/// it more note entries than most libraries have: `dl_iterate_phdr` comes from the
+/// program that loads it.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const BUILD_ID_LIBRARY: &str = r#"
+#define _GNU_SOURCE
+#include <link.h>
+#include <stddef.h>
+
+static int look(struct dl_phdr_info *info, size_t size, void *out)
+{
+    (void)size;
+    int mine = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        ElfW(Addr) start = info->dlpi_addr + ph->p_vaddr;
+        if (ph->p_type == PT_LOAD && (ElfW(Addr))look >= start && (ElfW(Addr))look < start + ph->p_memsz)
+            mine = 1;
+    }
+    if (!mine) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_NOTE) continue;
+        const char *p = (const char *)(info->dlpi_addr + ph->p_vaddr), *end = p + ph->p_memsz;
+        size_t align = ph->p_align == 8 ? 8 : 4;
+        while (p + sizeof(ElfW(Nhdr)) <= end) {
+            const ElfW(Nhdr) *n = (const ElfW(Nhdr) *)p;
+            const char *name = p + sizeof *n;
+            const unsigned char *desc =
+                (const unsigned char *)name + ((n->n_namesz + align - 1) & ~(align - 1));
+            if (n->n_type == NT_GNU_BUILD_ID && n->n_namesz == 4
+                && name[0] == 'G' && name[1] == 'N' && name[2] == 'U' && !name[3]) {
+                char *o = out;
+                for (unsigned k = 0; k < n->n_descsz && k < 20; k++) {
+                    *o++ = "0123456789abcdef"[desc[k] >> 4];
+                    *o++ = "0123456789abcdef"[desc[k] & 15];
+                }
+                *o = 0;
+                return 1;
+            }
+            p = (const char *)desc + ((n->n_descsz + align - 1) & ~(align - 1));
+        }
+    }
+    return 1;
+}
+
+/* The build ID of this library in hexadecimal digits, written to `out` (41 bytes). `out`
+   stays as it is when the program headers of the library lead to no build ID. */
+void own_build_id(char *out)
+{
+    dl_iterate_phdr(look, out);
+}
+"#;
+
+/// How many `PT_NOTE` entries the table of `image` has, and how many entries that could
+/// be spared (`PT_GNU_PROPERTY`, `PT_NULL`).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn note_and_spare_entries(image: &[u8]) -> (usize, usize) {
+    use goblin::elf::program_header::{PT_NOTE, PT_NULL};
+    const PT_GNU_PROPERTY: u32 = 0x6474_e553;
+    let count = |wanted: &[u32]| {
+        program_headers(image)
+            .iter()
+            .filter(|ph| wanted.contains(&ph.p_type))
+            .count()
+    };
+    (count(&[PT_NOTE]), count(&[PT_GNU_PROPERTY, PT_NULL]))
+}
+
+/// [`BUILD_ID_LIBRARY`] with the one note entry that most shared libraries have, the one
+/// of its build ID, and no entry to spare. `layout` says where the linker is to put the
+/// code ([`CODE_APART`] or [`CODE_WITH_THE_HEADERS`]).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn library_with_one_note_entry(dir: &std::path::Path, layout: &str) -> Vec<u8> {
+    let source = dir.join("lib.c");
+    std::fs::write(&source, BUILD_ID_LIBRARY).unwrap();
+    let built = dir.join("built.so");
+    let mut gcc = std::process::Command::new("gcc");
+    gcc.args(["-shared", "-fPIC", "-nostdlib", "-Wl,--build-id", layout]);
+    // Code that is compiled for the control-flow protection of x86 brings a note along.
+    if cfg!(target_arch = "x86_64") {
+        gcc.arg("-fcf-protection=none");
+    }
+    let linked = gcc
+        .arg("-o")
+        .arg(&built)
+        .arg(&source)
+        .output()
+        .expect("gcc");
+    assert!(
+        linked.status.success(),
+        "link the library: {}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    // Whatever other notes this toolchain adds are not found through the table.
+    let image = only_the_build_id_note(&std::fs::read(&built).unwrap());
+    assert_eq!(
+        note_and_spare_entries(&image),
+        (1, 0),
+        "the library was meant to have one note entry and no entry to spare"
+    );
+    image
+}
+
+/// A program that loads the library it is given and prints the build ID that the library
+/// finds for itself. It exits with 3 when the library finds none, and with 1 (and says
+/// why) when the library cannot be loaded.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn host_that_prints_the_build_id(dir: &std::path::Path) -> std::path::PathBuf {
+    let source = dir.join("host.c");
+    std::fs::write(
+        &source,
+        "#include <dlfcn.h>\n\
+         #include <stdio.h>\n\
+         int main(int argc, char **argv) {\n\
+             void *lib = argc > 1 ? dlopen(argv[1], RTLD_NOW) : 0;\n\
+             void (*own)(char *) = lib ? (void (*)(char *))dlsym(lib, \"own_build_id\") : 0;\n\
+             char id[64] = \"\";\n\
+             if (!own) { fprintf(stderr, \"%s\\n\", dlerror()); return 1; }\n\
+             own(id);\n\
+             if (!id[0]) { puts(\"no build ID found\"); return 3; }\n\
+             printf(\"build ID %s\\n\", id);\n\
+             return 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let host = dir.join("host");
+    let compiled = std::process::Command::new("gcc")
+        .arg("-o")
+        .arg(&host)
+        .arg(&source)
+        .arg("-ldl")
+        .status()
+        .expect("gcc");
+    assert!(compiled.success(), "compile the host");
+    host
+}
+
+/// What a program printed, and how it ended.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn printed(cmd: &mut std::process::Command) -> (String, String, Option<i32>) {
+    let out = output_retrying(cmd);
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code(),
+    )
+}
+
+/// Most shared libraries have one note entry, the one of their build ID, and no entry to
+/// spare. The rewrite turned that entry into the entry of its new segment: the library
+/// ran, and whatever looks for a build ID through the program headers (the library
+/// itself, the kernel, a crash reporter) found none.
+///
+/// Such a library keeps its note entry now. The headers and the code behind them, two
+/// segments that are loaded next to each other, are described by one entry, and the new
+/// segment has the entry of the second. The table is as long as it was, and GNU strip
+/// writes the library anew as it does any other.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_library_with_one_note_entry_still_finds_its_own_build_id() {
+    use goblin::elf::program_header::PT_NOTE;
+    use std::process::Command;
+
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let original = library_with_one_note_entry(dir.path(), CODE_APART);
+    if !headers_and_code_are_two_segments(&original) {
+        eprintln!("SKIP: this linker does not keep the code apart from the headers");
+        return;
+    }
+    let library = dir.path().join("lib.so");
+    std::fs::write(&library, &original).unwrap();
+    let rewritten = dir.path().join("lib.rw.so");
+    rewrite_coverage(&library, &rewritten);
+
+    // The library finds the ID it found before.
+    let host = host_that_prints_the_build_id(dir.path());
+    let expected = printed(Command::new(&host).arg(&library));
+    assert!(
+        expected.0.starts_with("build ID ") && expected.2 == Some(0),
+        "the library was meant to find its build ID: {expected:?}"
+    );
+    assert_eq!(printed(Command::new(&host).arg(&rewritten)), expected);
+
+    // And its table says what it said, with two segments in one entry.
+    let image = std::fs::read(&rewritten).unwrap();
+    assert_eq!(placement(&original, &image), Placement::Merged);
+    assert_the_table_describes_what_it_did(&original, &image, "the library");
+
+    // GNU strip writes the file anew from its sections and its program headers. The
+    // note entry is still one of them, and the library still loads and finds its ID.
+    if !tool_available("strip") {
+        eprintln!("SKIP: `strip` is not installed, the rewritten library was not stripped");
+        return;
+    }
+    let stripped = dir.path().join("lib.stripped.so");
+    let strip = Command::new("strip")
+        .arg("-o")
+        .arg(&stripped)
+        .arg(&rewritten)
+        .output()
+        .expect("strip");
+    assert!(
+        strip.status.success(),
+        "strip: {}",
+        String::from_utf8_lossy(&strip.stderr)
+    );
+    let notes = |image: &[u8]| -> Vec<goblin::elf::ProgramHeader> {
+        program_headers(image)
+            .into_iter()
+            .filter(|ph| ph.p_type == PT_NOTE)
+            .collect()
+    };
+    let stripped_image = std::fs::read(&stripped).unwrap();
+    assert_eq!(notes(&stripped_image), notes(&original), "after strip");
+    assert_eq!(
+        printed(Command::new(&host).arg(&stripped)),
+        expected,
+        "after strip"
+    );
+}
+
+/// The same for a program, which the kernel loads: linked three ways, and left the one
+/// note entry of its build ID.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_program_with_one_note_entry_still_finds_its_own_build_id() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    for style in ["-pie", "-no-pie", "-static"] {
+        let dir = test_dir();
+        let flags = [style, "-Wl,--build-id", CODE_APART];
+        let built = compile_bin_flags(dir.path(), "bid", BUILD_ID_PROGRAM, &flags);
+        let image = only_the_build_id_note(&std::fs::read(&built).unwrap());
+        assert_eq!(
+            note_and_spare_entries(&image),
+            (1, 0),
+            "{style}: the program was meant to have one note entry and no entry to spare"
+        );
+        if !headers_and_code_are_two_segments(&image) {
+            eprintln!("SKIP {style}: this linker does not keep the code apart from the headers");
+            continue;
+        }
+        let original = dir.path().join("original");
+        std::fs::write(&original, &image).unwrap();
+        make_executable(&original);
+        let baseline = run_capture(&original, &[]);
+        assert!(
+            baseline.code == Some(0) && baseline.stdout.starts_with(b"build ID "),
+            "{style}: {}",
+            baseline.describe()
+        );
+
+        let rewritten = dir.path().join("rewritten");
+        rewrite_coverage(&original, &rewritten);
+        assert_same_behaviour(&original, &rewritten, &[]);
+
+        let after = std::fs::read(&rewritten).unwrap();
+        assert_eq!(placement(&image, &after), Placement::Merged, "{style}");
+        assert_the_table_describes_what_it_did(&image, &after, style);
+    }
+}
+
+/// A library with its code in the segment of its headers has a segment of code and one
+/// of data, and no two that can share an entry: data that can be written is not put into
+/// one segment with code. Its only note entry is given up as it always was. The library
+/// works, and does not find its build ID any more.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_library_without_two_segments_for_one_entry_gives_up_its_note_entry() {
+    use goblin::elf::program_header::{PF_W, PT_LOAD, PT_NOTE};
+    use std::process::Command;
+
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let original = library_with_one_note_entry(dir.path(), CODE_WITH_THE_HEADERS);
+    let loads: Vec<_> = program_headers(&original)
+        .into_iter()
+        .filter(|ph| ph.p_type == PT_LOAD)
+        .collect();
+    if loads
+        .windows(2)
+        .any(|pair| (pair[0].p_flags | pair[1].p_flags) & PF_W == 0)
+    {
+        eprintln!(
+            "SKIP: this linker writes two segments next to each other that cannot be written"
+        );
+        return;
+    }
+    let library = dir.path().join("lib.so");
+    std::fs::write(&library, &original).unwrap();
+    let rewritten = dir.path().join("lib.rw.so");
+    rewrite_coverage(&library, &rewritten);
+
+    let image = std::fs::read(&rewritten).unwrap();
+    assert_eq!(placement(&original, &image), Placement::Spare);
+    let headers = program_headers(&image);
+    assert!(
+        headers.iter().all(|ph| ph.p_type != PT_NOTE),
+        "the note entry was meant to become the entry of the new segment"
+    );
+    let loads = load_addresses(&image);
+    assert!(loads.is_sorted(), "{loads:x?}");
+
+    let host = host_that_prints_the_build_id(dir.path());
+    let before = printed(Command::new(&host).arg(&library));
+    assert!(
+        before.0.starts_with("build ID ") && before.2 == Some(0),
+        "the library was meant to find its build ID: {before:?}"
+    );
+    let after = printed(Command::new(&host).arg(&rewritten));
+    assert_eq!(
+        (after.0.as_str(), after.2),
+        ("no build ID found\n", Some(3)),
+        "{after:?}"
+    );
 }
 
 #[cfg(all(

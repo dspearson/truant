@@ -37,6 +37,25 @@ pub struct NoteSegment {
     pub phdr_offset: u64,
 }
 
+/// Two loadable segments that one program header entry can describe (see
+/// [`find_mergeable_loads`]), and what that entry says. It has the file offset and the
+/// address of the first of the two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeableLoads {
+    /// Index of the entry of the first segment in the program header table. The entry of
+    /// the second is the next one.
+    pub phdr_index: usize,
+    /// File offset of the entry of the first segment.
+    pub phdr_offset: u64,
+    /// `p_flags`: what either segment is allowed.
+    pub flags: u32,
+    /// `p_filesz` and `p_memsz`: from the start of the first segment to the end of the
+    /// second.
+    pub size: u64,
+    /// `p_align`: the larger of the two.
+    pub align: u64,
+}
+
 /// Range of addresses to exclude from instrumentation (PLT stubs).
 #[derive(Debug, Clone)]
 pub struct PltRange {
@@ -99,7 +118,16 @@ pub struct DynamicStrings {
 pub struct ElfContext {
     pub text: TextSection,
     pub entry_point: u64,
+    /// The `PT_NOTE` entry that can become the entry of the new segment: see
+    /// [`find_note_segment`].
     pub note_segment: Option<NoteSegment>,
+    /// Whether the notes of that entry include a GNU build ID (every note entry of the file
+    /// holds one then). A program that looks its own build ID up does not find it without
+    /// the entry, so it is the last one to be given up.
+    pub note_holds_build_id: bool,
+    /// Two loadable segments that one entry can describe, which leaves the entry of the
+    /// second for the new segment.
+    pub mergeable_loads: Option<MergeableLoads>,
     /// Function symbol addresses (hints for block starts)
     pub func_symbols: Vec<u64>,
     /// Highest VA + memsz across all PT_LOAD segments
@@ -144,8 +172,8 @@ pub struct ElfContext {
     pub e_type: u16,
     /// The binary already has the segment truant adds (see [`TRUANT_SEGMENT_PADDR`]).
     pub already_rewritten: bool,
-    /// A program header entry that can be repurposed for the new segment when there is no
-    /// `PT_NOTE`: a `PT_GNU_PROPERTY` or a `PT_NULL` entry.
+    /// A program header entry that can be repurposed for the new segment when no `PT_NOTE`
+    /// entry can be given up for nothing: a `PT_GNU_PROPERTY` or a `PT_NULL` entry.
     pub spare_phdr: Option<NoteSegment>,
     /// File offset of the `PT_PHDR` entry, which describes the program header table itself.
     pub pt_phdr_offset: Option<u64>,
@@ -209,8 +237,11 @@ impl ElfContext {
             );
         }
 
-        // Find PT_NOTE segment (candidate for conversion)
-        let note_segment = find_note_segment(&elf, data);
+        // Where the program header entry of the new segment can come from: a PT_NOTE
+        // entry, or two loadable segments that one entry can describe.
+        let (note_segment, note_holds_build_id) = find_note_segment(&elf, data).unzip();
+        let note_holds_build_id = note_holds_build_id.unwrap_or(false);
+        let mergeable_loads = find_mergeable_loads(&elf, data.len());
 
         // Collect function symbols
         let func_symbols = collect_func_symbols(&elf);
@@ -368,6 +399,8 @@ impl ElfContext {
             text,
             entry_point: elf.header.e_entry,
             note_segment,
+            note_holds_build_id,
+            mergeable_loads,
             func_symbols,
             highest_va_end,
             is_shared_object,
@@ -432,7 +465,8 @@ fn find_text_section(elf: &Elf) -> Option<TextSection> {
     None
 }
 
-/// The `PT_NOTE` entry that becomes the entry of the new segment.
+/// The `PT_NOTE` entry that can become the entry of the new segment, and whether its notes
+/// include a GNU build ID.
 ///
 /// The notes of that entry stay in the file, but nothing finds them through the program
 /// headers any more, which is how a running program looks for its own (`dl_iterate_phdr`).
@@ -443,8 +477,10 @@ fn find_text_section(elf: &Elf) -> Option<TextSection> {
 /// 2. an entry without a build ID. Programs look their build ID up to name a cache or a
 ///    crash report after it, and one that insists on having it does not start without
 ///    (the Vulkan driver of Mesa for Intel hardware);
-/// 3. the first entry, when every one holds a build ID.
-fn find_note_segment(elf: &Elf, data: &[u8]) -> Option<NoteSegment> {
+/// 3. the first entry, when every one holds a build ID. That is the only one that costs
+///    something, and it is taken only when the table has nothing else to give (see
+///    `choose_phdr_strategy` of the patcher).
+fn find_note_segment(elf: &Elf, data: &[u8]) -> Option<(NoteSegment, bool)> {
     let notes = || {
         elf.program_headers
             .iter()
@@ -464,15 +500,153 @@ fn find_note_segment(elf: &Elf, data: &[u8]) -> Option<NoteSegment> {
         });
         bytes.is_some_and(|bytes| holds_build_id(bytes, if ph.p_align == 8 { 8 } else { 4 }))
     };
-    let (i, _) = notes()
+    let costs_nothing = notes()
         .find(|(_, ph)| repeats_the_properties(ph))
-        .or_else(|| notes().find(|(_, ph)| !has_build_id(ph)))
-        .or_else(|| notes().next())?;
-    Some(NoteSegment {
+        .or_else(|| notes().find(|(_, ph)| !has_build_id(ph)));
+    let (i, holds_build_id) = match costs_nothing {
+        Some((i, _)) => (i, false),
+        None => (notes().next()?.0, true),
+    };
+    let note = NoteSegment {
         phdr_index: i,
         // The file offset of this program header entry.
         phdr_offset: elf.header.e_phoff + (i as u64) * (elf.header.e_phentsize as u64),
-    })
+    };
+    Some((note, holds_build_id))
+}
+
+/// Two loadable segments that one program header entry can describe. The entry of the
+/// second is then free for the new segment, and no note entry has to be given up for it.
+///
+/// One entry with the file offset and the address of the first segment that reaches to
+/// the end of the second has to map every byte of both where it was, and besides them
+/// only the padding that lies between the two in the file. So two segments share an entry
+/// only when all of this holds:
+///
+/// * They stand next to each other in the table, the second behind the first in the
+///   file, and no other loadable segment has an address from the start of the first to
+///   the end of the second.
+/// * Neither can be written. The one entry allows what either of them was allowed, and
+///   memory that can be written must not become memory that can be run.
+/// * Both lie at the same distance from their file offsets, which is the distance that
+///   the entry of the first gives every byte up to the end of the second.
+/// * Neither has memory behind its contents in the file. Such memory is filled with
+///   zeros: that of the first would be filled from the file instead, and that of the
+///   second would be allowed what the first is, while a loader may map it for writing
+///   whatever the flags of its segment say.
+/// * No header describes anything that lies between them in the file.
+///
+/// Of several such pairs the one is taken whose segments are allowed the least that they
+/// were not allowed before, and of those the first in the table. In a file as GNU ld
+/// writes it for x86-64 that is the read-only segment of the headers and the code behind
+/// it: what linkers wrote as one segment until they began to keep the code apart.
+fn find_mergeable_loads(elf: &Elf, file_len: usize) -> Option<MergeableLoads> {
+    let headers = &elf.program_headers;
+    let mut best: Option<(u32, MergeableLoads)> = None;
+    for (i, pair) in headers.windows(2).enumerate() {
+        let (first, second) = (&pair[0], &pair[1]);
+        let Some((flags, size, align)) = one_entry_for_both(first, second, file_len) else {
+            continue;
+        };
+        // (None of these sums overflows: `one_entry_for_both` has added up those of the
+        // pair, and the others saturate.)
+        let (start, end) = (first.p_vaddr, first.p_vaddr + size);
+        let alone = headers.iter().enumerate().all(|(j, other)| {
+            let other_end = other
+                .p_vaddr
+                .saturating_add(other.p_memsz.max(other.p_filesz));
+            j == i
+                || j == i + 1
+                || other.p_type != program_header::PT_LOAD
+                || other_end <= start
+                || end <= other.p_vaddr
+        });
+        let between = (first.p_offset + first.p_filesz, second.p_offset);
+        if !alone || describes_bytes_between(elf, between) {
+            continue;
+        }
+        let added = (flags ^ first.p_flags).count_ones() + (flags ^ second.p_flags).count_ones();
+        if best.as_ref().is_none_or(|(least, _)| added < *least) {
+            let merged = MergeableLoads {
+                phdr_index: i,
+                phdr_offset: elf.header.e_phoff + (i as u64) * (elf.header.e_phentsize as u64),
+                flags,
+                size,
+                align,
+            };
+            best = Some((added, merged));
+        }
+    }
+    best.map(|(_, merged)| merged)
+}
+
+/// The flags, the size and the alignment of one program header entry for the segments of
+/// `first` and `second`, which begins where `first` begins: `None` when the two are not
+/// loadable segments that one entry can describe (see [`find_mergeable_loads`], which
+/// looks at the rest of the file as well).
+fn one_entry_for_both(
+    first: &goblin::elf::ProgramHeader,
+    second: &goblin::elf::ProgramHeader,
+    file_len: usize,
+) -> Option<(u32, u64, u64)> {
+    use program_header::{PF_W, PT_LOAD};
+    let flags = first.p_flags | second.p_flags;
+    let distance = first.p_vaddr.wrapping_sub(first.p_offset);
+    let loadable = first.p_type == PT_LOAD && second.p_type == PT_LOAD;
+    let only_contents = first.p_filesz == first.p_memsz && second.p_filesz == second.p_memsz;
+    let same_distance = distance == second.p_vaddr.wrapping_sub(second.p_offset);
+    if !loadable || flags & PF_W != 0 || !only_contents || !same_distance {
+        return None;
+    }
+    // The second begins where the first ends or behind it, and ends inside the file.
+    let first_end = first.p_offset.checked_add(first.p_filesz)?;
+    let end = second.p_offset.checked_add(second.p_filesz)?;
+    if second.p_offset < first_end || end > file_len as u64 {
+        return None;
+    }
+    // With the same distance for both, the addresses follow the file offsets: the second
+    // segment ends at this address, unless a damaged header has it wrap around.
+    let size = end - first.p_offset;
+    first.p_vaddr.checked_add(size)?;
+    // A loader wants address and file offset to agree modulo the alignment of the entry.
+    let align = first.p_align.max(second.p_align);
+    let aligned = align <= 1 || (align.is_power_of_two() && distance.is_multiple_of(align));
+    aligned.then_some((flags, size, align))
+}
+
+/// Whether a header of the file describes bytes of it between the file offsets `start` and
+/// `end`: the ELF header, the two tables, a section with contents in the file or a
+/// segment. What no header describes there is padding.
+fn describes_bytes_between(elf: &Elf, (start, end): (u64, u64)) -> bool {
+    let header = &elf.header;
+    let tables = [
+        (0, u64::from(header.e_ehsize)),
+        (
+            header.e_phoff,
+            elf.program_headers.len() as u64 * u64::from(header.e_phentsize),
+        ),
+        (
+            header.e_shoff,
+            elf.section_headers.len() as u64 * u64::from(header.e_shentsize),
+        ),
+    ];
+    let sections = elf
+        .section_headers
+        .iter()
+        .filter(|sh| {
+            sh.sh_type != section_header::SHT_NOBITS && sh.sh_type != section_header::SHT_NULL
+        })
+        .map(|sh| (sh.sh_offset, sh.sh_size));
+    let segments = elf
+        .program_headers
+        .iter()
+        .map(|ph| (ph.p_offset, ph.p_filesz));
+    start < end
+        && tables
+            .into_iter()
+            .chain(sections)
+            .chain(segments)
+            .any(|(offset, size)| size > 0 && offset < end && start < offset.saturating_add(size))
 }
 
 /// Whether the notes in `bytes`, each part of which is padded to `align` bytes, include a
@@ -2117,8 +2291,8 @@ fn is_multi_push_prologue(text_bytes: &[u8], off: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AllocEntryKind, Elf, ElfContext, PT_GNU_PROPERTY, find_allocator_symbols,
-        find_note_segment, holds_build_id, program_header,
+        AllocEntryKind, Elf, ElfContext, MergeableLoads, PT_GNU_PROPERTY, find_allocator_symbols,
+        find_mergeable_loads, find_note_segment, holds_build_id, program_header,
     };
 
     /// Program header table of an ELF64 file: (offset, entry size, count).
@@ -2361,33 +2535,356 @@ mod tests {
             abi_tag(),
             [abi_tag(), build_id()].concat(),
         ];
+        // The entry, and whether a build ID goes with it.
         let chosen = |entries: &[(u32, usize)]| {
             let file = file_with_note_entries(entries, &blobs);
             let elf = Elf::parse(&file).expect("the file parses");
-            find_note_segment(&elf, &file).map(|note| {
+            find_note_segment(&elf, &file).map(|(note, holds_build_id)| {
                 assert_eq!(note.phdr_offset, 64 + note.phdr_index as u64 * 56);
-                note.phdr_index
+                (note.phdr_index, holds_build_id)
             })
         };
         // What GNU ld writes for a program: build ID, properties, ABI tag, and the
         // properties once more for the loader. The entry that repeats them goes.
         assert_eq!(
             chosen(&[(NOTE, 0), (NOTE, 1), (NOTE, 2), (PT_GNU_PROPERTY, 1)]),
-            Some(1)
+            Some((1, false))
         );
         // The same with the properties first: the first entry, as it always was.
         assert_eq!(
             chosen(&[(NOTE, 1), (NOTE, 0), (NOTE, 2), (PT_GNU_PROPERTY, 1)]),
-            Some(0)
+            Some((0, false))
         );
         // No entry repeats another: one without a build ID.
-        assert_eq!(chosen(&[(NOTE, 0), (NOTE, 2)]), Some(1));
-        assert_eq!(chosen(&[(NOTE, 3), (NOTE, 1)]), Some(1));
-        // Every entry holds a build ID: the first.
-        assert_eq!(chosen(&[(NOTE, 0)]), Some(0));
-        assert_eq!(chosen(&[(NOTE, 3), (NOTE, 0)]), Some(0));
+        assert_eq!(chosen(&[(NOTE, 0), (NOTE, 2)]), Some((1, false)));
+        assert_eq!(chosen(&[(NOTE, 3), (NOTE, 1)]), Some((1, false)));
+        // Every entry holds a build ID: the first, and it is known for what it costs.
+        assert_eq!(chosen(&[(NOTE, 0)]), Some((0, true)));
+        assert_eq!(chosen(&[(NOTE, 3), (NOTE, 0)]), Some((0, true)));
         // No note entry at all.
         assert_eq!(chosen(&[(PT_GNU_PROPERTY, 1)]), None);
+    }
+
+    const R: u32 = program_header::PF_R;
+    const W: u32 = program_header::PF_W;
+    const X: u32 = program_header::PF_X;
+
+    /// One entry of a hand-made program header table.
+    #[derive(Clone, Copy)]
+    struct Entry {
+        p_type: u32,
+        flags: u32,
+        offset: u64,
+        vaddr: u64,
+        filesz: u64,
+        memsz: u64,
+        align: u64,
+    }
+
+    /// The entry of a loadable segment of `size` bytes whose address is its file offset,
+    /// aligned to a page: what GNU ld writes for a library.
+    fn load(flags: u32, offset: u64, size: u64) -> Entry {
+        Entry {
+            p_type: program_header::PT_LOAD,
+            flags,
+            offset,
+            vaddr: offset,
+            filesz: size,
+            memsz: size,
+            align: 0x1000,
+        }
+    }
+
+    /// A file of `len` bytes that is nothing but an ELF header and a program header table
+    /// with these entries.
+    fn file_with_segments(entries: &[Entry], len: usize) -> Vec<u8> {
+        let mut file = vec![0u8; len.max(64 + entries.len() * 56)];
+        file[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        file[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        file[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        file[20..24].copy_from_slice(&1u32.to_le_bytes());
+        file[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        file[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        file[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        file[56..58].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        file[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        for (i, entry) in entries.iter().enumerate() {
+            let ph = 64 + i * 56;
+            file[ph..ph + 4].copy_from_slice(&entry.p_type.to_le_bytes());
+            file[ph + 4..ph + 8].copy_from_slice(&entry.flags.to_le_bytes());
+            for (field, value) in [
+                (8, entry.offset),
+                (16, entry.vaddr),
+                (24, entry.vaddr),
+                (32, entry.filesz),
+                (40, entry.memsz),
+                (48, entry.align),
+            ] {
+                file[ph + field..ph + field + 8].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        file
+    }
+
+    /// The two segments of a file with these entries that one entry can describe.
+    fn mergeable(entries: &[Entry]) -> Option<MergeableLoads> {
+        let file = file_with_segments(entries, 0x4000);
+        let elf = Elf::parse(&file).expect("the file parses");
+        find_mergeable_loads(&elf, file.len())
+    }
+
+    /// The segments of a library as GNU ld writes them for x86-64: the headers and what
+    /// the loader reads, the code, the constants, the data (with a little zero-filled
+    /// memory behind it).
+    fn segments_of_a_library() -> [Entry; 4] {
+        let data = Entry {
+            vaddr: 0x3f38,
+            memsz: 0xd0,
+            ..load(R | W, 0x2f38, 0xc8)
+        };
+        [
+            load(R, 0, 0x2c0),
+            load(R | X, 0x1000, 0x10b),
+            load(R, 0x2000, 0x50),
+            data,
+        ]
+    }
+
+    /// The headers and the code of a library can share an entry: both are loaded where
+    /// they were, and the headers may be run from then on.
+    #[test]
+    fn one_entry_can_describe_the_headers_and_the_code() {
+        let library = segments_of_a_library();
+        let one = mergeable(&library).expect("two segments for one entry");
+        assert_eq!(
+            one,
+            MergeableLoads {
+                phdr_index: 0,
+                phdr_offset: 64,
+                flags: R | X,
+                size: 0x110b,
+                align: 0x1000,
+            }
+        );
+        // The entry is as strictly aligned as the stricter of the two.
+        let mut pages = library;
+        pages[1].align = 0x1_0000;
+        assert_eq!(mergeable(&pages).map(|one| one.align), Some(0x1_0000));
+        // Where the code is the first segment, it is the code and the constants.
+        let one = mergeable(&library[1..]).expect("two segments for one entry");
+        assert_eq!(
+            (one.phdr_index, one.flags, one.size),
+            (0, R | X, 0x2050 - 0x1000)
+        );
+    }
+
+    /// Two entries that lie like the headers and the code, one of which describes
+    /// something else than a segment to load: nothing to merge.
+    #[test]
+    fn only_loadable_segments_share_an_entry() {
+        let library = segments_of_a_library();
+        let notes = |entry: Entry| Entry {
+            p_type: program_header::PT_NOTE,
+            ..entry
+        };
+        assert_eq!(mergeable(&[notes(library[0]), library[1]]), None);
+        assert_eq!(mergeable(&[library[0], notes(library[1])]), None);
+        assert!(mergeable(&[library[0], library[1]]).is_some());
+    }
+
+    /// The one entry allows what either segment was allowed: with a segment that can be
+    /// written in it, memory that can be written could be run, or code could be written.
+    #[test]
+    fn a_segment_that_can_be_written_is_never_one_of_the_two() {
+        // A file with code and data only, as GNU ld wrote every file until it began to
+        // keep the code apart, and still writes it for AArch64: nothing to merge.
+        let code_and_data = [load(R | X, 0, 0x1800), load(R | W, 0x2000, 0x200)];
+        assert_eq!(mergeable(&code_and_data), None);
+        // Not with constants either, on whichever side, and not two of them with each
+        // other, although neither would be allowed more than it was.
+        for (first, second) in [(R, R | W), (R | W, R), (R | W, R | W), (R | W | X, R)] {
+            let entries = [load(first, 0, 0x800), load(second, 0x1000, 0x200)];
+            assert_eq!(mergeable(&entries), None, "{first} and {second}");
+        }
+        // The data of the library keeps its neighbour from being merged with it, but not
+        // from being merged with the code in front.
+        let library = segments_of_a_library();
+        assert_eq!(mergeable(&library[2..]), None);
+        assert_eq!(mergeable(&library[1..]).map(|one| one.phdr_index), Some(0));
+    }
+
+    /// One entry has one distance between address and file offset. lld begins every
+    /// segment on a new page of memory and at the next byte of the file.
+    #[test]
+    fn segments_at_different_distances_from_their_file_offsets_stay_apart() {
+        let at = |vaddr: u64, entry: Entry| Entry { vaddr, ..entry };
+        let lld = [
+            at(0x20_0000, load(R, 0, 0x210)),
+            at(0x21_0210, load(R | X, 0x210, 0xb24)),
+        ];
+        assert_eq!(mergeable(&lld), None);
+        // The same two at one distance.
+        let one_distance = [lld[0], at(0x20_0210, lld[1])];
+        assert_eq!(mergeable(&one_distance).map(|one| one.size), Some(0xd34));
+    }
+
+    /// Memory behind the contents of a segment is filled with zeros. Behind the first of
+    /// the two, one entry would fill it from the file.
+    #[test]
+    fn a_segment_with_memory_behind_its_contents_stays_apart() {
+        let library = segments_of_a_library();
+        let with_bss = |entry: Entry| Entry {
+            memsz: entry.filesz + 0x100,
+            ..entry
+        };
+        let first = [with_bss(library[0]), library[1]];
+        assert_eq!(mergeable(&first), None);
+        let second = [library[0], with_bss(library[1])];
+        assert_eq!(mergeable(&second), None);
+        assert!(mergeable(&library[..2]).is_some());
+    }
+
+    /// Of several pairs the one whose segments gain the least, and of those the first.
+    #[test]
+    fn the_two_segments_that_gain_the_least_share_an_entry() {
+        // Code, constants, more constants: the two that are allowed the same already.
+        let entries = [
+            load(R | X, 0, 0x800),
+            load(R, 0x1000, 0x800),
+            load(R, 0x2000, 0x800),
+        ];
+        let one = mergeable(&entries).expect("two segments for one entry");
+        assert_eq!((one.phdr_index, one.flags), (1, R));
+        assert_eq!(one.phdr_offset, 64 + 56);
+        // Headers, code, constants: either pair gains one permission, the first is taken.
+        let one = mergeable(&segments_of_a_library()).expect("two segments for one entry");
+        assert_eq!((one.phdr_index, one.flags), (0, R | X));
+    }
+
+    /// The two stand next to each other, in the table and in memory.
+    #[test]
+    fn segments_with_something_between_them_stay_apart() {
+        let library = segments_of_a_library();
+        let stack = Entry {
+            p_type: program_header::PT_GNU_STACK,
+            ..load(R | W, 0, 0)
+        };
+        // Another entry between the two in the table.
+        assert_eq!(mergeable(&[library[0], stack, library[1]]), None);
+        // The second in front of the first.
+        assert_eq!(mergeable(&[library[1], library[0]]), None);
+        // A third segment at addresses between the two, which stands elsewhere in the
+        // table and has its contents elsewhere in the file.
+        let third = Entry {
+            vaddr: 0x800,
+            ..load(R, 0x3000, 0x100)
+        };
+        assert_eq!(mergeable(&[library[0], library[1], third]), None);
+        assert_eq!(mergeable(&[third, library[0], library[1]]), None);
+        // One that only begins where the two end is in nobody's way.
+        let behind = Entry {
+            vaddr: 0x110b,
+            ..third
+        };
+        let one = mergeable(&[library[0], library[1], behind]);
+        assert_eq!(one.map(|one| one.phdr_index), Some(0));
+    }
+
+    /// One entry for two segments loads what lies between them in the file as well. That
+    /// has to be padding: bytes that no header describes.
+    #[test]
+    fn what_lies_between_the_two_in_the_file_is_padding() {
+        let library = segments_of_a_library();
+        let merged = |file: &[u8]| {
+            let elf = Elf::parse(file).expect("the file parses");
+            find_mergeable_loads(&elf, file.len()).map(|one| one.phdr_index)
+        };
+        // Notes that an entry describes, between the headers and the code.
+        let note = Entry {
+            p_type: program_header::PT_NOTE,
+            align: 4,
+            ..load(R, 0x800, 0x24)
+        };
+        let entries = [library[0], library[1], note];
+        assert_eq!(merged(&file_with_segments(&entries, 0x4000)), None);
+        // The same notes inside the first segment are in nobody's way.
+        let inside = Entry {
+            offset: 0x238,
+            vaddr: 0x238,
+            ..note
+        };
+        let entries = [library[0], library[1], inside];
+        assert_eq!(merged(&file_with_segments(&entries, 0x4000)), Some(0));
+
+        // A section that is not loaded, with its contents between the two; then one whose
+        // contents lie behind both.
+        let with_section_at = |offset: u64| {
+            let mut file = file_with_segments(&library[..2], 0x4000);
+            let table = file.len();
+            file.resize(table + 2 * 64, 0);
+            let section = table + 64;
+            file[section + 4..section + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+            file[section + 24..section + 32].copy_from_slice(&offset.to_le_bytes());
+            file[section + 32..section + 40].copy_from_slice(&0x40u64.to_le_bytes());
+            file[40..48].copy_from_slice(&(table as u64).to_le_bytes()); // e_shoff
+            file[60..62].copy_from_slice(&2u16.to_le_bytes()); // e_shnum
+            file
+        };
+        assert_eq!(merged(&with_section_at(0xfc0)), None);
+        assert_eq!(merged(&with_section_at(0x3000)), Some(0));
+        // The section header table itself between the two.
+        let mut file = file_with_segments(&library[..2], 0x4000);
+        file[40..48].copy_from_slice(&0x400u64.to_le_bytes()); // e_shoff
+        file[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum
+        assert_eq!(merged(&file), None);
+    }
+
+    /// Headers that a loader would refuse, or that lead out of the file or around the end
+    /// of the address space, are left as they are.
+    #[test]
+    fn damaged_segments_are_not_merged() {
+        let library = segments_of_a_library();
+        let pair = [library[0], library[1]];
+        let merged = |entries: &[Entry], len: usize| {
+            let file = file_with_segments(entries, len);
+            let elf = Elf::parse(&file).expect("the file parses");
+            find_mergeable_loads(&elf, file.len()).map(|one| one.phdr_index)
+        };
+        // The file ends inside the second segment, and at its end.
+        assert_eq!(merged(&pair, 0x110a), None);
+        assert_eq!(merged(&pair, 0x110b), Some(0));
+        // The second segment begins inside the first.
+        let overlapping = [library[0], load(R | X, 0x200, 0x10b)];
+        assert_eq!(merged(&overlapping, 0x4000), None);
+        // The addresses run around the end of the address space, and so do the offsets.
+        let high = |entry: Entry| Entry {
+            vaddr: entry.offset.wrapping_sub(0x1000),
+            ..entry
+        };
+        assert_eq!(merged(&[high(library[0]), high(library[1])], 0x4000), None);
+        let far = Entry {
+            offset: u64::MAX - 0x10,
+            vaddr: u64::MAX - 0x10,
+            ..library[1]
+        };
+        assert_eq!(merged(&[library[0], far], 0x4000), None);
+        // An alignment that is no power of two, and one that the distance between
+        // address and file offset is no multiple of.
+        let aligned = |align: u64, entry: Entry| Entry { align, ..entry };
+        assert_eq!(
+            merged(&[library[0], aligned(0x3000, library[1])], 0x4000),
+            None
+        );
+        let shifted = |entry: Entry| Entry {
+            vaddr: entry.offset + 0x1000,
+            ..entry
+        };
+        let entries = [shifted(library[0]), aligned(0x1_0000, shifted(library[1]))];
+        assert_eq!(merged(&entries, 0x4000), None);
+        assert_eq!(
+            merged(&[shifted(library[0]), shifted(library[1])], 0x4000),
+            Some(0)
+        );
     }
 
     /// What lies behind everything the headers describe was appended to the file. A file as
