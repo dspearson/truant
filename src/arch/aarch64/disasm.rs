@@ -135,6 +135,10 @@ pub(crate) fn cancellable_syscalls(text: &[u8], text_va: u64) -> Vec<(u64, u64)>
 /// (the architecture recommends keeping them short).
 const EXCLUSIVE_WINDOW: usize = 64;
 
+/// The word that Valgrind fills its fences with on this machine, which is no instruction
+/// (see [`crate::fenced`]).
+const INVALID_WORD: u32 = 0xFFFF_FFFF;
+
 /// Load/store exclusive class: `size 001000 o2 L o1 Rs o0 Rt2 Rn Rt` with o2 = 0. (With
 /// o2 = 1 these are the ordered loads and stores and the compare-and-swap family, which have
 /// no exclusive monitor.)
@@ -657,6 +661,16 @@ impl Disassembler for AArch64Disassembler {
         let builtins = crate::v8_builtins::in_text(binary_data, text_offset, text_size, text_va);
         crate::v8_builtins::report(&builtins);
         exclusive.extend(builtins.iter().copied());
+        // Code that the program has fenced in with pages of invalid words stays as it is
+        // as well: someone else runs it, where it lies (see `fenced`). A tool of Valgrind
+        // for this machine is an ELF file; nothing else was looked at.
+        let fenced = if is_elf {
+            crate::fenced::code(text_bytes, text_va, INVALID_WORD.to_le_bytes(), 4)
+        } else {
+            Vec::new()
+        };
+        crate::disasm::report_fenced_code(&fenced);
+        exclusive.extend(fenced.iter().copied());
         // And a word that the loader puts an address into is no place for a patch.
         exclusive.extend(relocated.iter().map(|&(from, to)| (from & !3, to)));
         let exclusive = Ranges::new(exclusive);

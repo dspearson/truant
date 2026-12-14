@@ -349,16 +349,10 @@ pub fn find_basic_blocks(
         );
     }
     // Code that the program has fenced in with pages of invalid instructions stays as it
-    // is as well: someone else runs it, where it lies (see `x86_blocks::fenced_code`).
+    // is as well: someone else runs it, where it lies (see `fenced`).
     let fenced = x86_blocks::fenced_code(code, region.va);
     excluded.extend(fenced.iter().copied());
-    if !fenced.is_empty() {
-        tracing::info!(
-            "{} stretch(es) of code between pages of invalid instructions are left as they \
-             are (the code that a tool of Valgrind keeps for the program under it)",
-            fenced.len()
-        );
-    }
+    report_fenced_code(&fenced);
     // So do the builtins of V8, which it runs from a second mapping or a copy when it
     // cannot have its code range near them: see `v8_builtins`.
     let builtins = crate::v8_builtins::in_text(data, region.file_offset, region.size, region.va);
@@ -447,6 +441,17 @@ pub(crate) fn report_read_as_data(read: &[(u64, u64)]) {
             "the code reads {} place(s) of its own text as data (the first at 0x{first:x}): \
              constants that lie in the code, which are left as they are",
             read.len()
+        );
+    }
+}
+
+/// Say that code is left alone because it is fenced in with pages of invalid instructions.
+pub(crate) fn report_fenced_code(fenced: &[(u64, u64)]) {
+    if !fenced.is_empty() {
+        tracing::info!(
+            "{} stretch(es) of code between pages of invalid instructions are left as they \
+             are (the code that a tool of Valgrind keeps for the program under it)",
+            fenced.len()
         );
     }
 }

@@ -536,10 +536,16 @@ Things to know:
   patch there it was stopped at once ("Bad permissions for mapped region"): a rewritten
   memcheck could not start a program, because the loader of every program is given the
   replacement for `strlen`. Valgrind fences this code in with a page of invalid
-  instructions on either side, and by those it is known (in an ELF file for x86-64; the
-  tools for other machines were not looked at). A rewritten memcheck now runs the test
-  program and reports for it what the installed one reports, and a hook into this code is
-  refused.
+  instructions on either side, and by those it is known in an ELF file: pages of `ud2`
+  for x86-64, pages of the word `0xFFFFFFFF` for AArch64. A rewritten memcheck for x86-64
+  now runs the test program and reports for it what the installed one reports, and a hook
+  into this code is refused there. Of the 11,350 ELF files for x86-64 on the system this
+  was tried on, the ten tools of Valgrind are the only ones with a page of `ud2`. The
+  AArch64 side was only seen in a file and not run: the memcheck of Debian for arm64 is
+  stripped, and a rewrite found nothing to patch in the 40 words of this code even before;
+  with the names that a Valgrind built from its source has for these routines, 18 of the
+  40 words became branches to the added code. A hook is not checked against this code on
+  AArch64, and a Valgrind for macOS was not looked at.
 - The runtime of .NET can be rewritten (`libcoreclr.so`, ELF for x86-64). It keeps
   templates of code in its text and copies them to other places when it starts: the write
   barriers of the garbage collector, into which it writes the bounds of the heap over
@@ -996,6 +1002,7 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 | `v8_builtins_e2e` | A program with a blob laid out as V8 lays out its builtins, which runs them where they are, from a copy and from a second mapping of its file, as V8 does: the same results after the rewrite, with symbols and stripped, the builtins byte for byte what they were and a hook in one refused; the same as a Windows program that copies them, under Wine |
 | `v8_builtins_blocks` | Such a blob in a Mach-O file for x86-64 and for arm64 and in an ELF file for AArch64: no block and no patch in the builtins, the code around them instrumented as ever; code whose padding is not where the table says is no blob |
 | `valgrind_tool_e2e` | When Valgrind is installed: a program with interrupted system calls, a second thread, a read behind a block and lost blocks prints the same and gets the same report under a rewritten memcheck as under the installed one; the code between the fences is byte for byte what it was, and a hook into it is refused |
+| `aarch64_fenced_code` | Code between two pages of the word `0xFFFFFFFF` in an ELF file for AArch64, as a tool of Valgrind has it: not a word of it changes in a rewrite, with names on the routines and stripped; with a fence that is a word short of a page, with one fence alone and with fences far apart the same code is instrumented as ever |
 | `constants_in_code_e2e` | A function that reads a constant out of one of its own instructions, as the builtins of V8 do, and one with a constant behind its `ret`: the same results after the rewrite, natively and as a Windows program under Wine; a hook over such a constant is refused |
 | `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused; the same program published as a single file with the runtime linked into it, and compiled ahead of time (when the packs for that are in the package cache), gives the same output after the rewrite; a small C program that knows a fault by its address, as those runtimes do, still finds it |
 | `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |

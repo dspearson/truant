@@ -215,52 +215,12 @@ pub fn signal_return_trampolines(instructions: &[Instruction]) -> Vec<(u64, u64)
         .collect()
 }
 
-/// A fence is at least this many bytes of `ud2`: a page.
-const FENCE: usize = 4096;
-/// Two fences further apart than this do not fence anything in.
-const MOST_FENCED_IN: usize = 64 * 1024;
-
-/// The code that `code` (at `text_va`) has fenced in with pages of invalid instructions,
-/// as `[start, end)` ranges that begin with the first fence and end with the second.
-///
-/// A tool of Valgrind carries a little code that the tool does not run itself: what a
-/// signal handler of the program under it returns through, and replacements for a few
-/// functions of the dynamic loader. The program under Valgrind runs that code where it
-/// lies, translated like the rest of its code, and Valgrind lets it go nowhere else in
-/// the tool. With a patch there the program jumps to the added code and is stopped
-/// ("Bad permissions for mapped region"): a rewritten memcheck could not start a
-/// program, because the loader of every program is given the replacement for `strlen`.
-///
-/// Valgrind fences that code in with a page of `ud2` on either side, so that a program
-/// which goes astray near it faults at once, and by the fences it is known here.
+/// The code that `code` (at `text_va`) has fenced in with pages of `ud2`, as
+/// `[start, end)` ranges that begin with the first fence and end with the second: what a
+/// tool of Valgrind keeps for the program under it (see [`crate::fenced`]). A run of
+/// `ud2` begins wherever its two bytes stand.
 pub fn fenced_code(code: &[u8], text_va: u64) -> Vec<(u64, u64)> {
-    // The fences: the runs of `ud2` that are a page long or longer.
-    let mut fences: Vec<(usize, usize)> = Vec::new();
-    let mut at = 0;
-    while let Some(found) = code
-        .get(at..)
-        .and_then(|rest| rest.windows(2).position(|pair| pair == [0x0F, 0x0B]))
-    {
-        let start = at + found;
-        let mut end = start;
-        while code.get(end..end + 2) == Some(&[0x0F, 0x0B]) {
-            end += 2;
-        }
-        if end - start >= FENCE {
-            fences.push((start, end));
-        }
-        at = end;
-    }
-    fences
-        .windows(2)
-        .filter(|pair| pair[1].0 - pair[0].1 <= MOST_FENCED_IN)
-        .map(|pair| {
-            (
-                text_va.saturating_add(pair[0].0 as u64),
-                text_va.saturating_add(pair[1].1 as u64),
-            )
-        })
-        .collect()
+    crate::fenced::code(code, text_va, [0x0F, 0x0B], 1)
 }
 
 /// The pages of `code` (at `text_va`, decoded to `instructions` in ascending order) that
@@ -2070,7 +2030,7 @@ mod tests {
         assert_eq!(fenced_code(&with(0x1e9, 4096, kept, 4094), va), vec![]);
         // One fence alone fences nothing in, and neither do two that are far apart.
         assert_eq!(fenced_code(&with(0x1e9, 4096, kept, 0), va), vec![]);
-        let far = vec![0x90; MOST_FENCED_IN + 1];
+        let far = vec![0x90; crate::fenced::MOST_FENCED_IN + 1];
         assert_eq!(fenced_code(&with(0x1e9, 4096, &far, 4096), va), vec![]);
         // And code that only has `ud2` in it, as every program has behind a call that
         // does not return, is not fenced in.
