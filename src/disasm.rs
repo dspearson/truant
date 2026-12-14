@@ -92,6 +92,9 @@ pub struct CodeFacts {
     /// [`x86_blocks::trampoline_pages`]) and the templates of the .NET runtime (see
     /// [`x86_blocks::dotnet_templates`]).
     pub replicated: Vec<(u64, u64)>,
+    /// The code that the program has fenced in with pages of invalid instructions, the
+    /// fences with it (see [`x86_blocks::fenced_code`]), as `[start, end)`.
+    pub fenced: Vec<(u64, u64)>,
     /// The bytes of the text that its own code reads as data (see
     /// [`x86_blocks::read_as_data`]), as `[start, end)` in ascending order.
     pub read_as_data: Vec<(u64, u64)>,
@@ -345,6 +348,17 @@ pub fn find_basic_blocks(
             templates.len()
         );
     }
+    // Code that the program has fenced in with pages of invalid instructions stays as it
+    // is as well: someone else runs it, where it lies (see `x86_blocks::fenced_code`).
+    let fenced = x86_blocks::fenced_code(code, region.va);
+    excluded.extend(fenced.iter().copied());
+    if !fenced.is_empty() {
+        tracing::info!(
+            "{} stretch(es) of code between pages of invalid instructions are left as they \
+             are (the code that a tool of Valgrind keeps for the program under it)",
+            fenced.len()
+        );
+    }
     // So do the builtins of V8, which it runs from a second mapping or a copy when it
     // cannot have its code range near them: see `v8_builtins`.
     let builtins = crate::v8_builtins::in_text(data, region.file_offset, region.size, region.va);
@@ -419,6 +433,7 @@ pub fn find_basic_blocks(
         cancellable,
         relocated,
         replicated,
+        fenced,
         read_as_data,
         probes,
     });

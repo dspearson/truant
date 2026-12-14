@@ -215,6 +215,54 @@ pub fn signal_return_trampolines(instructions: &[Instruction]) -> Vec<(u64, u64)
         .collect()
 }
 
+/// A fence is at least this many bytes of `ud2`: a page.
+const FENCE: usize = 4096;
+/// Two fences further apart than this do not fence anything in.
+const MOST_FENCED_IN: usize = 64 * 1024;
+
+/// The code that `code` (at `text_va`) has fenced in with pages of invalid instructions,
+/// as `[start, end)` ranges that begin with the first fence and end with the second.
+///
+/// A tool of Valgrind carries a little code that the tool does not run itself: what a
+/// signal handler of the program under it returns through, and replacements for a few
+/// functions of the dynamic loader. The program under Valgrind runs that code where it
+/// lies, translated like the rest of its code, and Valgrind lets it go nowhere else in
+/// the tool. With a patch there the program jumps to the added code and is stopped
+/// ("Bad permissions for mapped region"): a rewritten memcheck could not start a
+/// program, because the loader of every program is given the replacement for `strlen`.
+///
+/// Valgrind fences that code in with a page of `ud2` on either side, so that a program
+/// which goes astray near it faults at once, and by the fences it is known here.
+pub fn fenced_code(code: &[u8], text_va: u64) -> Vec<(u64, u64)> {
+    // The fences: the runs of `ud2` that are a page long or longer.
+    let mut fences: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while let Some(found) = code
+        .get(at..)
+        .and_then(|rest| rest.windows(2).position(|pair| pair == [0x0F, 0x0B]))
+    {
+        let start = at + found;
+        let mut end = start;
+        while code.get(end..end + 2) == Some(&[0x0F, 0x0B]) {
+            end += 2;
+        }
+        if end - start >= FENCE {
+            fences.push((start, end));
+        }
+        at = end;
+    }
+    fences
+        .windows(2)
+        .filter(|pair| pair[1].0 - pair[0].1 <= MOST_FENCED_IN)
+        .map(|pair| {
+            (
+                text_va.saturating_add(pair[0].0 as u64),
+                text_va.saturating_add(pair[1].1 as u64),
+            )
+        })
+        .collect()
+}
+
 /// The pages of `code` (at `text_va`, decoded to `instructions` in ascending order) that
 /// are a table of trampolines which the program maps again at other addresses, as
 /// `[start, end)` ranges: see [`crate::replicated`].
@@ -1994,5 +2042,39 @@ mod tests {
         };
         let got = tainted_ranges(&[0x1150, 0x1160, 0x1250], &starts, &text);
         assert_eq!(got, vec![(0x1100, 0x1200), (0x1200, 0x1300)]);
+    }
+
+    #[test]
+    fn code_between_two_pages_of_invalid_instructions_is_fenced_in() {
+        let fence = |bytes: usize| [0x0F, 0x0B].repeat(bytes / 2);
+        // What a tool of Valgrind keeps for the program under it begins like this.
+        let kept: &[u8] = &[
+            0x48, 0xC7, 0xC0, 0x0F, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B, 0x48, 0xC7, 0xC0,
+            0x60, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3,
+        ];
+        let with = |before: usize, first: usize, between: &[u8], second: usize| {
+            let mut code = vec![0x90; before];
+            code.extend(fence(first));
+            code.extend_from_slice(between);
+            code.extend(fence(second));
+            code.extend([0xC3; 40]);
+            code
+        };
+        let va = 0x5800_1000;
+        // The fences need not begin on a page, nor at an even address.
+        let code = with(0x1e9, 4096, kept, 4096);
+        let end = 0x1e9 + 4096 + kept.len() as u64 + 4096;
+        assert_eq!(fenced_code(&code, va), vec![(va + 0x1e9, va + end)]);
+        // A fence shorter than a page is none, on either side.
+        assert_eq!(fenced_code(&with(0x1e9, 4094, kept, 4096), va), vec![]);
+        assert_eq!(fenced_code(&with(0x1e9, 4096, kept, 4094), va), vec![]);
+        // One fence alone fences nothing in, and neither do two that are far apart.
+        assert_eq!(fenced_code(&with(0x1e9, 4096, kept, 0), va), vec![]);
+        let far = vec![0x90; MOST_FENCED_IN + 1];
+        assert_eq!(fenced_code(&with(0x1e9, 4096, &far, 4096), va), vec![]);
+        // And code that only has `ud2` in it, as every program has behind a call that
+        // does not return, is not fenced in.
+        let plain: Vec<u8> = [0xE8, 0, 0, 0, 0, 0x0F, 0x0B, 0xC3].repeat(4096);
+        assert_eq!(fenced_code(&plain, va), vec![]);
     }
 }

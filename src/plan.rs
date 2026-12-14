@@ -230,6 +230,19 @@ fn check_against_code(w: &Window, facts: &CodeFacts) -> Result<()> {
         );
     }
     if let Some(&(from, to)) = facts
+        .fenced
+        .iter()
+        .find(|&&(from, to)| w.va < to && from < w.end())
+    {
+        bail!(
+            "{} reaches into code that the program has fenced in with pages of invalid \
+             instructions (0x{from:x}..0x{to:x}): what a tool of Valgrind keeps for the \
+             program under it. That program runs the code where it lies and is stopped when \
+             it follows a patch out of it. Choose a function of the tool itself instead",
+            w.describe()
+        );
+    }
+    if let Some(&(from, to)) = facts
         .read_as_data
         .iter()
         .find(|&&(from, to)| w.va < to && from < w.end())
@@ -631,6 +644,26 @@ mod tests {
             assert!(err.to_string().contains("table of trampolines"), "{err}");
         }
         for target in [0x1ff8, 0x3000] {
+            reconcile(vec![], &[hook(target, 8)], None, Some(&f))
+                .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_window_that_reaches_into_fenced_code_is_rejected() {
+        let starts: Vec<u64> = (0x1ff0..0x4110).step_by(4).collect();
+        let mut f = facts(&starts, &[0x1ff0]);
+        f.text_end = 0x5000;
+        // A page of `ud2`, 0x100 bytes of code, and another page of `ud2`.
+        f.fenced = vec![(0x2000, 0x4100)];
+        for target in [0x1ffc, 0x2000, 0x3000, 0x30fc, 0x40fc] {
+            let err = reconcile(vec![], &[hook(target, 8)], None, Some(&f)).unwrap_err();
+            assert!(err.to_string().contains("fenced in"), "{err}");
+            let persistent = Some(PersistentWindow { va: target, len: 8 });
+            let err = reconcile(vec![], &[], persistent, Some(&f)).unwrap_err();
+            assert!(err.to_string().contains("fenced in"), "{err}");
+        }
+        for target in [0x1ff8, 0x4100] {
             reconcile(vec![], &[hook(target, 8)], None, Some(&f))
                 .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
         }
