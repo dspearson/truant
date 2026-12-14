@@ -195,6 +195,80 @@ fn the_table_moves_when_there_is_no_room() {
     );
 }
 
+/// The file with its program header table at its end and `count` entries in it: the
+/// entries it had, and behind them entries of a type that no loader knows.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn with_a_table_of(data: &[u8], count: u16) -> Vec<u8> {
+    const ENTRY: usize = 56;
+    let (old, had) = (phoff(data) as usize, usize::from(phnum(data)));
+    let mut out = data.to_vec();
+    out.resize(out.len().next_multiple_of(8), 0);
+    let table = out.len();
+    out.extend_from_slice(&data[old..old + had * ENTRY]);
+    for _ in had..usize::from(count) {
+        let mut entry = [0u8; ENTRY];
+        entry[..4].copy_from_slice(&0x6fff_0001u32.to_le_bytes());
+        out.extend_from_slice(&entry);
+    }
+    out[0x20..0x28].copy_from_slice(&(table as u64).to_le_bytes());
+    out[0x38..0x3a].copy_from_slice(&count.to_le_bytes());
+    out
+}
+
+/// The header of a file has sixteen bits for the number of its program header entries, and
+/// 0xffff is no number there (it says that the number is to be read elsewhere). A table
+/// of 0xfffd entries without a spare one moves and has 0xfffe afterwards. One of 0xfffe
+/// cannot take another: the rewrite wrote 0xffff into the header, and for a table of
+/// 0xffff entries a zero (in a debug build it stopped with an overflow). Such a file is
+/// refused now.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_table_that_is_full_is_not_made_longer() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    // No note entry, no spare one, no two segments for one entry, and a table without a
+    // program header entry of its own (a static program has none), so that it can stand
+    // anywhere in the file.
+    let flags = ["-static", CODE_WITH_THE_HEADERS];
+    let built = compile_bin_flags(dir.path(), "src", PROGRAM, &flags);
+    let plain = notes_to_unknown(&std::fs::read(&built).unwrap());
+    let rewrite = |count: u16| {
+        let input = dir.path().join(format!("table-{count:x}"));
+        std::fs::write(&input, with_a_table_of(&plain, count)).unwrap();
+        let output = dir.path().join(format!("table-{count:x}.cov"));
+        let result = truant::rewrite(&coverage_config(&input, &output));
+        (result.map(|_| std::fs::read(&output).unwrap()), input)
+    };
+
+    let (grown, input) = rewrite(0xfffd);
+    let grown = grown.expect("a table of 0xfffd entries can take one more");
+    let before = std::fs::read(&input).unwrap();
+    assert_eq!(placement(&before, &grown), Placement::Moved);
+    assert_eq!(phnum(&grown), 0xfffe);
+    assert_eq!(program_headers(&grown).len(), 0xfffe);
+
+    for full in [0xfffe, 0xffff] {
+        let (result, _) = rewrite(full);
+        let err = result.expect_err("a full table cannot take one more entry");
+        assert!(
+            format!("{err:#}").contains("cannot take one more"),
+            "{full:#x} entries: {err:#}"
+        );
+        assert!(
+            !dir.path().join(format!("table-{full:x}.cov")).exists(),
+            "{full:#x} entries: a refused rewrite left an output"
+        );
+    }
+}
+
 /// The program headers of an ELF file.
 #[cfg(all(
     target_os = "linux",

@@ -980,7 +980,7 @@ pub fn patch(
                 file_end,
                 segment_size,
             )?;
-            let new_phnum = ctx.e_phnum + 1;
+            let new_phnum = one_more_entry(ctx.e_phnum)?;
             // e_phnum is at offset 56 of the ELF64 header.
             data[56..58].copy_from_slice(&new_phnum.to_le_bytes());
             // PT_PHDR describes the table, which just grew by one entry.
@@ -1281,12 +1281,27 @@ fn room_behind_the_table(ctx: &ElfContext, file_len: u64) -> bool {
         .e_phoff
         .saturating_add(u64::from(ctx.e_phnum) * ctx.phdr_entry_size);
     let new_end = table_end.saturating_add(ctx.phdr_entry_size);
-    !ctx.occupied_file_ranges.is_empty()
+    one_more_entry(ctx.e_phnum).is_ok()
+        && !ctx.occupied_file_ranges.is_empty()
         && new_end <= file_len
         && !ctx
             .occupied_file_ranges
             .iter()
             .any(|&(start, end)| start < new_end && table_end < end)
+}
+
+/// The number of entries of a table that has one more than `count`. The header of the
+/// file has sixteen bits for it, and 0xffff is no number of entries there (`PN_XNUM`: the
+/// number is to be read elsewhere, which Linux does not do for a program). A table of
+/// 0xfffe entries cannot grow.
+fn one_more_entry(count: u16) -> Result<u16> {
+    match count.checked_add(1) {
+        Some(more) if more != u16::MAX => Ok(more),
+        _ => bail!(
+            "the program header table has {count} entries, none of which is spare, and \
+             cannot take one more"
+        ),
+    }
 }
 
 /// Where the program header entry of the new segment of this file comes from, in words
@@ -1401,6 +1416,7 @@ fn relocate_phdr_table(
     segment_file_offset: u64,
     segment_size: u64,
 ) -> Result<()> {
+    let new_count = one_more_entry(ctx.e_phnum)?;
     let count = ctx.e_phnum as usize;
     let entry = ctx.phdr_entry_size as usize;
     let old_start = ctx.e_phoff as usize;
@@ -1441,12 +1457,11 @@ fn relocate_phdr_table(
 
     // ELF header: e_phoff at 0x20, e_phnum at 0x38.
     data[0x20..0x28].copy_from_slice(&table_file_offset.to_le_bytes());
-    data[0x38..0x3a].copy_from_slice(&((count + 1) as u16).to_le_bytes());
+    data[0x38..0x3a].copy_from_slice(&new_count.to_le_bytes());
     tracing::warn!(
         "no spare program header entry and no free space after the table: moved it to \
-         0x{table_va:x} (e_phnum {} → {}). The output needs Linux 5.18 or later to run.",
-        count,
-        count + 1
+         0x{table_va:x} (e_phnum {count} → {new_count}). The output needs Linux 5.18 or \
+         later to run."
     );
     Ok(())
 }
