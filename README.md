@@ -630,10 +630,13 @@ Things to know:
   entries for the other sections, and no patch is put across any of them. In the two big
   libraries of the Rust compiler, which BOLT has laid out, three quarters and more of the code
   are outside `.text`.
-- Some basic blocks are skipped on purpose: a block whose patched bytes would contain a `call` that
-  is not the last instruction of the window, and, in a function with an indirect jump whose targets
-  cannot be worked out, any block whose first instruction is shorter than the 5-byte jump (a patch
-  that covers several instructions could swallow a jump target). The skipped count is reported.
+- A patch does not have to stand at the start of its block. A window is refused when its bytes
+  would contain a `call` that is not its last instruction, and, in a function with an indirect
+  jump whose targets cannot be worked out, when it covers more than one instruction (it could
+  swallow a jump target). The next instructions of the block are then tried, as long as
+  everything before them falls through to them: in such a function the patch goes to the first
+  instruction of five bytes or more. A block is skipped when no place in it will do, and the
+  skipped count is reported.
 - Only what a file names as a function is instrumented, where the file names its functions. An
   ELF file says where its functions are through its unwind tables (`.eh_frame`, which a stripped
   file keeps) and through its function symbols. When these cover at least half of the text, what

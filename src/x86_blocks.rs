@@ -1013,21 +1013,26 @@ pub fn emit_blocks(
             .copied()
             .unwrap_or_else(|| text.end());
 
-        // The patch goes to the start of the block. Where faults have to stay in place it
-        // may go further in: to the first instruction from which a window is free of them,
-        // as long as everything before that instruction falls through to it.
+        // The patch goes to the start of the block. Where a window is refused there, it
+        // goes further in: to the first instruction from which there is one, as long as
+        // everything before that instruction falls through to it (so that it runs when the
+        // block does, and nothing else leads to it). A block in a function with an indirect
+        // jump of unknown targets is then patched at its first instruction of five bytes
+        // or more, and a program that has to find its faults at the first instruction
+        // that cannot fault.
         let mut at = first;
         let mut refusal = None;
         let placed = loop {
             match window_at(input, &lookup, insns, leaders, at, block_end) {
                 Ok(total) => break Some((at, total)),
+                // Too short from here: what is left of the block is shorter still.
+                Err(None) => break None,
                 Err(why) => {
                     if at == first {
                         refusal = why;
                     }
                     let next = at + 1;
-                    if !input.faults_in_place
-                        || insns[at].flow_control() != FlowControl::Next
+                    if insns[at].flow_control() != FlowControl::Next
                         || next >= insns.len()
                         || insns[next].ip() >= block_end
                     {
@@ -2002,6 +2007,35 @@ mod tests {
         };
         let got = tainted_ranges(&[0x1150, 0x1160, 0x1250], &starts, &text);
         assert_eq!(got, vec![(0x1100, 0x1200), (0x1200, 0x1300)]);
+    }
+
+    #[test]
+    fn a_refused_window_is_tried_again_further_into_the_block() {
+        // xor eax, eax ; mov ecx, 1 ; ret, in a function with an indirect jump of unknown
+        // targets: a window of two instructions is not safe there, the one of `mov` is.
+        let code = [0x31, 0xC0, 0xB9, 1, 0, 0, 0, RET];
+        let tainted = [(TEXT_VA, TEXT_VA + code.len() as u64)];
+        let r = emit(&code, &[], &tainted);
+        let placed: Vec<(u64, usize)> = r.blocks.iter().map(|b| (b.va, b.displaced_len)).collect();
+        assert_eq!(placed, vec![(TEXT_VA + 2, 5)]);
+        assert_eq!(r.blocks[0].displaced_bytes, [0xB9, 1, 0, 0, 0]);
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+
+        // Not behind an instruction that may not come back: syscall ; mov ecx, 1 ; ret.
+        let code = [0x0F, 0x05, 0xB9, 1, 0, 0, 0, RET];
+        let r = emit(&code, &[], &tainted);
+        assert!(r.blocks.is_empty(), "{:?}", r.blocks.len());
+        assert!(
+            r.skipped.iter().any(
+                |&(va, why)| va == TEXT_VA && matches!(why, SkipReason::UnresolvedIndirectJump)
+            )
+        );
+
+        // And not into the next block: nop ; nop ; then a block that others enter.
+        let code = [0x90, 0x90, 0xB9, 1, 0, 0, 0, RET];
+        let r = emit(&code, &[TEXT_VA + 2], &tainted);
+        let starts: Vec<u64> = r.blocks.iter().map(|b| b.va).collect();
+        assert_eq!(starts, vec![TEXT_VA + 2]);
     }
 
     #[test]
