@@ -1,0 +1,48 @@
+# The working tools of the audit
+
+What the bug hunt and fix campaign of 2026 was done with: the wrappers that keep a desktop
+safe while tests crash programs on purpose, the gate, the checks on real programs and the
+scripts that measure things in ELF files. They are kept here so that they are not lost and
+so that a change to block discovery or patch placement can be checked the same way again.
+
+The scripts keep their work in an audit directory outside the tracked files:
+`$TRUANT_AUDIT_DIR`, or `.local/audit` in the main checkout (git-ignored). Work trees are
+`rv-NAME` there; build output goes to `target/audit-NAME`, which may be deleted at any time.
+
+## Wrappers
+
+| Script | What it does |
+|---|---|
+| `capped.sh MEM command...` | Runs a command in a systemd scope of its own with a memory cap, no swap, and a core limit of one byte. With a limit of exactly one byte the kernel does not start the crash helper (systemd-coredump, and a desktop's crash reporter behind it). Everything that crashes programs on purpose, or may use much memory, goes through it. Give scripts as files: systemd-run expands `${VAR}` in its arguments. |
+| `ct.sh NAME cargo-arguments...` | Cargo in the work tree `rv-NAME` with the target directory `target/audit-NAME`, through `capped.sh`. |
+| `when-calm.sh MAX_LOAD MIN_FREE_GIB MAX_WAIT_MIN command...` | Starts a heavy job only when the machine has room. |
+| `gate.sh WORKTREE TARGET_DIR [quick\|full]` | The gate: build, build without default features, clippy twice with warnings as errors, format check, type checks for macOS, Windows and AArch64 Linux, the fuzz targets, and with `full` the whole suite on one thread and the unit tests without default features. |
+| `gate-tip.sh [REVISION] [NAME]` | Fast-forwards the gate work tree to a revision, runs the full gate, writes the result with the count of crash records before and after. |
+| `mutate.sh` | Sourced by a script: `mutation NAME FILE OLD NEW -- cargo-test-arguments` changes one piece of a fix, runs the tests that have to fail, and puts the file back. A fix whose test passes without it is not tested. |
+
+Two programs undo the core limit for what they run, so their crashes are recorded all the
+same: Valgrind (a failing `valgrind_tool_e2e`) and AFL++ (the campaign test that looks for a
+planted crash).
+
+## Checks on real programs (`checks/`)
+
+Each compares rewritten programs with the originals and prints a count of problems. Run
+them inside `capped.sh`, with a release build of truant.
+
+| Script | What it does |
+|---|---|
+| `workloads.py TRUANT WORKDIR` | 51 deterministic jobs through 47 rewritten system programs (interpreters running scripts, compressors, git, openssl): status, stdout and stderr must be the bytes of the original. |
+| `bulk.py TRUANT [N]` | Rewrites N programs of `/usr/bin` and compares `--version` / `--help`. Only on a machine where running every program of `/usr/bin` is harmless: on a desktop, programs that abort without a display each raise a crash report unless the core limit is one byte. |
+| `run-sweeps.sh TRUANT WORKDIR` | A do-nothing hook on every function of `ls` and `sort` (`fde_funcs.py` lists them, `sweep.py` runs them), in the three hook modes, without and with coverage. Refusals with a reason are counted apart from programs that behave differently. |
+
+## Measuring scripts (`measure/`)
+
+Each says in its first lines what it reads and prints. They were written to answer one
+question each (how many files have a note entry that can be given up, which patches lie
+over a tracing probe, how often a rule of the block finder applies on a whole system) and
+several were only run at the time. Look at one reported case by hand before believing a
+count: a script of this kind was wrong once and reported a finding that was its own.
+`census.py` (a dry run of every ELF file of a directory tree, with the reasons of the files
+that are not rewritten), `skips.sh` (the blocks that are not instrumented, by reason),
+`cmp2.py` (two builds over the same files, byte for byte), `peak.py` (time and peak memory)
+and `fence-census.py` are the ones in regular use.
