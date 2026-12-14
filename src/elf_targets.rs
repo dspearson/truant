@@ -97,6 +97,8 @@ pub struct ElfHints {
 pub struct HintStats {
     pub symbols: usize,
     pub fde_starts: usize,
+    /// Functions that only the function table of a Go program names.
+    pub go_functions: usize,
     pub landing_pads: usize,
     pub reloc_pointers: usize,
     pub data_pointers: usize,
@@ -475,8 +477,18 @@ fn collect_in(
         }
     }
 
+    // The functions of a Go program, from the table that its runtime goes by.
+    let go = go_functions(elf, data, image, (text.va, text.end()));
+    for &(start, _end) in &go {
+        hints.function_starts.insert(start);
+        hints.certain.insert(start);
+        if add_seed(&mut hints, start) {
+            hints.stats.go_functions += 1;
+        }
+    }
+
     // Function starts and landing pads from the unwind tables.
-    hints.function_ranges = function_ranges(elf, unwind, (text.va, text.end()));
+    hints.function_ranges = function_ranges(elf, unwind, &go, (text.va, text.end()));
     for &(start, _end) in &unwind.functions {
         if text.contains(start) {
             hints.function_starts.insert(start);
@@ -554,10 +566,126 @@ fn clip(range: (u64, u64), text: (u64, u64)) -> Option<(u64, u64)> {
     (start < end).then_some((start, end))
 }
 
-/// The ranges of `text` that the file names as functions, from its function symbols and
-/// from `unwind`. A symbol with a size names that many bytes. A symbol without one (some
-/// hand-written assembly) names what lies between it and the next function start.
-fn function_ranges(elf: &Elf, unwind: &UnwindInfo, text: (u64, u64)) -> Vec<(u64, u64)> {
+/// The functions of a Go program in `text`, as `[start, end)` ranges, from the function
+/// table that the Go linker writes for the runtime (see [`crate::go_functions`]). A
+/// stripped Go program keeps the table, and has neither symbols nor unwind tables. Empty
+/// if the file has no such table, or none that fits `text`.
+///
+/// Since Go 1.18 the table holds distances from the start of the Go text. Where that is,
+/// the header of the table says up to Go 1.25. Later the module data of the runtime has
+/// it, which begins with the address of the table; and it is the start of the section
+/// that the text is in, unless the program was linked with C code by the system linker,
+/// which puts its own code in front. Each of these is tried, and the first with which
+/// the functions fit the text is taken: they lie in it in order and at multiples of
+/// sixteen ([`crate::go_functions::functions`]), and what stands in front of nearly every
+/// one of them is the padding that the Go linker puts between two functions. (A start
+/// that is wrong by a multiple of the alignment would pass without that.)
+fn go_functions(elf: &Elf, data: &[u8], image: &ElfImage, text: (u64, u64)) -> Vec<(u64, u64)> {
+    use crate::go_functions::{Entries, TEXT_IN_MODULE_DATA, entries, functions};
+    let Some(section) = elf.section_headers.iter().find(|sh| {
+        elf.shdr_strtab
+            .get_at(sh.sh_name)
+            .is_some_and(|name| name.ends_with(".gopclntab"))
+    }) else {
+        return Vec::new();
+    };
+    let Some(read) = section_bytes(data, section.sh_offset, section.sh_size).and_then(entries)
+    else {
+        return Vec::new();
+    };
+    let stored = match &read {
+        Entries::Distances(_, stored) => *stored,
+        Entries::Addresses(_) => return functions(&read, 0, text).unwrap_or_default(),
+    };
+    // The relocation that makes a pointer of a position-independent file.
+    let relative = match elf.header.e_machine {
+        goblin::elf::header::EM_AARCH64 => 1027,
+        _ => R_X86_64_RELATIVE,
+    };
+    // What a pointer of the file at `va` points at: what a relocation puts there when the
+    // file is loaded (a file that is position independent), else what the file has there.
+    let pointer_at = |va: u64| {
+        let relocated = elf
+            .dynrelas
+            .iter()
+            .find(|r| r.r_offset == va && r.r_type == relative)
+            .and_then(|r| r.r_addend)
+            .map(|addend| addend as u64);
+        relocated.or_else(|| {
+            let bytes = image.slice_from(va)?.get(..8)?;
+            Some(u64::from_le_bytes(bytes.try_into().ok()?))
+        })
+    };
+    let symbol = elf
+        .syms
+        .iter()
+        .find(|s| elf.strtab.get_at(s.st_name) == Some("runtime.text"))
+        .map(|s| s.st_value);
+    // The module data: wherever the data of the file has the address of the table.
+    let table_va = section.sh_addr;
+    let relocated_to_table = elf
+        .dynrelas
+        .iter()
+        .filter(|r| r.r_type == relative && r.r_addend == Some(table_va as i64))
+        .map(|r| r.r_offset);
+    let holds_table = image
+        .loads
+        .iter()
+        .filter(|load| load.flags & PF_X == 0)
+        .flat_map(|load| {
+            let bytes = section_bytes(data, load.offset, load.filesz).unwrap_or_default();
+            // The words of the segment that lie at multiples of eight in memory.
+            let skip = (load.vaddr.wrapping_neg() % 8) as usize;
+            let words = bytes.get(skip..).unwrap_or_default().as_chunks::<8>().0;
+            let first = load.vaddr.wrapping_add(skip as u64);
+            words
+                .iter()
+                .enumerate()
+                .filter(move |(_, word)| u64::from_le_bytes(**word) == table_va)
+                .map(move |(i, _)| first.wrapping_add(i as u64 * 8))
+        });
+    let from_module_data = relocated_to_table
+        .chain(holds_table)
+        .filter_map(|module_data| pointer_at(module_data.checked_add(TEXT_IN_MODULE_DATA)?));
+    // The byte that the Go linker fills the room between two functions with: `int3` for
+    // x86-64, zeros elsewhere.
+    let padding = match elf.header.e_machine {
+        goblin::elf::header::EM_X86_64 => 0xCC,
+        _ => 0,
+    };
+    let behind_padding = |functions: &Vec<(u64, u64)>| {
+        let padded = functions
+            .iter()
+            .skip(1)
+            .filter(|&&(start, _)| {
+                image
+                    .slice_from(start - 1)
+                    .is_some_and(|bytes| bytes.first() == Some(&padding))
+            })
+            .count();
+        // (One function in 32 ends where the next begins.)
+        padded * 5 >= functions.len().saturating_sub(1) * 4
+    };
+    stored
+        .into_iter()
+        .chain(symbol)
+        .chain(from_module_data)
+        .chain(std::iter::once(text.0))
+        .filter_map(|text_start| functions(&read, text_start, text))
+        .find(behind_padding)
+        .unwrap_or_default()
+}
+
+/// The ranges of `text` that the file names as functions, from its function symbols, from
+/// `unwind` and from the function table of a Go program (`go`). A symbol with a size
+/// names that many bytes. A symbol without one (some hand-written assembly) names what
+/// lies between it and the next function start.
+fn function_ranges(
+    elf: &Elf,
+    unwind: &UnwindInfo,
+    go: &[(u64, u64)],
+    text: (u64, u64),
+) -> Vec<(u64, u64)> {
     let symbols: Vec<(u64, u64)> = elf
         .syms
         .iter()
@@ -586,6 +714,7 @@ fn function_ranges(elf: &Elf, unwind: &UnwindInfo, text: (u64, u64)) -> Vec<(u64
             (start, end)
         })
         .chain(unwind.functions.iter().copied())
+        .chain(go.iter().copied())
         .filter_map(|range| clip(range, text))
         .collect()
 }
@@ -647,6 +776,7 @@ pub fn named_function_ranges(data: &[u8], text_va: u64, text_end: u64) -> Vec<(u
     function_ranges(
         &elf,
         &unwind_functions(&elf, data, &image),
+        &go_functions(&elf, data, &image, (text_va, text_end)),
         (text_va, text_end),
     )
 }

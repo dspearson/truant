@@ -671,8 +671,9 @@ Things to know:
   text, their bytes decode as instructions, and a rewrite that takes them for code overwrites
   them (in the libcrypto of one distribution that hit SHA-256 and SHA-512 round constants on
   AArch64 and the strings of `RC4_options()` on x86-64). A file that names less than half of its
-  text (a stripped program that was built without unwind tables, a stripped Go program) says
-  too little for that rule: see the next point for x86-64. On AArch64 such a file leaves no
+  text (a stripped program that was built without unwind tables) says too little for that
+  rule: see the next point for x86-64. (A stripped Go program names its functions through the
+  table of its runtime: see [Go programs](#go-programs).) On AArch64 such a file leaves no
   choice but to go by its bytes, and data in its text that decodes as code can still be
   patched; a word that an instruction loads as a literal is never patched, and in a file that
   names little a block that runs into a word that is no instruction is not either. In an arm64
@@ -728,6 +729,19 @@ into every file, and gets two things a C program does not need:
 - On AArch64 the coverage code steps over 64 bytes below the stack pointer before it saves its
   registers. Go code keeps live data there (the saved frame pointer of every function), which C
   code on Linux never does.
+
+A stripped Go program has no symbols and no unwind tables, and still says where its functions
+are: the runtime keeps a table of all of them for its stack traces (`.gopclntab` in an ELF
+file), and truant reads it (the layouts of Go 1.2, 1.16, 1.18 and 1.20, which is the current
+one). Since Go 1.18 the table holds distances from the start of the Go text. Where that is,
+the table itself says up to Go 1.25; later the module data of the runtime says it, which is
+found through the address of the table (in the data of the file, or in its relocations when the
+file is position independent). A start is believed when the functions lie in the text in order,
+at multiples of sixteen, and behind the padding that the Go linker puts between two functions.
+Without the table, one jump of the runtime whose targets are not known made every patch of a
+stripped program a patch of a single instruction: `gh` has 665,457 instrumented blocks with it
+and had 537,533, `fzf` 104,304 and 82,540. The table is read from ELF files only; a stripped Go
+program in a PE or Mach-O file is swept as before.
 
 What was run: programs with goroutines, forced garbage collection, growing stacks and recovered
 panics, as ELF files on x86-64 and on AArch64 hardware (with symbols, stripped, PIE and

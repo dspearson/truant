@@ -14,6 +14,10 @@
 //! * On AArch64 three functions in four of a program with its symbols got no coverage, as
 //!   the Go linker counts the zero padding between functions into the function before it.
 //!
+//! A stripped Go program has no symbols and no unwind tables, and it has a table of all
+//! its functions all the same: the one that its runtime goes by. Read from there, the
+//! functions of a stripped program are the ones that its symbols would name.
+//!
 //! The tests need the Go toolchain and are skipped without it. They run natively; the
 //! Windows builds of the same fixture run under Wine (x86-64 hosts only).
 #![cfg(all(
@@ -105,6 +109,230 @@ fn a_go_program_with_its_symbols_gets_as_much_coverage_as_a_stripped_one() {
         with_symbols * 10 >= stripped * 9,
         "{with_symbols} blocks with symbols, {stripped} without"
     );
+    // And not much less either: the stripped program says where its functions are as
+    // well, through the table of its runtime. (Without it, one jump whose targets are
+    // not known made every patch of the program a patch of a single instruction.)
+    assert!(
+        stripped * 10 >= with_symbols * 9,
+        "{with_symbols} blocks with symbols, {stripped} without"
+    );
+}
+
+/// A Go program that calls C code, which makes the system linker put it together: the
+/// code of the C runtime stands in front of the Go code in the text then.
+const WITH_C_SRC: &str = r#"package main
+
+/*
+static int twice(int x) { return 2 * x; }
+*/
+import "C"
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+)
+
+func main() {
+	words := append([]string{}, os.Args[1:]...)
+	sort.Strings(words)
+	fmt.Println(strings.Join(words, ","), int(C.twice(21)), len(words))
+}
+"#;
+
+/// [`compile_go`] for a program that calls C code (the C compiler takes part).
+fn compile_go_with_c(dir: &Path, suffix: &str, src: &str, flags: &[&str]) -> std::path::PathBuf {
+    let src_path = dir.join(format!("{suffix}.go"));
+    let bin = dir.join(suffix);
+    std::fs::write(&src_path, src).unwrap();
+    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let out = std::process::Command::new("go")
+        .arg("build")
+        .args(flags)
+        .arg("-o")
+        .arg(&bin)
+        .arg(&src_path)
+        .env("GOCACHE", scratch.join("go-build-cache"))
+        .env("GOPATH", scratch.join("go-path"))
+        .env("GOFLAGS", "-buildvcs=false")
+        .env("GOTOOLCHAIN", "local")
+        .env("CGO_ENABLED", "1")
+        .output()
+        .expect("go");
+    assert!(
+        out.status.success(),
+        "failed to build {suffix}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    bin
+}
+
+/// The text section of an ELF file, as `(start, end)` addresses, and where it is in the
+/// file.
+fn text_of(image: &[u8]) -> ((u64, u64), usize) {
+    let elf = goblin::elf::Elf::parse(image).expect("an ELF file");
+    let text = elf
+        .section_headers
+        .iter()
+        .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".text"))
+        .expect("a .text section");
+    (
+        (text.sh_addr, text.sh_addr + text.sh_size),
+        text.sh_offset as usize,
+    )
+}
+
+/// The address of every Go function that the symbols of `image` name in `text`: the
+/// functions of the runtime and of the program itself.
+fn go_function_symbols(image: &[u8], text: (u64, u64)) -> std::collections::BTreeSet<u64> {
+    let elf = goblin::elf::Elf::parse(image).expect("an ELF file");
+    elf.syms
+        .iter()
+        .filter(|sym| sym.st_type() == goblin::elf::sym::STT_FUNC)
+        .filter(|sym| (text.0..text.1).contains(&sym.st_value))
+        .filter(|sym| {
+            let name = elf.strtab.get_at(sym.st_name).unwrap_or("");
+            // (`runtime.etext` is where the text ends, and no function.)
+            name != "runtime.etext" && (name.starts_with("runtime.") || name.starts_with("main."))
+        })
+        .map(|sym| sym.st_value)
+        .collect()
+}
+
+/// `image` as a linker writes it that leaves the place of a relocated pointer empty (lld,
+/// and GNU ld for AArch64): every word that a relative relocation fills in when the file
+/// is loaded is zero in the file. A loader does not look at what stands there.
+fn without_values_in_place(image: &[u8]) -> Vec<u8> {
+    use goblin::elf::program_header::PT_LOAD;
+    const RELATIVE: [u32; 2] = [8, 1027]; // x86-64, AArch64
+    let elf = goblin::elf::Elf::parse(image).expect("an ELF file");
+    let mut out = image.to_vec();
+    for reloc in elf.dynrelas.iter().filter(|r| RELATIVE.contains(&r.r_type)) {
+        let segment = elf.program_headers.iter().find(|ph| {
+            ph.p_type == PT_LOAD && (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&reloc.r_offset)
+        });
+        if let Some(segment) = segment {
+            let at = (reloc.r_offset - segment.p_vaddr + segment.p_offset) as usize;
+            out[at..at + 8].fill(0);
+        }
+    }
+    out
+}
+
+/// The function table of the runtime says where the functions of a stripped Go program
+/// are: the ones that the symbols of the same program name. Without it such a file named
+/// no function at all.
+#[test]
+fn a_stripped_go_program_names_its_functions() {
+    use truant::elf_targets::{between_functions, named_function_ranges};
+    if !require_go() {
+        return;
+    }
+    const STRIP: &str = "-ldflags=-s -w";
+    // The source, whether it calls C code, and how it is built besides being stripped.
+    let mut builds: Vec<(&str, &str, bool, &[&str])> = vec![
+        ("fixed", RUNTIME_SRC, false, &[]),
+        ("pie", RUNTIME_SRC, false, &["-buildmode=pie"]),
+    ];
+    if require_tools(&["gcc"]) {
+        builds.push(("c-fixed", WITH_C_SRC, true, &[]));
+        builds.push(("c-pie", WITH_C_SRC, true, &["-buildmode=pie"]));
+    }
+    for (name, src, with_c, flags) in builds {
+        let dir = test_dir();
+        let build = |suffix: &str, flags: &[&str]| {
+            if with_c {
+                compile_go_with_c(dir.path(), suffix, src, flags)
+            } else {
+                compile_go(dir.path(), suffix, src, None, flags)
+            }
+        };
+        let stripped_path = build("stripped", &[flags, &[STRIP]].concat());
+        let stripped = std::fs::read(&stripped_path).unwrap();
+        let with_symbols = std::fs::read(build("symbols", flags)).unwrap();
+        let (text, _) = text_of(&stripped);
+        assert_eq!(text, text_of(&with_symbols).0, "{name}: the two texts");
+
+        let named = named_function_ranges(&stripped, text.0, text.1);
+        let starts: std::collections::BTreeSet<u64> = named.iter().map(|range| range.0).collect();
+        let wanted = go_function_symbols(&with_symbols, text);
+        assert!(wanted.len() > 1000, "{name}: {} symbols", wanted.len());
+        let missing: Vec<u64> = wanted.difference(&starts).copied().collect();
+        assert!(
+            missing.is_empty(),
+            "{name}: {} of {} Go functions are not named, the first at {:#x}",
+            missing.len(),
+            wanted.len(),
+            missing[0]
+        );
+        // The file names its functions, then: what lies between them is left alone, and
+        // the rule for a file that names none is not the one at work.
+        assert!(
+            between_functions(named.clone(), text.0, text.1).is_some(),
+            "{name}: less than half of the text is named"
+        );
+
+        // A header that says where the Go text starts and is wrong about it by the
+        // length of two functions' alignment: every function would begin where none
+        // does, in order and at a multiple of 32 like the real ones. What stands in
+        // front of them is not the padding between two functions, and the start is
+        // looked for elsewhere.
+        let mut misled = stripped.clone();
+        let elf = goblin::elf::Elf::parse(&stripped).unwrap();
+        let table = elf
+            .section_headers
+            .iter()
+            .find(|sh| {
+                elf.shdr_strtab
+                    .get_at(sh.sh_name)
+                    .is_some_and(|name| name.ends_with(".gopclntab"))
+            })
+            .expect("a function table");
+        let text_start = *wanted.first().unwrap();
+        let field = table.sh_offset as usize + 24;
+        if text_start >= text.0 + 0x40 {
+            misled[field..field + 8].copy_from_slice(&(text_start - 0x40).to_le_bytes());
+            let named = named_function_ranges(&misled, text.0, text.1);
+            let starts: std::collections::BTreeSet<u64> =
+                named.iter().map(|range| range.0).collect();
+            assert!(
+                wanted.is_subset(&starts),
+                "{name}: a wrong start of the text in the header was believed"
+            );
+        }
+
+        let rewritten = dir.path().join("stripped.cov");
+        rewrite_coverage(&stripped_path, &rewritten);
+        let args: &[&str] = if with_c {
+            &["pear", "apple", "fig"]
+        } else {
+            &[]
+        };
+        assert_same(&stripped_path, &rewritten, args, name);
+
+        // A position-independent file whose linker left the places of its pointers
+        // empty: where the Go text starts is in the relocations then.
+        let emptied = without_values_in_place(&stripped);
+        if emptied != stripped {
+            let named = named_function_ranges(&emptied, text.0, text.1);
+            let starts: std::collections::BTreeSet<u64> =
+                named.iter().map(|range| range.0).collect();
+            assert!(
+                wanted.is_subset(&starts),
+                "{name}: the functions are not found through the relocations"
+            );
+            let emptied_path = dir.path().join("emptied");
+            std::fs::write(&emptied_path, &emptied).unwrap();
+            let mode = std::fs::metadata(&stripped_path).unwrap().permissions();
+            std::fs::set_permissions(&emptied_path, mode).unwrap();
+            let rewritten = dir.path().join("emptied.cov");
+            rewrite_coverage(&emptied_path, &rewritten);
+            assert_same(&emptied_path, &rewritten, args, name);
+        } else {
+            assert!(!name.contains("pie"), "{name}: no relative relocations");
+        }
+    }
 }
 
 #[test]

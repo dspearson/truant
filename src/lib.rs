@@ -18,6 +18,7 @@ pub mod elf_targets;
 pub mod error;
 pub mod fat;
 mod fenced;
+mod go_functions;
 pub mod hook_preload;
 pub mod hook_trampoline;
 pub mod hooks;
