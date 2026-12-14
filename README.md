@@ -521,7 +521,10 @@ Things to know:
   that the symbols give where there are symbols, in the builds of Node 16, 18, 20, 22 and 24
   (V8 9.4 to 13.6: four layouts of the table), in Node 24 for Linux on both machines, for
   macOS and for Windows, in the Node library of Debian, in Chromium, in Qt's WebEngine and
-  in an Electron application. No patch is put
+  in an Electron application. Of the 11,682 ELF files for x86-64 and AArch64 on the system
+  this was tried on, the rule finds builtins in eight, each a program with V8 in it
+  (Chromium, the Node library, Qt's WebEngine, three Electron applications and two copies
+  of the Chromium Embedded Framework), and in nothing else. No patch is put
   into them, a hook or a persistent address there is refused on x86-64, and they report no
   coverage: in the Node of nodejs.org that is one block in twenty (88,684 of 1,821,302).
   The five versions of Node for x86-64 Linux give the output of the original after the
@@ -980,6 +983,11 @@ prlimit --core=1:1 cargo test -- --test-threads=1
 ```
 
 `ulimit -c 1` does not do the same in bash: it counts in kilobytes.
+
+One test can reach the helper all the same, and only when it fails: `valgrind_tool_e2e`. When
+the program under the rewritten memcheck is stopped, Valgrind ends with the signal of that
+program, and before that it sets its own core limit to zero, which does not keep a helper
+behind a pipe from being started.
 
 ### Test suites
 

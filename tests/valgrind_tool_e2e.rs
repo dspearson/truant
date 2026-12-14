@@ -14,6 +14,11 @@
 //! either side; what lies between such fences is left as it is.
 //!
 //! The test needs Valgrind and is skipped without it.
+//!
+//! When it fails because the program under the rewritten memcheck is stopped, a crash is
+//! recorded on a system that hands crashes to a helper, also under `prlimit --core=1:1`:
+//! Valgrind ends with the signal of the program under it and sets its own core limit to
+//! zero before, and only a limit of one byte keeps the kernel from starting the helper.
 
 mod common;
 
