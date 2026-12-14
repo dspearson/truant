@@ -552,6 +552,29 @@ fn a_note_entry_in_front_of_the_segments_leaves_them_in_order() {
     check("notes first", &[], notes_first, Placement::Spare);
 }
 
+/// A spare entry in front of the loadable segments is as good as one behind them: the
+/// entry of the new segment is put behind the segments whichever entry it was made from.
+/// Such an entry was not looked at, and the file had two of its segments share an entry
+/// or its table moved, with a spare entry in it.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_spare_entry_in_front_of_the_segments_is_reused() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    for layout in [CODE_WITH_THE_HEADERS, CODE_APART] {
+        check(
+            "spare entries first",
+            &[layout],
+            spare_entries_first,
+            Placement::Spare,
+        );
+    }
+}
+
 /// The loader of glibc sizes the mapping of a library from its first and its last
 /// loadable segment, in the order of the table. A rewritten library whose note entry had
 /// stood in front of them was refused: "failed to map segment from shared object".

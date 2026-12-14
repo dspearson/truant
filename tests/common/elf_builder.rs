@@ -139,6 +139,18 @@ pub fn notes_first(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Leave a file spare entries in front of its loadable segments and nowhere else: the
+/// `PT_NOTE` entries are put in front of the first `PT_LOAD` entry ([`notes_first`]) and
+/// become `PT_NULL` entries, and `PT_GNU_PROPERTY`, which stands behind the segments,
+/// gets an unknown type that loaders ignore.
+pub fn spare_entries_first(data: &[u8]) -> Vec<u8> {
+    edit_phdrs(&notes_first(data), |ty| match ty {
+        PT_NOTE => PhdrEdit::SetType(0),
+        PT_GNU_PROPERTY => PhdrEdit::SetType(0x6fff_0001),
+        _ => PhdrEdit::Keep,
+    })
+}
+
 /// The type and the address of every program header entry of an ELF64 file, in the order
 /// of the table.
 pub fn phdr_types_and_addresses(data: &[u8]) -> Vec<(u32, u64)> {

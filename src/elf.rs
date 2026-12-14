@@ -340,19 +340,21 @@ impl ElfContext {
             |i: usize| elf.header.e_phoff + (i as u64) * (elf.header.e_phentsize as u64);
         // The new segment is the highest in the address space, and `PT_LOAD` entries have to
         // stay in ascending order (the kernel sizes a PIE's mapping from the first and last).
-        // So only an entry after the last `PT_LOAD` can be repurposed.
+        // An entry after the last `PT_LOAD` can be repurposed where it stands, and is the
+        // one that is taken. One in front of it will do as well: the patcher puts the entry
+        // of the new segment behind the other loadable segments (`keep_loads_in_order`).
         let last_load = elf
             .program_headers
             .iter()
             .rposition(|ph| ph.p_type == program_header::PT_LOAD);
-        let spare_phdr = elf
-            .program_headers
-            .iter()
-            .enumerate()
-            .find(|(i, ph)| {
-                (ph.p_type == PT_GNU_PROPERTY || ph.p_type == program_header::PT_NULL)
-                    && last_load.is_none_or(|last| *i > last)
+        let spares = || {
+            elf.program_headers.iter().enumerate().filter(|(_, ph)| {
+                ph.p_type == PT_GNU_PROPERTY || ph.p_type == program_header::PT_NULL
             })
+        };
+        let spare_phdr = spares()
+            .find(|(i, _)| last_load.is_none_or(|last| *i > last))
+            .or_else(|| spares().next())
             .map(|(i, _)| NoteSegment {
                 phdr_index: i,
                 phdr_offset: phdr_file_offset(i),
@@ -2434,7 +2436,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_spare_entry_must_come_after_the_last_load() {
+    fn a_spare_entry_behind_the_last_load_is_taken_before_one_in_front() {
         let mut data = std::fs::read("/usr/bin/true").expect("cannot read /usr/bin/true");
         retire_spares(&mut data);
         let (_, _, count) = phdr_table(&data);
@@ -2442,18 +2444,21 @@ mod tests {
             .rev()
             .find(|&i| phdr_type(&data, i) == 1)
             .expect("a PT_LOAD");
+        let spare = |data: &[u8]| {
+            let spare = ElfContext::parse(data).unwrap().spare_phdr?;
+            assert_eq!(spare.phdr_offset, 64 + spare.phdr_index as u64 * 56);
+            Some(spare.phdr_index)
+        };
+        assert_eq!(spare(&data), None);
 
-        // A null entry in front of the loads would put the new, highest segment first.
+        // A null entry in front of the loads will do: the entry of the new, highest
+        // segment is put behind them when it is written.
         set_phdr_type(&mut data, 0, 0);
-        assert!(ElfContext::parse(&data).unwrap().spare_phdr.is_none());
+        assert_eq!(spare(&data), Some(0));
 
-        // One behind them is fine.
+        // One behind them needs nothing moved, and is the one that is taken.
         set_phdr_type(&mut data, last_load + 1, 0);
-        let spare = ElfContext::parse(&data)
-            .unwrap()
-            .spare_phdr
-            .expect("a spare");
-        assert_eq!(spare.phdr_index, last_load + 1);
+        assert_eq!(spare(&data), Some(last_load + 1));
     }
 
     #[cfg(target_os = "linux")]
