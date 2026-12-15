@@ -1733,7 +1733,8 @@ fn run_probe(exe: &Path, group: &str) -> ProbeRun {
     let stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
     assert!(
         outcome.code == Some(0) && stdout.trim_end().ends_with("done"),
-        "the probe ({group}) did not run to its end: {}",
+        "{} ({group}) did not run to its end: {}",
+        exe.file_name().unwrap_or_default().to_string_lossy(),
         outcome.describe()
     );
     let mut run = ProbeRun {

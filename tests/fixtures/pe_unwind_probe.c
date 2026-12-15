@@ -374,6 +374,8 @@ static uint64_t call_c_o0(struct c_args *a) { return (uint64_t)c_o0(a->p, a->n);
 enum { MODE_IDLE, MODE_FAULT, MODE_STEP };
 static int mode;
 static int in_handler;
+/* Where the program was when the handler was entered, for the message of a fault in it. */
+static uint64_t handled_rva;
 
 static struct {
     int faults;
@@ -441,9 +443,17 @@ static LONG CALLBACK on_exception(PEXCEPTION_POINTERS info) {
     DWORD code = info->ExceptionRecord->ExceptionCode;
     CONTEXT *live = info->ContextRecord;
     if (in_handler) {
-        printf("FAIL: exception 0x%lx inside the handler\n", code);
+        /* Where it happened and what address it was about say whose fault it is: the
+         * unwinder of the system's, or an entry that sent it somewhere. */
+        const EXCEPTION_RECORD *r = info->ExceptionRecord;
+        printf("FAIL: exception 0x%lx inside the handler, at %p (the program is at %p), about "
+               "address %p, while unwinding from rva %llx\n",
+               code, r->ExceptionAddress, (void *)GetModuleHandleA(NULL),
+               r->NumberParameters >= 2 ? (void *)r->ExceptionInformation[1] : NULL,
+               (unsigned long long)handled_rva);
         ExitProcess(4);
     }
+    handled_rva = rva_of(live->Rip);
     if (mode == MODE_FAULT && code == EXCEPTION_ACCESS_VIOLATION) {
         in_handler = 1;
         CONTEXT c = *live;
