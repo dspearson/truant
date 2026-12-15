@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # By hand, on any branch: `gh workflow run ci.yml --ref BRANCH`. A branch that is not
+  # `main` and has no pull request is otherwise tested only where its author works, and
+  # never on the other platforms of the matrix.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always

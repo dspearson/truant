@@ -1237,6 +1237,11 @@ Tests run on 5 CI platform/architecture combinations (plus local macOS Intel ver
 Hook E2E and corpus tests are arch-portable (x86_64 + AArch64 shellcode).
 macOS CI also instruments a corpus of 20 system binaries (/usr/bin/true through /usr/bin/top).
 
+The workflow runs on a push to `main`, on a pull request to `main`, and by hand on any
+branch (`gh workflow run ci.yml --ref BRANCH`). A branch that is neither of the first two is
+tested only on the machine of whoever works on it, so start it by hand before the branch is
+merged.
+
 What each CI job does:
 
 - `build`: a debug build and the unit tests on every platform, with and without default features.
