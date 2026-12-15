@@ -166,9 +166,18 @@ fn afl_fuzz_accepts_the_binary_and_sees_stable_coverage() {
             "defer={defer}:\n{}",
             run.log
         );
+        // What afl-fuzz says when it has found the signature (4.33c and 5.03c say it in
+        // these words; "persistent-mode", which was looked for here, is in a line about
+        // something else that only the later one prints).
         assert!(
-            run.log.contains("persistent-mode"),
+            run.log.contains("Persistent mode binary detected"),
             "defer={defer}: afl-fuzz did not recognise a persistent binary:\n{}",
+            run.log
+        );
+        assert_eq!(
+            run.log.contains("Deferred forkserver binary detected"),
+            defer,
+            "defer={defer}: what afl-fuzz says about a deferred forkserver:\n{}",
             run.log
         );
         let execs = run.number("execs_done");
