@@ -2347,10 +2347,11 @@ fn is_multi_push_prologue(text_bytes: &[u8], off: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::{AllocEntryKind, find_allocator_symbols};
     use super::{
-        AllocEntryKind, Elf, ElfContext, MergeableLoads, PT_GNU_PROPERTY, find_allocator_symbols,
-        find_mergeable_loads, find_note_segment, holds_build_id, program_header,
-        room_for_the_table,
+        Elf, ElfContext, MergeableLoads, PT_GNU_PROPERTY, find_mergeable_loads, find_note_segment,
+        holds_build_id, program_header, room_for_the_table,
     };
 
     /// Program header table of an ELF64 file: (offset, entry size, count).

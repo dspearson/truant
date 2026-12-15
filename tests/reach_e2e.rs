@@ -5,13 +5,18 @@
 //! used to be truncated silently: the rewrite reported success and the output crashed (or
 //! hooks were "applied" without taking effect). It must now be an error.
 
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
 mod common;
 
 use common::*;
 
 const BIG_BSS: &str = include_str!("fixtures/big_bss.c");
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_segment_beyond_two_gib_is_refused_with_an_explanation() {
     if !require_tools(&["gcc"]) {
@@ -50,7 +55,7 @@ fn a_segment_beyond_two_gib_is_refused_with_an_explanation() {
 /// that used to fail one block at a time, a warning each, and end with "all basic blocks
 /// failed trampoline generation". With less it must simply work: the branches then span
 /// about a hundred megabytes, which nothing else in the suite makes them do.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn an_aarch64_segment_beyond_128_mib_is_refused_and_one_within_reach_runs() {
     if !require_tools(&["gcc"]) {
@@ -94,10 +99,6 @@ fn an_aarch64_segment_beyond_128_mib_is_refused_and_one_within_reach_runs() {
 }
 
 /// Set the load address of the executable `PT_LOAD` of an ELF64 image.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn set_code_segment_address(elf: &mut [u8], vaddr: u64) {
     let word = |at: usize, width: usize| -> u64 {
         let mut bytes = [0u8; 8];
@@ -120,10 +121,6 @@ fn set_code_segment_address(elf: &mut [u8], vaddr: u64) {
 /// A load address at the very top of the address space left no room for the new segment
 /// after it, and the arithmetic that places it overflowed (a panic in debug builds, a
 /// wrapped address in release builds). Found by `damaged_elf_files_give_errors_not_panics`.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_segment_at_the_top_of_the_address_space_is_refused_not_overflowed() {
     if !require_tools(&["gcc"]) {

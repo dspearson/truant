@@ -63,6 +63,10 @@ fn the_image_is_what_the_file_rewrite_writes_and_nothing_is_written() {
     assert_same_behaviour(&original, &rewritten, &[]);
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn listing(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -72,7 +76,10 @@ fn listing(dir: &Path) -> Vec<String> {
     names
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn make_executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();

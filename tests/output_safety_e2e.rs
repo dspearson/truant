@@ -4,12 +4,17 @@
 //! output ran without the hook. A rewritten image that failed validation was written to
 //! disk first, replacing any previous file. Neither may happen.
 
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
 mod common;
 
 use common::*;
 
 // x86-64 assembly.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 const HOOK_CALL_WINDOW: &str = include_str!("fixtures/hook_call_window.s");
 
 fn dir_entries(dir: &std::path::Path) -> Vec<String> {
@@ -23,7 +28,7 @@ fn dir_entries(dir: &std::path::Path) -> Vec<String> {
 
 /// `h` starts with a call. A pre-hook can carry that call into its trampoline, but a
 /// post-hook cannot (code must run after it), so the hook cannot be applied.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_hook_that_cannot_be_applied_is_an_error_not_a_warning() {
     if !require_tools(&["gcc"]) {
@@ -69,10 +74,6 @@ fn a_hook_that_cannot_be_applied_is_an_error_not_a_warning() {
 /// output: the output's own entry does not go where the end was. (It did, and brought them
 /// to life: the image that came of it was refused, because nothing could load it.) The
 /// previous output is replaced, with no temporary files left next to it.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn entries_behind_the_end_of_a_dynamic_section_stay_dead() {
     use goblin::elf::dynamic::{DT_INIT, DT_NULL};
@@ -116,10 +117,6 @@ fn entries_behind_the_end_of_a_dynamic_section_stay_dead() {
 }
 
 /// The counts in the result describe what was patched.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn reported_block_counts_match_the_patched_sites() {
     if !require_tools(&["gcc"]) {
@@ -168,7 +165,7 @@ fn reported_block_counts_match_the_patched_sites() {
 ///
 /// (The patcher is called directly: the fuzz targets have no hooks, and without a handler
 /// from a library no companion is named.)
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_damaged_dynamic_section_is_refused_or_rewritten_into_an_image_that_parses() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -344,10 +341,6 @@ fn a_damaged_dynamic_section_is_refused_or_rewritten_into_an_image_that_parses()
 /// Here the address, the file offset and the size in the header of every loaded section
 /// of a program and of a library are set to wrong values, one at a time. What is not
 /// refused has to behave as the program did.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_section_header_that_disagrees_with_the_segments_is_refused() {
     use std::os::unix::fs::PermissionsExt;
@@ -470,10 +463,6 @@ fn a_section_header_that_disagrees_with_the_segments_is_refused() {
 /// The permissions of the output. It used to be made readable and executable for everybody
 /// whatever the user's umask said (a compiler gives 700 under `umask 077`, the rewrite gave
 /// 755), and a file that was replaced handed its set-user-ID bit on to the new contents.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn the_output_has_the_permissions_the_user_asked_for() {
     use std::os::unix::fs::PermissionsExt;

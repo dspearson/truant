@@ -1785,6 +1785,10 @@ mod tests {
     /// `cmd.status()` for a program that was only just written. While another test thread
     /// is between `fork` and `exec` it holds a copy of the descriptor the program was written
     /// through, and starting the program in that instant fails with ETXTBSY.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn status_retrying(cmd: &mut std::process::Command) -> std::process::ExitStatus {
         for _ in 0..200 {
             match cmd.status() {
@@ -1996,6 +2000,10 @@ mod tests {
     }
 
     /// Compile a non-PIE test binary with a unique name into `dir`, returning the path.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn compile_test_binary(dir: &std::path::Path, suffix: &str) -> PathBuf {
         let src = dir.join(format!("{}.c", suffix));
         let input = dir.join(suffix);
@@ -2735,6 +2743,10 @@ int main(int argc, char **argv) {
     // Persistent mode integration tests
     // ===================================================================
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     const PERSISTENT_TARGET_SRC: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>

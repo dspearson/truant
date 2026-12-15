@@ -8,6 +8,11 @@
 //! loadable segments share an entry, give up the note entry of the build ID, append in
 //! unused bytes, and otherwise move the table into the new segment.
 
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
 mod common;
 
 use common::*;
@@ -16,10 +21,6 @@ const PROGRAM: &str = "#include <stdio.h>\n\
     int main(int argc, char **argv) { printf(\"phdr test %d\\n\", argc); return 7; }\n";
 
 /// How the rewrite found room for its extra program header entry.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Placement {
     /// A spare entry was reused: same table, same entry count.
@@ -34,10 +35,6 @@ enum Placement {
     Moved,
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn placement(before: &[u8], after: &[u8]) -> Placement {
     if phoff(before) != phoff(after) {
         assert_eq!(
@@ -71,10 +68,6 @@ fn placement(before: &[u8], after: &[u8]) -> Placement {
 ///
 /// A moved table needs Linux 5.18 or later: older kernels derive `AT_PHDR` from the first
 /// `PT_LOAD` and would hand the program a table that is not there.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn check(name: &str, layout: &[&str], edit: fn(&[u8]) -> Vec<u8>, expected: Placement) {
     for style in ["-pie", "-no-pie", "-static"] {
         let dir = test_dir();
@@ -119,16 +112,11 @@ fn check(name: &str, layout: &[&str], edit: fn(&[u8]) -> Vec<u8>, expected: Plac
     }
 }
 
-#[cfg(unix)]
 fn make_executable(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_spare_null_entry_is_reused() {
     if !require_tools(&["gcc"]) {
@@ -140,10 +128,6 @@ fn a_spare_null_entry_is_reused() {
 /// (Whether or not two segments of the file could share an entry: an entry in unused
 /// bytes costs the file nothing, and two segments in one entry are allowed the same from
 /// then on.)
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn an_entry_is_appended_only_into_provably_unused_space() {
     if !require_tools(&["gcc"]) {
@@ -160,10 +144,6 @@ fn an_entry_is_appended_only_into_provably_unused_space() {
 }
 
 /// The running kernel as (major, minor), from `/proc/sys/kernel/osrelease`.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn kernel_version() -> Option<(u32, u32)> {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
     let mut parts = release.trim().split(['.', '-']);
@@ -172,10 +152,6 @@ fn kernel_version() -> Option<(u32, u32)> {
 
 /// (With the code in the segment of the headers, as for the appended entry: where two
 /// segments can share an entry, the table does not have to move.)
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn the_table_moves_when_there_is_no_room() {
     if !require_tools(&["gcc"]) {
@@ -197,10 +173,6 @@ fn the_table_moves_when_there_is_no_room() {
 
 /// The file with its program header table at its end and `count` entries in it: the
 /// entries it had, and behind them entries of a type that no loader knows.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn with_a_table_of(data: &[u8], count: u16) -> Vec<u8> {
     const ENTRY: usize = 56;
     let (old, had) = (phoff(data) as usize, usize::from(phnum(data)));
@@ -224,10 +196,6 @@ fn with_a_table_of(data: &[u8], count: u16) -> Vec<u8> {
 /// cannot take another: the rewrite wrote 0xffff into the header, and for a table of
 /// 0xffff entries a zero (in a debug build it stopped with an overflow). Such a file is
 /// refused now.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_table_that_is_full_is_not_made_longer() {
     if !require_tools(&["gcc"]) {
@@ -270,10 +238,6 @@ fn a_table_that_is_full_is_not_made_longer() {
 }
 
 /// The program headers of an ELF file.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn program_headers(image: &[u8]) -> Vec<goblin::elf::ProgramHeader> {
     goblin::elf::Elf::parse(image)
         .expect("an ELF file")
@@ -290,10 +254,6 @@ fn program_headers(image: &[u8]) -> Vec<goblin::elf::ProgramHeader> {
 /// * the loadable segments stand in the order of their addresses, the new one last;
 /// * every byte that was loaded is loaded at the same address from the same place in the
 ///   file, and may do at least what it might.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn assert_the_table_describes_what_it_did(before: &[u8], after: &[u8], what: &str) {
     use goblin::elf::ProgramHeader;
     use goblin::elf::program_header::{PT_DYNAMIC, PT_LOAD, PT_NOTE};
@@ -378,10 +338,6 @@ fn assert_the_table_describes_what_it_did(before: &[u8], after: &[u8], what: &st
 /// had the table moved into the new segment (an output that needs Linux 5.18, and that
 /// GNU strip turns into a file which does not run). Where two of its segments can share
 /// an entry, the table stays as it is.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn two_segments_share_an_entry_before_the_table_moves() {
     if !require_tools(&["gcc"]) {
@@ -407,10 +363,6 @@ fn two_segments_share_an_entry_before_the_table_moves() {
 /// move as well, the table the loader reads has to be the one that says so. The table was
 /// copied first: the loader read the section the file came with, and the code that finds
 /// the coverage map never ran.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_moved_table_says_where_a_moved_dynamic_section_is() {
     use goblin::elf::dynamic::DT_INIT;
@@ -504,10 +456,6 @@ fn a_moved_table_says_where_a_moved_dynamic_section_is() {
 
 /// A program that loads the library it is given, calls its `answer` and exits with what
 /// that returns (with 1 when the library cannot be loaded, and says why).
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn host_that_asks(dir: &std::path::Path) -> std::path::PathBuf {
     let source = dir.join("host.c");
     std::fs::write(
@@ -540,10 +488,6 @@ fn host_that_asks(dir: &std::path::Path) -> std::path::PathBuf {
 /// program (older kernels sized the mapping of a position-independent one from the first
 /// and the last entry and could not start it); the segments have to be in order all the
 /// same.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_note_entry_in_front_of_the_segments_leaves_them_in_order() {
     if !require_tools(&["gcc"]) {
@@ -556,10 +500,6 @@ fn a_note_entry_in_front_of_the_segments_leaves_them_in_order() {
 /// entry of the new segment is put behind the segments whichever entry it was made from.
 /// Such an entry was not looked at, and the file had two of its segments share an entry
 /// or its table moved, with a spare entry in it.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_spare_entry_in_front_of_the_segments_is_reused() {
     if !require_tools(&["gcc"]) {
@@ -582,10 +522,6 @@ fn a_spare_entry_in_front_of_the_segments_is_reused() {
 /// (The library has its code in the segment of its headers, so that its note entry is
 /// the one that is taken: with two segments that can share an entry, a library whose
 /// only note is its build ID keeps the note entry where it stands.)
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_library_whose_note_entry_stands_first_still_loads() {
     use std::process::Command;
@@ -644,10 +580,6 @@ fn a_library_whose_note_entry_stands_first_still_loads() {
 /// Finds its own build ID the way a running program does: through the `PT_NOTE` entries of
 /// the object that holds the function (Mesa names its shader cache after it this way, and
 /// its Vulkan driver for Intel hardware does not start without one).
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 const BUILD_ID_PROGRAM: &str = r#"
 #define _GNU_SOURCE
 #include <link.h>
@@ -701,10 +633,6 @@ int main(void)
 /// first note entry used to be taken, which in most programs of a current Debian is the
 /// entry of the build ID, although the entry next to it repeats what `PT_GNU_PROPERTY`
 /// says and costs nothing.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_program_still_finds_its_own_build_id() {
     if !require_tools(&["gcc"]) {
@@ -743,10 +671,6 @@ fn a_program_still_finds_its_own_build_id() {
 /// told. It is linked without the C library and its start files, whose notes would give
 /// it more note entries than most libraries have: `dl_iterate_phdr` comes from the
 /// program that loads it.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 const BUILD_ID_LIBRARY: &str = r#"
 #define _GNU_SOURCE
 #include <link.h>
@@ -799,10 +723,6 @@ void own_build_id(char *out)
 
 /// How many `PT_NOTE` entries the table of `image` has, and how many entries that could
 /// be spared (`PT_GNU_PROPERTY`, `PT_NULL`).
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn note_and_spare_entries(image: &[u8]) -> (usize, usize) {
     use goblin::elf::program_header::{PT_NOTE, PT_NULL};
     const PT_GNU_PROPERTY: u32 = 0x6474_e553;
@@ -818,10 +738,6 @@ fn note_and_spare_entries(image: &[u8]) -> (usize, usize) {
 /// [`BUILD_ID_LIBRARY`] with the one note entry that most shared libraries have, the one
 /// of its build ID, and no entry to spare. `layout` says where the linker is to put the
 /// code ([`CODE_APART`] or [`CODE_WITH_THE_HEADERS`]).
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn library_with_one_note_entry(dir: &std::path::Path, layout: &str) -> Vec<u8> {
     let source = dir.join("lib.c");
     std::fs::write(&source, BUILD_ID_LIBRARY).unwrap();
@@ -856,10 +772,6 @@ fn library_with_one_note_entry(dir: &std::path::Path, layout: &str) -> Vec<u8> {
 /// A program that loads the library it is given and prints the build ID that the library
 /// finds for itself. It exits with 3 when the library finds none, and with 1 (and says
 /// why) when the library cannot be loaded.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn host_that_prints_the_build_id(dir: &std::path::Path) -> std::path::PathBuf {
     let source = dir.join("host.c");
     std::fs::write(
@@ -891,10 +803,6 @@ fn host_that_prints_the_build_id(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// What a program printed, and how it ended.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn printed(cmd: &mut std::process::Command) -> (String, String, Option<i32>) {
     let out = output_retrying(cmd);
     (
@@ -913,10 +821,6 @@ fn printed(cmd: &mut std::process::Command) -> (String, String, Option<i32>) {
 /// segments that are loaded next to each other, are described by one entry, and the new
 /// segment has the entry of the second. The table is as long as it was, and GNU strip
 /// writes the library anew as it does any other.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_library_with_one_note_entry_still_finds_its_own_build_id() {
     use goblin::elf::program_header::PT_NOTE;
@@ -985,10 +889,6 @@ fn a_library_with_one_note_entry_still_finds_its_own_build_id() {
 
 /// The same for a program, which the kernel loads: linked three ways, and left the one
 /// note entry of its build ID.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_program_with_one_note_entry_still_finds_its_own_build_id() {
     if !require_tools(&["gcc"]) {
@@ -1032,10 +932,6 @@ fn a_program_with_one_note_entry_still_finds_its_own_build_id() {
 /// of data, and no two that can share an entry: data that can be written is not put into
 /// one segment with code. Its only note entry is given up as it always was. The library
 /// works, and does not find its build ID any more.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn a_library_without_two_segments_for_one_entry_gives_up_its_note_entry() {
     use goblin::elf::program_header::{PF_W, PT_LOAD, PT_NOTE};
@@ -1088,10 +984,6 @@ fn a_library_without_two_segments_for_one_entry_gives_up_its_note_entry() {
     );
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn relocatable_objects_and_core_files_are_rejected() {
     if !require_tools(&["gcc"]) {

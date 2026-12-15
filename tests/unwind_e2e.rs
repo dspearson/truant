@@ -11,6 +11,11 @@
 //! the original return address into x30, then branch", so the callee returns into original
 //! code as well.
 
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
 mod common;
 
 use common::*;
@@ -18,10 +23,6 @@ use common::*;
 const CXX_SRC: &str = include_str!("fixtures/unwind_cxx.cpp");
 const RUST_SRC: &str = include_str!("fixtures/unwind_rust.rs");
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn cxx_exceptions_unwind_through_instrumented_code() {
     if !require_tools(&["g++"]) {
@@ -44,10 +45,6 @@ fn cxx_exceptions_unwind_through_instrumented_code() {
 }
 
 /// The text of `readelf -n` for `binary`.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn elf_notes(binary: &std::path::Path) -> String {
     let out = std::process::Command::new("readelf")
         .arg("-n")
@@ -59,7 +56,7 @@ fn elf_notes(binary: &std::path::Path) -> String {
 
 /// Rewritten code returns into original code by hand-built control flow, which a CET
 /// shadow stack would reject, so the output must not claim to be CET compatible.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn rewritten_binaries_are_not_marked_cet_compatible() {
     if !require_tools(&["gcc", "readelf"]) {
@@ -91,7 +88,7 @@ fn rewritten_binaries_are_not_marked_cet_compatible() {
 
 /// Indirect calls and a dense `switch`: with branch protection the compiler starts every
 /// function and every jump-table target with a landing pad.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 const BRANCH_TARGETS_SRC: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
@@ -135,7 +132,7 @@ int main(int argc, char **argv)
 ///
 /// On a processor with BTI the run at the end is the proof: with the mark left in place
 /// the first indirect call into a patched function ends the program with SIGILL.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn rewritten_binaries_are_marked_for_neither_bti_nor_gcs() {
     if !require_tools(&["gcc", "readelf"]) {
@@ -177,10 +174,6 @@ fn rewritten_binaries_are_marked_for_neither_bti_nor_gcs() {
     }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn rust_panics_unwind_through_instrumented_code() {
     if !require_tools(&["rustc"]) {

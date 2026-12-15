@@ -660,7 +660,7 @@ pub(crate) fn module_ranges(
 }
 
 /// Check if an address falls within a PLT section.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn is_in_plt(addr: u64, ctx: &ElfContext) -> bool {
     for plt in &ctx.plt_ranges {
         if addr >= plt.va && addr < plt.va + plt.size {
