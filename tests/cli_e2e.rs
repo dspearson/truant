@@ -461,4 +461,46 @@ fn only_and_exclude_choose_the_blocks_that_are_patched() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // An option may be given more than once: what `--bisect` says to do next is to add
+    // an `--exclude` to the ones that are there. Two halves make the whole.
+    let rest = format!("{middle:#x}-{end:#x}");
+    let out = run(&["--only", &half, "--only", &rest]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains(&format!("leave {all} of the {all} blocks")),
+        "{said}"
+    );
+    let out = run(&["--exclude", &half, "--exclude", &rest]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains(&format!("leave none of the {all} blocks")),
+        "{said}"
+    );
+
+    // The other option that takes a list can be given twice as well.
+    let out = run(&[
+        "--instrument-modules",
+        "main",
+        "--instrument-modules",
+        "no_such",
+    ]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+
+    // Options that cannot both be meant are refused, not obeyed by halves: a dry run
+    // writes nothing and --validate rewrites and runs; a choice of blocks to patch has
+    // nothing to choose from without coverage.
+    for together in [
+        &["--dry-run", "--validate"][..],
+        &["--no-coverage", "--only", &half],
+        &["--no-coverage", "--exclude", &half],
+    ] {
+        let out = run(together);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{together:?}: {said}");
+        assert!(said.contains("cannot be used with"), "{together:?}: {said}");
+    }
 }

@@ -66,6 +66,7 @@ fn main() -> Result<()> {
             Arg::new("dry_run")
                 .long("dry-run")
                 .action(ArgAction::SetTrue)
+                .conflicts_with("validate")
                 .help(
                     "Analyse, check the options and report without writing output; with \
                      --hooks, print where every hook lands",
@@ -142,6 +143,7 @@ fn main() -> Result<()> {
             Arg::new("instrument_modules")
                 .long("instrument-modules")
                 .num_args(1..)
+                .action(ArgAction::Append)
                 .value_name("NAME")
                 .help(
                     "Only instrument functions whose symbol name contains one of these \
@@ -152,6 +154,8 @@ fn main() -> Result<()> {
             Arg::new("only")
                 .long("only")
                 .num_args(1..)
+                .action(ArgAction::Append)
+                .conflicts_with("no_coverage")
                 .value_name("RANGE")
                 .help(
                     "Only patch the blocks that begin in one of these address ranges: \
@@ -163,6 +167,8 @@ fn main() -> Result<()> {
             Arg::new("exclude")
                 .long("exclude")
                 .num_args(1..)
+                .action(ArgAction::Append)
+                .conflicts_with("no_coverage")
                 .value_name("RANGE")
                 .help("Patch no block that begins in one of these address ranges (as --only)"),
         )
