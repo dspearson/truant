@@ -444,10 +444,12 @@ fn a_handler_library_in_doubt_is_warned_about() {
         )
     };
 
-    // Nothing in doubt: no warning.
+    // Nothing in doubt: no warning about the library. (There can be another one: a
+    // program for AArch64, as GNU ld lays it out, has no program header entry to spare
+    // but the one of its build ID, and the rewrite says that it took it.)
     let (code, stderr) = rewrite(&replace_hook_toml(&handler, "target"), "fine");
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(!stderr.contains("WARN"), "{stderr}");
+    assert!(!stderr.contains("the handler library"), "{stderr}");
 
     let misspelt = replace_hook_toml(&handler, "target").replace("my_handler", "my_handlr");
     let (code, stderr) = rewrite(&misspelt, "misspelt");
