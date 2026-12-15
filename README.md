@@ -1058,6 +1058,7 @@ What is known not to work, or has not been run where it would have to run:
 ### Mach-O details
 
 - When the header has no room for the new segment's load command, informational load commands are removed to make room (`LC_UUID`, `LC_SOURCE_VERSION`, `LC_DATA_IN_CODE`, `LC_FUNCTION_STARTS`, in that order, and only as many as needed). Commands the loader needs, such as `LC_BUILD_VERSION` and `LC_LOAD_DYLINKER`, are never removed; if there is still no room the rewrite fails with an error
+- A rewrite for arm64 adds two segments (code and data apart), and so two load commands of 72 bytes; one for x86-64 adds one. The slices for Apple's own processors (arm64e) of the programs that come with macOS 26 have less room than that: 104 to 128 bytes once everything that can be spared is removed, in 19 of the 20 that the CI tries (`ssh` is the one with room). Such a file is refused ("insufficient load command space"); its x86-64 slice, taken out with `lipo -thin x86_64`, can be rewritten. A program you build yourself gets the room with `-Wl,-headerpad_max_install_names`. Seen on the GitHub runner image `macos-26-arm64` in December 2026; in March 2026, on the image of that time, all twenty were rewritten whole
 - ARM64 displaced instructions are properly relocated (ADRP, ADR, LDR literal, B, BL, B.cond, CBZ/CBNZ, TBZ/TBNZ)
 - Universal (fat) binaries: each slice is instrumented independently and re-packaged
 - The output is ad-hoc signed (`codesign -f -s -`) before it is put in place when `codesign` is available; a file that cannot be signed is an error and nothing is written. When rewriting on another system, sign the output on a Mac before use: Apple Silicon does not run unsigned code
@@ -1251,7 +1252,10 @@ Tests run on 5 CI platform/architecture combinations (plus local macOS Intel ver
 | Windows | x86_64 | `windows-latest` |
 
 Hook E2E and corpus tests are arch-portable (x86_64 + AArch64 shellcode).
-macOS CI also instruments a corpus of 20 system binaries (/usr/bin/true through /usr/bin/top).
+macOS CI also rewrites a corpus of 20 system binaries (/usr/bin/true through /usr/bin/top): the
+x86-64 slice of each, and each whole file. On the macOS 26 image only one of the twenty whole
+files can be rewritten (see "Mach-O details"); the others are refused for lack of room in a
+header, which the step counts and does not take for a failure.
 
 The workflow runs on a push to `main`, on a pull request to `main`, and by hand on any
 branch (`gh workflow run ci.yml --ref BRANCH`). A branch that is neither of the first two is

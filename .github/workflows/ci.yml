@@ -341,7 +341,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set +e  # individual binary failures are counted, not fatal
-          PASS=0; FAIL=0; TOTAL=0
+          # The x86-64 slice of each program has to be rewritten. The whole file is tried
+          # as well, with its slice for Apple's own processors: a rewrite for arm64 adds
+          # two segments, and since macOS 26 the header of most of these programs has no
+          # room for two more load commands, whatever is removed from it. That is refused
+          # with a message that says so, and is counted. Any other failure is one.
+          SLICES=0; WHOLE=0; NOROOM=0; FAIL=0; TOTAL=0
           for bin in /usr/bin/true /usr/bin/false /usr/bin/yes /usr/bin/env \
                      /usr/bin/uname /usr/bin/whoami /usr/bin/id /usr/bin/wc \
                      /usr/bin/find /usr/bin/grep /usr/bin/sed /usr/bin/sort \
@@ -350,16 +355,31 @@ jobs:
             [ -f "$bin" ] || continue
             ((TOTAL++)) || true
             name=$(basename "$bin")
-            if ./target/debug/truant "$bin" -o "/tmp/corpus_${name}"; then
-              ((PASS++)) || true
+            log="/tmp/corpus_${name}.log"
+            if lipo "$bin" -thin x86_64 -output "/tmp/thin_${name}" 2>/dev/null; then
+              if ./target/debug/truant "/tmp/thin_${name}" -o "/tmp/corpus_thin_${name}" >"$log" 2>&1; then
+                ((SLICES++)) || true
+              else
+                ((FAIL++)) || true
+                echo "  FAIL: the x86-64 slice of $name"; tail -n 6 "$log"
+              fi
+            else
+              echo "  $name has no x86-64 slice"
+            fi
+            if ./target/debug/truant "$bin" -o "/tmp/corpus_${name}" >"$log" 2>&1; then
+              ((WHOLE++)) || true
+            elif grep -q 'insufficient load command space' "$log"; then
+              ((NOROOM++)) || true
+              echo "  no room in a header of $name: $(grep -o '[0-9]* bytes available in the header, [0-9]* needed' "$log" | head -n 1)"
             else
               ((FAIL++)) || true
-              echo "  FAIL: $name"
+              echo "  FAIL: $name"; tail -n 6 "$log"
             fi
           done
           set -e
-          echo "Corpus: $PASS/$TOTAL passed ($FAIL failed)"
+          echo "Corpus of $TOTAL programs: $SLICES x86-64 slices rewritten; $WHOLE whole files rewritten, $NOROOM refused for lack of room in a header; $FAIL failed"
           test "$FAIL" -eq 0
+          test "$((SLICES + WHOLE))" -gt 0
 
   # ── Windows: live PE verification ────────────────────────────
   windows-tests:
