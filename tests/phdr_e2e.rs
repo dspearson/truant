@@ -237,6 +237,135 @@ fn a_table_that_is_full_is_not_made_longer() {
     }
 }
 
+/// A program that is nothing but its headers and the instructions that end it with
+/// status 0. Its program header table has `entries` entries: one loadable segment that
+/// holds the whole file, and behind it entries of a type that no loader knows.
+fn tiny_program(entries: u16) -> Vec<u8> {
+    const BASE: u64 = 0x40_0000;
+    const ENTRY: usize = 56;
+    // `exit(0)` as a system call.
+    #[cfg(target_arch = "x86_64")]
+    const END: (u16, &[u8]) = (62, &[0x31, 0xff, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05]);
+    #[cfg(target_arch = "aarch64")]
+    const END: (u16, &[u8]) = (
+        183,
+        &[
+            0x00, 0x00, 0x80, 0xd2, 0xa8, 0x0b, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4,
+        ],
+    );
+    let (machine, code) = END;
+    let code_at = 64 + usize::from(entries) * ENTRY;
+    let mut file = vec![0u8; code_at];
+    file.extend_from_slice(code);
+    let len = file.len() as u64;
+    file[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    file[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    file[18..20].copy_from_slice(&machine.to_le_bytes());
+    file[20..24].copy_from_slice(&1u32.to_le_bytes());
+    file[24..32].copy_from_slice(&(BASE + code_at as u64).to_le_bytes());
+    file[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    file[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    file[54..56].copy_from_slice(&(ENTRY as u16).to_le_bytes());
+    file[56..58].copy_from_slice(&entries.to_le_bytes());
+    file[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    let load = &mut file[64..64 + ENTRY];
+    load[..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    load[4..8].copy_from_slice(&5u32.to_le_bytes()); // read, execute
+    load[16..24].copy_from_slice(&BASE.to_le_bytes());
+    load[24..32].copy_from_slice(&BASE.to_le_bytes());
+    load[32..40].copy_from_slice(&len.to_le_bytes());
+    load[40..48].copy_from_slice(&len.to_le_bytes());
+    load[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+    for i in 1..usize::from(entries) {
+        let at = 64 + i * ENTRY;
+        file[at..at + 4].copy_from_slice(&0x6fff_0001u32.to_le_bytes());
+    }
+    file
+}
+
+/// Linux does not start a program whose program header table is longer than 64 KiB (1170
+/// entries), and up to version 6.16 the table has to fit into one page: 73 entries where
+/// pages have 4 KiB. A table of 73 entries without a spare one was given a 74th, the
+/// rewrite said that it had gone well, and on such a kernel the file could not be started
+/// ("Exec format error").
+///
+/// First what the kernel here does, with programs made by hand, so that the limits rest
+/// on more than a reading of its source. Then the rewrite: a table grows up to a limit
+/// and not over it, and a table that is over it already (that of no program such a
+/// kernel starts: a library can have one) grows as it did.
+#[test]
+fn a_table_does_not_grow_out_of_what_linux_starts() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    // Whether a program with a table of `entries` entries starts.
+    let starts = |entries: u16| {
+        let path = dir.path().join(format!("tiny-{entries}"));
+        std::fs::write(&path, tiny_program(entries)).unwrap();
+        make_executable(&path);
+        // A file that was only just written can be "busy" for a moment (another test
+        // thread between `fork` and `exec` holds the descriptor it was written through).
+        for _ in 0..200 {
+            match std::process::Command::new(&path).status() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                // A caller that goes through `execvp` hands a file that the kernel
+                // refuses to the shell, which makes nothing of it either.
+                Err(e) => {
+                    assert_eq!(e.raw_os_error(), Some(libc::ENOEXEC), "{entries}: {e}");
+                    return false;
+                }
+                Ok(status) => return status.success(),
+            }
+        }
+        panic!("{} stayed busy", path.display());
+    };
+    for entries in [1, 2, 72, 73] {
+        assert!(starts(entries), "{entries} entries: not started");
+    }
+    assert!(!starts(1171), "a table of more than 64 KiB was started");
+    // What lies between depends on the kernel and on the size of its pages.
+    eprintln!(
+        "Linux {:?}, pages of {} bytes: a table of 74 entries {}, one of 1170 {}",
+        kernel_version(),
+        // SAFETY: `sysconf` reads a number.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) },
+        if starts(74) { "starts" } else { "is refused" },
+        if starts(1170) { "starts" } else { "is refused" },
+    );
+
+    let flags = ["-static", CODE_WITH_THE_HEADERS];
+    let built = compile_bin_flags(dir.path(), "src", PROGRAM, &flags);
+    let plain = notes_to_unknown(&std::fs::read(&built).unwrap());
+    let rewrite = |count: u16| {
+        let input = dir.path().join(format!("table-{count}"));
+        std::fs::write(&input, with_a_table_of(&plain, count)).unwrap();
+        let output = dir.path().join(format!("table-{count}.cov"));
+        let result = truant::rewrite(&coverage_config(&input, &output));
+        (result.map(|_| std::fs::read(&output).unwrap()), output)
+    };
+    for (count, limit) in [(73, "a page of 4096 bytes"), (1170, "65536 bytes")] {
+        let (grown, _) = rewrite(count - 1);
+        let grown = grown.unwrap_or_else(|e| panic!("{} entries and one more: {e:#}", count - 1));
+        assert_eq!(phnum(&grown), count);
+        let (refused, output) = rewrite(count);
+        let err = refused.expect_err("one entry more is over the limit");
+        assert!(
+            format!("{err:#}").contains(&format!("longer than {limit}")),
+            "{count} entries: {err:#}"
+        );
+        assert!(
+            !output.exists(),
+            "{count} entries: a refused rewrite left an output"
+        );
+        let (grown, _) = rewrite(count + 1);
+        let grown = grown.unwrap_or_else(|e| panic!("{} entries and one more: {e:#}", count + 1));
+        assert_eq!(phnum(&grown), count + 2);
+    }
+}
+
 /// The program headers of an ELF file.
 fn program_headers(image: &[u8]) -> Vec<goblin::elf::ProgramHeader> {
     goblin::elf::Elf::parse(image)

@@ -980,7 +980,7 @@ pub fn patch(
                 file_end,
                 segment_size,
             )?;
-            let new_phnum = one_more_entry(ctx.e_phnum)?;
+            let new_phnum = one_more_entry(ctx.e_phnum, ctx.phdr_entry_size)?;
             // e_phnum is at offset 56 of the ELF64 header.
             data[56..58].copy_from_slice(&new_phnum.to_le_bytes());
             // PT_PHDR describes the table, which just grew by one entry.
@@ -1282,7 +1282,7 @@ fn room_behind_the_table(ctx: &ElfContext, file_len: u64) -> bool {
         .e_phoff
         .saturating_add(u64::from(ctx.e_phnum) * ctx.phdr_entry_size);
     let new_end = table_end.saturating_add(ctx.phdr_entry_size);
-    one_more_entry(ctx.e_phnum).is_ok()
+    one_more_entry(ctx.e_phnum, ctx.phdr_entry_size).is_ok()
         && !ctx.occupied_file_ranges.is_empty()
         && new_end <= file_len
         && ctx
@@ -1294,18 +1294,43 @@ fn room_behind_the_table(ctx: &ElfContext, file_len: u64) -> bool {
             .any(|&(start, end)| start < new_end && table_end < end)
 }
 
-/// The number of entries of a table that has one more than `count`. The header of the
-/// file has sixteen bits for it, and 0xffff is no number of entries there (`PN_XNUM`: the
-/// number is to be read elsewhere, which Linux does not do for a program). A table of
-/// 0xfffe entries cannot grow.
-fn one_more_entry(count: u16) -> Result<u16> {
-    match count.checked_add(1) {
-        Some(more) if more != u16::MAX => Ok(more),
+/// The number of entries of a table that has one more than `count`, each of `entry_size`
+/// bytes. The header of the file has sixteen bits for it, and 0xffff is no number of
+/// entries there (`PN_XNUM`: the number is to be read elsewhere, which Linux does not do
+/// for a program). A table of 0xfffe entries cannot grow.
+///
+/// Nor can one grow out of what Linux starts (`load_elf_phdrs` in `fs/binfmt_elf.c`; the
+/// file "cannot be executed", `ENOEXEC`). No version starts a program, or goes by the
+/// interpreter of one, whose table is longer than 64 KiB: 1170 entries of 56 bytes. And
+/// up to Linux 6.16 the table has to fit into one page: 73 entries where pages have
+/// 4 KiB, the smallest there are. A table that is longer than that already is the table
+/// of no program that such a kernel starts (a library can have one: the dynamic loaders
+/// set no such limit), and grows as before.
+fn one_more_entry(count: u16, entry_size: u64) -> Result<u16> {
+    // (the longest table in bytes, and who does not start a program with a longer one)
+    const LIMITS: [(u64, &str); 2] = [
+        (4096, "a page of 4096 bytes, and Linux up to 6.16"),
+        (65536, "65536 bytes, and Linux"),
+    ];
+    let more = match count.checked_add(1) {
+        Some(more) if more != u16::MAX => more,
         _ => bail!(
             "the program header table has {count} entries, none of which is spare, and \
              cannot take one more"
         ),
+    };
+    let length = |entries: u16| u64::from(entries).saturating_mul(entry_size);
+    if let Some((_, who)) = LIMITS
+        .iter()
+        .find(|&&(limit, _)| length(count) <= limit && length(more) > limit)
+    {
+        bail!(
+            "the program header table has {count} entries, none of which is spare, and \
+             cannot take one more: with {more} it would be longer than {who} does not \
+             start a program whose table is"
+        );
     }
+    Ok(more)
 }
 
 /// Where the program header entry of the new segment of this file comes from, in words
@@ -1420,7 +1445,7 @@ fn relocate_phdr_table(
     segment_file_offset: u64,
     segment_size: u64,
 ) -> Result<()> {
-    let new_count = one_more_entry(ctx.e_phnum)?;
+    let new_count = one_more_entry(ctx.e_phnum, ctx.phdr_entry_size)?;
     let count = ctx.e_phnum as usize;
     let entry = ctx.phdr_entry_size as usize;
     let old_start = ctx.e_phoff as usize;

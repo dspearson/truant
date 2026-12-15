@@ -476,7 +476,11 @@ Things to know:
   29 have their table moved. The 605 are what lld links (Chromium, Firefox, the tools of LLVM,
   the runtime of .NET, Electron applications): lld begins every segment on a new page of
   memory and at the next byte of the file, so no two of them lie at one distance from their
-  file offsets. A table of 0xfffe entries cannot take another, and such a file is refused.
+  file offsets. A table does not grow out of what Linux starts: one of 73 entries cannot take
+  another (up to Linux 6.16 the table of a program has to fit into a page of 4 KiB), nor can
+  one of 1170 (no version starts a program whose table is longer than 64 KiB), nor one of
+  0xfffe, the most the header of a file can count. Such a file is refused. A table that is
+  over one of the first two limits already is the table of a library, and grows.
 - The output file gets the permissions that the umask of the user leaves, like the output of
   a linker (755 under the usual umask, 700 under `umask 077`). When the output replaces a
   file, it keeps who may read and write that file, and whoever may read it may run it. Nothing
