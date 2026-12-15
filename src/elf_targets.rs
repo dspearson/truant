@@ -577,9 +577,10 @@ fn clip(range: (u64, u64), text: (u64, u64)) -> Option<(u64, u64)> {
 /// that the text is in, unless the program was linked with C code by the system linker,
 /// which puts its own code in front. Each of these is tried, and the first with which
 /// the functions fit the text is taken: they lie in it in order and at multiples of
-/// sixteen ([`crate::go_functions::functions`]), and what stands in front of nearly every
-/// one of them is the padding that the Go linker puts between two functions. (A start
-/// that is wrong by a multiple of the alignment would pass without that.)
+/// sixteen ([`crate::go_functions::functions`]), and what stands in front of most of
+/// them is the padding that the Go linker puts between two functions
+/// ([`go_padding_fits`]). (A start that is wrong by a multiple of the alignment would pass
+/// without that.)
 fn go_functions(elf: &Elf, data: &[u8], image: &ElfImage, text: (u64, u64)) -> Vec<(u64, u64)> {
     use crate::go_functions::{Entries, TEXT_IN_MODULE_DATA, entries, functions};
     let Some(section) = elf.section_headers.iter().find(|sh| {
@@ -647,12 +648,8 @@ fn go_functions(elf: &Elf, data: &[u8], image: &ElfImage, text: (u64, u64)) -> V
     let from_module_data = relocated_to_table
         .chain(holds_table)
         .filter_map(|module_data| pointer_at(module_data.checked_add(TEXT_IN_MODULE_DATA)?));
-    // The byte that the Go linker fills the room between two functions with: `int3` for
-    // x86-64, zeros elsewhere.
-    let padding = match elf.header.e_machine {
-        goblin::elf::header::EM_X86_64 => 0xCC,
-        _ => 0,
-    };
+    let machine = elf.header.e_machine;
+    let padding = go_padding_byte(machine);
     let behind_padding = |functions: &Vec<(u64, u64)>| {
         let padded = functions
             .iter()
@@ -663,8 +660,7 @@ fn go_functions(elf: &Elf, data: &[u8], image: &ElfImage, text: (u64, u64)) -> V
                     .is_some_and(|bytes| bytes.first() == Some(&padding))
             })
             .count();
-        // (One function in 32 ends where the next begins.)
-        padded * 5 >= functions.len().saturating_sub(1) * 4
+        go_padding_fits(padded, functions.len().saturating_sub(1), machine)
     };
     stored
         .into_iter()
@@ -674,6 +670,34 @@ fn go_functions(elf: &Elf, data: &[u8], image: &ElfImage, text: (u64, u64)) -> V
         .filter_map(|text_start| functions(&read, text_start, text))
         .find(behind_padding)
         .unwrap_or_default()
+}
+
+/// The byte that the Go linker fills the room between two functions with: `int3` in a
+/// program for x86-64, zeros elsewhere.
+fn go_padding_byte(machine: u16) -> u8 {
+    match machine {
+        goblin::elf::header::EM_X86_64 => 0xCC,
+        _ => 0,
+    }
+}
+
+/// Whether the Go functions of a program for `machine` are where they are said to be, by
+/// the padding in front of them: `padded` of the `followers` (every function but the
+/// first) have the padding byte in front.
+///
+/// A function has no padding in front where the one before it ends at the alignment. In
+/// a program for x86-64 that is one function in 32 (instructions of any length, functions
+/// at multiples of 32): four in five must have it. In a program for AArch64 it is one in
+/// four (instructions of four bytes, functions at multiples of 16; 1,371 of 1,781 were
+/// counted in one program): one in two must have it, and four in five would turn every
+/// such program away. A start of the text that is wrong puts hardly any function behind
+/// padding, on either.
+fn go_padding_fits(padded: usize, followers: usize, machine: u16) -> bool {
+    let (share, of) = match machine {
+        goblin::elf::header::EM_X86_64 => (4, 5),
+        _ => (1, 2),
+    };
+    padded.saturating_mul(of) >= followers.saturating_mul(share)
 }
 
 /// The ranges of `text` that the file names as functions, from its function symbols, from
@@ -1185,6 +1209,29 @@ mod tests {
         fn slice_from(&self, va: u64) -> Option<&[u8]> {
             self.bytes.get(va.checked_sub(self.base)? as usize..)
         }
+    }
+
+    /// The share of Go functions that stand behind padding is not the same on the two
+    /// architectures, and the numbers of real programs pass on each.
+    #[test]
+    fn the_padding_between_go_functions_is_judged_by_the_architecture() {
+        use goblin::elf::header::{EM_AARCH64, EM_X86_64};
+        // Counted in one program built by Go 1.27 for each (1,782 and 1,821 functions).
+        assert!(go_padding_fits(1371, 1781, EM_AARCH64), "77% on AArch64");
+        assert!(go_padding_fits(1811, 1820, EM_X86_64), "99.5% on x86-64");
+        // Three in four is what AArch64 has, and far too few for x86-64.
+        assert!(go_padding_fits(3, 4, EM_AARCH64));
+        assert!(!go_padding_fits(3, 4, EM_X86_64));
+        // A wrong start of the text: hardly any function is behind padding.
+        assert!(!go_padding_fits(89, 1781, EM_AARCH64), "5%");
+        assert!(!go_padding_fits(854, 1820, EM_X86_64), "47%");
+        // The limits themselves.
+        assert!(go_padding_fits(1, 2, EM_AARCH64) && !go_padding_fits(49, 100, EM_AARCH64));
+        assert!(go_padding_fits(4, 5, EM_X86_64) && !go_padding_fits(79, 100, EM_X86_64));
+        assert_eq!(
+            (go_padding_byte(EM_X86_64), go_padding_byte(EM_AARCH64)),
+            (0xCC, 0)
+        );
     }
 
     #[test]

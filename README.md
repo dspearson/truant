@@ -808,7 +808,9 @@ one). Since Go 1.18 the table holds distances from the start of the Go text. Whe
 the table itself says up to Go 1.25; later the module data of the runtime says it, which is
 found through the address of the table (in the data of the file, or in its relocations when the
 file is position independent). A start is believed when the functions lie in the text in order,
-at multiples of sixteen, and behind the padding that the Go linker puts between two functions.
+at multiples of sixteen, and most of them behind the padding that the Go linker puts between two
+functions: four in five in a program for x86-64, where one function in 32 ends exactly where the
+next begins, and one in two in a program for AArch64, where one in four does.
 Without the table, one jump of the runtime whose targets are not known made every patch of a
 stripped program a patch of a single instruction: `gh` has 665,457 instrumented blocks with it
 and had 537,533, `fzf` 104,304 and 82,540. The table is read from ELF files only; a stripped Go

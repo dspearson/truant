@@ -335,6 +335,65 @@ fn a_stripped_go_program_names_its_functions() {
     }
 }
 
+/// The function table is read the same way on whatever machine the rewrite runs, and the
+/// Go toolchain builds for another machine without further tools: so the tables of both
+/// architectures are read here, on either. What stands between two Go functions is not
+/// the same on the two (`int3` and zeros), and neither is how often there is anything:
+/// one function in 32 ends where the next begins in a program for x86-64, one in four in
+/// a program for AArch64. Judged by the first number, no Go program for AArch64 named its
+/// functions, and nothing said so before the tests ran on such a machine.
+#[test]
+fn a_stripped_go_program_for_either_architecture_names_its_functions() {
+    use truant::elf_targets::{between_functions, named_function_ranges};
+    if !require_go() {
+        return;
+    }
+    const STRIP: &str = "-ldflags=-s -w";
+    let modes: [(&str, &[&str]); 2] = [("fixed", &[]), ("pie", &["-buildmode=pie"])];
+    for arch in ["amd64", "arm64"] {
+        for (mode, flags) in modes {
+            let name = format!("{arch} {mode}");
+            let dir = test_dir();
+            let build = |suffix: &str, flags: &[&str]| {
+                let path = compile_go(
+                    dir.path(),
+                    suffix,
+                    RUNTIME_SRC,
+                    Some(("linux", arch)),
+                    flags,
+                );
+                std::fs::read(path).unwrap()
+            };
+            let stripped = build("stripped", &[flags, &[STRIP]].concat());
+            let with_symbols = build("symbols", flags);
+            let (text, _) = text_of(&stripped);
+            assert_eq!(text, text_of(&with_symbols).0, "{name}: the two texts");
+            let wanted = go_function_symbols(&with_symbols, text);
+            assert!(wanted.len() > 1000, "{name}: {} symbols", wanted.len());
+
+            // As the linker wrote it, and with the places of its relocated pointers empty.
+            let emptied = without_values_in_place(&stripped);
+            for (how, image) in [("as it is", &stripped), ("emptied", &emptied)] {
+                let named = named_function_ranges(image, text.0, text.1);
+                let starts: std::collections::BTreeSet<u64> =
+                    named.iter().map(|range| range.0).collect();
+                let missing: Vec<u64> = wanted.difference(&starts).copied().collect();
+                assert!(
+                    missing.is_empty(),
+                    "{name}, {how}: {} of {} Go functions are not named, the first at {:#x}",
+                    missing.len(),
+                    wanted.len(),
+                    missing[0]
+                );
+                assert!(
+                    between_functions(named, text.0, text.1).is_some(),
+                    "{name}, {how}: less than half of the text is named"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_go_program_recovers_from_a_nil_pointer_as_before() {
     if !require_go() {
