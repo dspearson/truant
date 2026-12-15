@@ -273,3 +273,380 @@ fn of_two_init_entries_the_one_the_loader_takes_counts() {
     assert!(edges > 0, "the init code found the map");
     assert_eq!(stderr, "I", "and the function the loader ran still runs");
 }
+
+/// The loader of this system's programs, for a `.interp` section.
+#[cfg(target_arch = "x86_64")]
+const LOADER: &str = "/lib64/ld-linux-x86-64.so.2";
+#[cfg(target_arch = "aarch64")]
+const LOADER: &str = "/lib/ld-linux-aarch64.so.1";
+
+/// A program that loads the library it is given and does nothing else.
+const LOADS: &str = r#"
+#include <dlfcn.h>
+int main(int argc, char **argv)
+{
+    (void)argc;
+    return dlopen(argv[1], RTLD_NOW) ? 0 : 2;
+}
+"#;
+
+/// A library that offers no function, only a number to look at: it does its work when it
+/// is loaded, and needs the C library for it.
+const KEEPS_TO_ITSELF: &str = r#"
+#include <unistd.h>
+static int work(int x)
+{
+    int s = 0;
+    for (int i = 0; i < x; i++) {
+        if (i % 3 == 0)
+            s += i;
+        else
+            s -= 1;
+    }
+    return s;
+}
+int result;
+__attribute__((visibility("hidden"))) void entry(void) {}
+__attribute__((constructor)) static void at_load(void)
+{
+    result = work((int)(getpid() & 7) + 3);
+}
+"#;
+
+/// `source` as a shared library `name`, linked with `flags`.
+fn library_with(dir: &Path, name: &str, source: &str, flags: &[&str]) -> std::path::PathBuf {
+    let c = dir.join(format!("{name}.c"));
+    std::fs::write(&c, source).unwrap();
+    let library = dir.join(format!("{name}.so"));
+    let status = Command::new("gcc")
+        .args(["-O1", "-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(&c)
+        .args(flags)
+        .status()
+        .expect("gcc");
+    assert!(status.success(), "{name}: not built");
+    library
+}
+
+/// The value of the last entry with `tag` in the dynamic section of `image`.
+fn dynamic_entry(image: &[u8], tag: u64) -> Option<u64> {
+    let elf = goblin::elf::Elf::parse(image).unwrap();
+    let dynamic = elf.dynamic.as_ref()?;
+    dynamic
+        .dyns
+        .iter()
+        .rfind(|entry| entry.d_tag == tag)
+        .map(|entry| entry.d_val)
+}
+
+/// A library is not known by having no entry point. Older versions of GNU ld gave every
+/// library the start of its code for one, and a plug-in has no name to be loaded by
+/// either; a library that can also be run, as the C library can, names a loader and has
+/// an entry point that means something. All of these were taken for programs: the init
+/// code was hooked to the entry point, which nothing calls in a library that a loader
+/// brings into a program, so it never ran.
+#[test]
+fn a_library_with_an_entry_point_is_rewritten_as_a_library() {
+    use goblin::elf::dynamic::{DT_INIT, DT_NEEDED, DT_SONAME};
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let host = compile_bin_flags(dir.path(), "host", HOST, &["-ldl"]);
+    let loads = compile_bin_flags(dir.path(), "loads", LOADS, &["-ldl"]);
+    // A function of the C library is called, so that the library needs it whatever the
+    // linker makes of a library that is named and not used.
+    let plugin =
+        format!("{LIBRARY}\n#include <unistd.h>\nint whose(void) {{ return (int)getpid(); }}\n");
+    let runnable = format!(
+        "{plugin}\nconst char loader[] __attribute__((section(\".interp\"))) = \"{LOADER}\";\n"
+    );
+    /// A library with an entry point, and what else it says about itself: whether it
+    /// names a loader, has a name to be loaded by, needs a library, and offers a function
+    /// (which `host` calls; `loads` only loads).
+    struct Shape<'a> {
+        name: &'a str,
+        source: &'a str,
+        flags: &'a [&'a str],
+        loader: bool,
+        soname: bool,
+        needed: bool,
+        offers: bool,
+    }
+    let shapes = [
+        // A plug-in as an older GNU ld linked it.
+        Shape {
+            name: "plugin",
+            source: &plugin,
+            flags: &["-Wl,-e,work"],
+            loader: false,
+            soname: false,
+            needed: true,
+            offers: true,
+        },
+        // The same, and it needs nothing.
+        Shape {
+            name: "alone",
+            source: LIBRARY,
+            flags: &["-Wl,-e,work", "-nostdlib"],
+            loader: false,
+            soname: false,
+            needed: false,
+            offers: true,
+        },
+        // A library that can be run as well, as the C library can.
+        Shape {
+            name: "runnable",
+            source: &runnable,
+            flags: &["-Wl,-e,work", "-Wl,-soname,librunnable.so"],
+            loader: true,
+            soname: true,
+            needed: true,
+            offers: true,
+        },
+        // A plug-in that offers nothing and does its work when it is loaded: that it
+        // needs a library is what tells it from a static program.
+        Shape {
+            name: "keeps-to-itself",
+            source: KEEPS_TO_ITSELF,
+            flags: &["-Wl,-e,entry"],
+            loader: false,
+            soname: false,
+            needed: true,
+            offers: false,
+        },
+    ];
+    for shape in shapes {
+        let Shape {
+            name,
+            source,
+            flags,
+            loader,
+            soname,
+            needed,
+            offers,
+        } = shape;
+        let host = if offers { &host } else { &loads };
+        let library = library_with(dir.path(), name, source, flags);
+        let before = std::fs::read(&library).unwrap();
+        let entry = goblin::elf::Elf::parse(&before).unwrap().header.e_entry;
+        // The file has the shape that this is about.
+        assert_ne!(entry, 0, "{name}: no entry point");
+        let names_a_loader = goblin::elf::Elf::parse(&before)
+            .unwrap()
+            .program_headers
+            .iter()
+            .any(|ph| ph.p_type == goblin::elf::program_header::PT_INTERP);
+        assert_eq!(names_a_loader, loader, "{name}: PT_INTERP");
+        assert_eq!(
+            dynamic_entry(&before, DT_SONAME).is_some(),
+            soname,
+            "{name}: DT_SONAME"
+        );
+        assert_eq!(
+            dynamic_entry(&before, DT_NEEDED).is_some(),
+            needed,
+            "{name}: DT_NEEDED"
+        );
+        let offered = goblin::elf::Elf::parse(&before)
+            .unwrap()
+            .dynsyms
+            .iter()
+            .any(|sym| sym.is_function() && sym.st_shndx != 0);
+        assert_eq!(
+            offered, offers,
+            "{name}: a function in the dynamic symbol table"
+        );
+        assert_eq!(
+            edges_and_stderr(host, &library),
+            (0, String::new()),
+            "{name}: it loads"
+        );
+
+        let rewritten = dir.path().join(format!("{name}.rewritten.so"));
+        rewrite_coverage(&library, &rewritten);
+        let after = std::fs::read(&rewritten).unwrap();
+        assert_eq!(
+            goblin::elf::Elf::parse(&after).unwrap().header.e_entry,
+            entry,
+            "{name}: the entry point was changed, which nothing calls in a library"
+        );
+        let init = dynamic_entry(&after, DT_INIT);
+        assert!(
+            init.is_some() && init != dynamic_entry(&before, DT_INIT),
+            "{name}: the init code is not what the loader runs (DT_INIT {init:x?})"
+        );
+        let (edges, stderr) = edges_and_stderr(host, &rewritten);
+        assert!(edges > 0, "{name}: nothing recorded. stderr: {stderr}");
+
+        // What is refused for a library is refused for this one.
+        let mut persistent = coverage_config(&library, &dir.path().join("persistent.so"));
+        persistent.persistent_addr = Some(entry);
+        let err = truant::rewrite(&persistent).expect_err("a library has no persistent loop");
+        assert!(
+            err.to_string().contains("a shared library"),
+            "{name}: {err:#}"
+        );
+        let mut sanitised = coverage_config(&library, &dir.path().join("sanitised.so"));
+        sanitised.heap_san = true;
+        let err = truant::rewrite(&sanitised).expect_err("a library has no allocator of its own");
+        assert!(
+            err.to_string().contains("shared library"),
+            "{name}: {err:#}"
+        );
+        #[cfg(feature = "coverage")]
+        {
+            let mut validated = coverage_config(&library, &dir.path().join("validated.so"));
+            validated.validate = true;
+            let err = truant::validate(&validated).expect_err("a library is not run");
+            assert!(
+                format!("{err:#}").contains("is a shared library"),
+                "{name}: {err:#}"
+            );
+        }
+    }
+}
+
+/// A function that a file only imports is not one that it offers to others, and neither
+/// is a variable. The library that keeps to itself imports a function and defines a
+/// variable. With the entries that say what it needs made unreadable, it is a file that
+/// names no loader, needs nothing and offers no function, and whose entry point lies in
+/// its code: what a static program looks like that its linker did not mark as one.
+#[test]
+fn a_function_that_is_only_imported_is_not_offered() {
+    use goblin::elf::dynamic::DT_NEEDED;
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let library = library_with(dir.path(), "keeps", KEEPS_TO_ITSELF, &["-Wl,-e,entry"]);
+    let mut image = std::fs::read(&library).unwrap();
+    let is_library = |image: &[u8]| {
+        truant::elf::ElfContext::parse(image)
+            .expect("an ELF file")
+            .is_shared_object
+    };
+    {
+        let elf = goblin::elf::Elf::parse(&image).unwrap();
+        let imported = |sym: &goblin::elf::Sym| sym.is_function() && sym.st_shndx == 0;
+        assert!(elf.dynsyms.iter().any(|sym| imported(&sym)));
+        assert!(
+            elf.dynsyms
+                .iter()
+                .all(|sym| !sym.is_function() || imported(&sym))
+        );
+        let defined = |sym: &goblin::elf::Sym| {
+            sym.st_shndx != 0 && elf.dynstrtab.get_at(sym.st_name) == Some("result")
+        };
+        assert!(
+            elf.dynsyms.iter().any(|sym| defined(&sym)),
+            "the variable is not in the dynamic symbol table"
+        );
+    }
+    assert!(is_library(&image), "it needs a library");
+
+    let dynamic = goblin::elf::Elf::parse(&image)
+        .unwrap()
+        .program_headers
+        .iter()
+        .find(|ph| ph.p_type == goblin::elf::program_header::PT_DYNAMIC)
+        .expect("PT_DYNAMIC")
+        .file_range();
+    // A tag that no loader knows, in the range that is left to systems.
+    const UNKNOWN: u64 = 0x6000_0f00;
+    for at in dynamic.step_by(16) {
+        match u64::from_le_bytes(image[at..at + 8].try_into().unwrap()) {
+            0 => break,
+            DT_NEEDED => image[at..at + 8].copy_from_slice(&UNKNOWN.to_le_bytes()),
+            _ => {}
+        }
+    }
+    assert_eq!(dynamic_entry(&image, DT_NEEDED), None);
+    assert!(
+        !is_library(&image),
+        "what it imports was taken for what it offers"
+    );
+}
+
+const PROGRAM: &str = r#"
+#include <stdio.h>
+int main(int argc, char **argv)
+{
+    (void)argv;
+    for (int i = 0; i < 5; i++)
+        if (i % 2 == argc % 2)
+            puts("tick");
+    return 7;
+}
+"#;
+
+/// The other side: a static PIE is a program, and stays one when its linker left out what
+/// linkers of today say about a program (`DF_1_PIE`, and the `DT_DEBUG` entry). It names
+/// no loader, needs nothing and offers nothing, and its entry point lies in its code.
+#[test]
+fn a_static_pie_without_the_marks_of_a_program_is_still_one() {
+    use goblin::elf::dynamic::{DF_1_PIE, DT_DEBUG, DT_FLAGS_1};
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let marked = compile_bin_flags(dir.path(), "marked", PROGRAM, &["-O1", "-static-pie"]);
+    let mut image = std::fs::read(&marked).unwrap();
+    assert!(
+        dynamic_entry(&image, DT_FLAGS_1).is_some_and(|flags| flags & DF_1_PIE != 0),
+        "the linker here marks a static PIE"
+    );
+    let dynamic = goblin::elf::Elf::parse(&image)
+        .unwrap()
+        .program_headers
+        .iter()
+        .find(|ph| ph.p_type == goblin::elf::program_header::PT_DYNAMIC)
+        .expect("PT_DYNAMIC")
+        .file_range();
+    // A tag that no loader knows, in the range that is left to systems.
+    const UNKNOWN: u64 = 0x6000_0f00;
+    for at in dynamic.step_by(16) {
+        let tag = u64::from_le_bytes(image[at..at + 8].try_into().unwrap());
+        let value = u64::from_le_bytes(image[at + 8..at + 16].try_into().unwrap());
+        if tag == DT_FLAGS_1 {
+            image[at + 8..at + 16].copy_from_slice(&(value & !DF_1_PIE).to_le_bytes());
+        } else if tag == DT_DEBUG {
+            image[at..at + 8].copy_from_slice(&UNKNOWN.to_le_bytes());
+        } else if tag == 0 {
+            break;
+        }
+    }
+    assert!(dynamic_entry(&image, DT_FLAGS_1).is_none_or(|flags| flags & DF_1_PIE == 0));
+    assert_eq!(dynamic_entry(&image, DT_DEBUG), None);
+    let plain = dir.path().join("plain");
+    std::fs::write(&plain, &image).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_same_behaviour(&marked, &plain, &[]);
+
+    for (name, program) in [("marked", &marked), ("plain", &plain)] {
+        let rewritten = dir.path().join(format!("{name}.rewritten"));
+        rewrite_coverage(program, &rewritten);
+        let entry = |path: &Path| {
+            goblin::elf::Elf::parse(&std::fs::read(path).unwrap())
+                .unwrap()
+                .header
+                .e_entry
+        };
+        assert_ne!(
+            entry(&rewritten),
+            entry(program),
+            "{name}: the init code of a program starts at its entry point"
+        );
+        assert_same_behaviour(program, &rewritten, &[]);
+        let shm = Shm::new();
+        let mut cmd = Command::new(&rewritten);
+        cmd.env_clear().env("__AFL_SHM_ID", shm.id().to_string());
+        let out = run_command_with_limit(cmd, Duration::from_secs(10));
+        assert_eq!(out.code, Some(7), "{name}: {}", out.describe());
+        assert!(shm.edges() > 0, "{name}: nothing recorded");
+    }
+}

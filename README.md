@@ -326,6 +326,18 @@ How persistent mode behaves:
   too), or let afl-fuzz start an unrewritten program without a forkserver
   (`AFL_NO_FORKSRV=1 AFL_SKIP_BIN_CHECK=1`; it looks for its marker in the program, not in the
   library). Both ways were run with afl-fuzz on an ELF program and its library.
+- What an ELF file of the type that programs and libraries share (`ET_DYN`) is, is read from
+  what the file says about itself and not from its entry point, which older versions of GNU ld
+  gave to every library. A file that its linker marked as a program (`DF_1_PIE`) is one.
+  Otherwise a file with a name to be loaded by (`DT_SONAME`) is a library, also one that names
+  a loader so that it can be run as well, like the C library; a file that names a loader is a
+  program; a file that needs a library is a library; and of what is left, a file whose entry
+  point lies in its code is a static program if it has the `DT_DEBUG` entry that linkers give
+  to programs or offers no function to others, and a library if not. A library runs its init
+  code as `DT_INIT`, a program at its entry point: taken for the other, a file is rewritten
+  without a word and records nothing. (Libraries with an entry point were taken for programs:
+  the C library, rewritten, reported nothing for the programs that used it. `ls` run with a
+  rewritten `libc.so.6` reports 1,370 edges now.)
 - A library attaches the coverage map each time it is loaded. An ELF library maps it inside its
   own image: 64 KiB at the end of its new segment are kept free for the map (the file is that
   much bigger), so the loader takes the map away with the library when it is unloaded, and a
@@ -1078,7 +1090,7 @@ What is known not to work, or has not been run where it would have to run:
 - Dynamically-linked non-PIE
 - Statically-linked (glibc)
 - Statically-linked (musl)
-- Shared objects (.so)
+- Shared objects (.so), also ones with an entry point (as older versions of GNU ld gave every library) and ones that can be run as well
 
 ### Mach-O details
 
@@ -1193,7 +1205,7 @@ behind a pipe from being started.
 | `feature_parity` | Code generator parity across x86_64/AArch64, ELF/Mach-O |
 | `hook_e2e`, `hook_unit` | Live hook verification (pre/post/replace/return/conditional/toggle/chained/library), modes, symbol resolution |
 | `corpus_e2e` | 24 binary shapes x 7 hook types (~170 combos), multiple optimisation levels, rewrites of system binaries |
-| `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, hooks combined with coverage and persistent mode |
+| `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, hooks combined with coverage and persistent mode, a choice of blocks of which a hook leaves none |
 | `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, and what is said about code that is not instrumented |
 | `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output with the permissions the umask leaves, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry or their only spare entry in front of the loadable segments, with a full program header table (full for the header's count, for the 64 KiB that Linux starts and for the page that Linux up to 6.16 starts, with programs made by hand to show what the kernel here does), with a table that ends its segment, or without a spare dynamic entry, a program and a library that look up their own build ID (with several note entries, and with the one that most libraries have: two segments share an entry then, and the table says what it did), rewriting an already rewritten binary, command-line behaviour |
 | `appended_data_e2e` | A program that reads data appended to its own file (from the end of the file and behind its image) finds it after the rewrite: ELF natively, PE under Wine |
@@ -1210,7 +1222,7 @@ behind a pipe from being started.
 | `constants_in_code_e2e` | A function that reads a constant out of one of its own instructions, as the builtins of V8 do, and one with a constant behind its `ret`: the same results after the rewrite, natively and as a Windows program under Wine; a hook over such a constant is refused |
 | `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused; the same program published as a single file with the runtime linked into it, and compiled ahead of time (when the packs for that are in the package cache), gives the same output after the rewrite; a small C program that knows a fault by its address, as those runtimes do, still finds it |
 | `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |
-| `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads |
+| `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads; libraries with an entry point (a plug-in as older versions of GNU ld linked it, one that needs nothing, one that offers no function, one that can also be run) are rewritten as libraries, and a static PIE without the marks of a program as a program |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |
 | `validate_e2e` | `--validate`: the time limit, the shared-memory segment being removed after a normal exit, a crash and a timeout, and a program with a handler from a library |
 | `strip_e2e` | Rewritten programs and shared libraries after `strip` and `objcopy`: they run, and report the coverage they reported before |

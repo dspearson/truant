@@ -132,9 +132,11 @@ pub struct ElfContext {
     pub func_symbols: Vec<u64>,
     /// Highest VA + memsz across all PT_LOAD segments
     pub highest_va_end: u64,
-    /// Whether this is a shared object (.so / PIE)
+    /// Whether this is a shared library: an object that a loader brings into a program
+    /// (a position-independent program is none). See [`DynSigns::is_library`].
     pub is_shared_object: bool,
-    /// Whether the binary is dynamically linked (has PT_INTERP)
+    /// Whether this is a dynamically linked program (one that names its loader in a
+    /// `PT_INTERP`).
     pub is_dynamic: bool,
     /// `DT_INIT` of a shared object (virtual address of its init function): the entry a
     /// loader goes by, which is the last one in front of the first `DT_NULL`.
@@ -261,37 +263,34 @@ impl ElfContext {
             .max()
             .unwrap_or(0);
 
-        // PIE executables have e_type=ET_DYN but also have PT_INTERP.
-        // True shared libraries (.so) have ET_DYN but no PT_INTERP.
-        // Static-PIE executables also have ET_DYN and no PT_INTERP, but they
-        // are executables (not libraries) — we detect them by checking for a
-        // non-zero entry point within the text section.  For these binaries we
-        // must patch e_entry (not DT_INIT) because the static CRT never
-        // invokes DT_INIT.
-        //
-        // Android NDK .so files complicate this: they have ET_DYN, no PT_INTERP,
-        // AND a non-zero e_entry pointing into .text. The distinguishing marker
-        // is DT_SONAME — shared libraries have it, static-PIE executables don't.
+        // A position-independent program and a library are both `ET_DYN`. Which of the
+        // two a file is decides where its init code is hooked in: a program's at the
+        // entry point, a library's as `DT_INIT`, since nothing calls the entry point of
+        // an object that a loader brings into a program. See `DynSigns::is_library`.
         let has_interp = elf
             .program_headers
             .iter()
             .any(|ph| ph.p_type == program_header::PT_INTERP);
-        let has_soname = elf
-            .dynamic
-            .as_ref()
-            .map(|d| {
-                d.dyns
-                    .iter()
-                    .any(|e| e.d_tag == goblin::elf::dynamic::DT_SONAME)
-            })
-            .unwrap_or(false);
-        let is_et_dyn_no_interp = elf.header.e_type == goblin::elf::header::ET_DYN && !has_interp;
-        let is_static_pie = is_et_dyn_no_interp
-            && !has_soname
-            && elf.header.e_entry != 0
-            && elf.header.e_entry >= text.va
-            && elf.header.e_entry < text.va + text.size;
-        let is_shared_object = is_et_dyn_no_interp && !is_static_pie;
+        let dynamic_entry = |tag: u64| {
+            elf.dynamic
+                .as_ref()
+                .and_then(|d| d.dyns.iter().rfind(|e| e.d_tag == tag))
+                .map(|e| e.d_val)
+        };
+        let signs = DynSigns {
+            interpreter: has_interp,
+            soname: dynamic_entry(goblin::elf::dynamic::DT_SONAME).is_some(),
+            pie: dynamic_entry(goblin::elf::dynamic::DT_FLAGS_1)
+                .is_some_and(|flags| flags & goblin::elf::dynamic::DF_1_PIE != 0),
+            needs_a_library: dynamic_entry(goblin::elf::dynamic::DT_NEEDED).is_some(),
+            debug_entry: dynamic_entry(goblin::elf::dynamic::DT_DEBUG).is_some(),
+            entry_in_text: elf.header.e_entry != 0
+                && elf.header.e_entry >= text.va
+                && elf.header.e_entry < text.va + text.size,
+            offers_a_function: offers_a_function(&elf),
+        };
+        let is_shared_object =
+            elf.header.e_type == goblin::elf::header::ET_DYN && signs.is_library();
 
         // The dynamic section: where it is, its spare entries, and (a shared object's)
         // DT_INIT. A shared object gets its init code through DT_INIT; any dynamically
@@ -415,7 +414,9 @@ impl ElfContext {
             func_symbols,
             highest_va_end,
             is_shared_object,
-            is_dynamic: has_interp,
+            // A library that names a loader, so that it can be run as well, is not a
+            // program for that.
+            is_dynamic: has_interp && !is_shared_object,
             dt_init,
             dt_init_offset,
             first_dt_null_offset,
@@ -764,6 +765,75 @@ fn describes_bytes_between(elf: &Elf, (start, end): (u64, u64)) -> bool {
             .chain(sections)
             .chain(segments)
             .any(|(offset, size)| size > 0 && offset < end && start < offset.saturating_add(size))
+}
+
+/// Whether the dynamic symbol table of the file defines a function: one that others can
+/// call. (A function that the file only imports stands there too, without a section.)
+fn offers_a_function(elf: &Elf) -> bool {
+    elf.dynsyms
+        .iter()
+        .any(|sym| sym.is_function() && sym.st_shndx != section_header::SHN_UNDEF as usize)
+}
+
+/// What tells a program from a library among the files of type `ET_DYN`, which a
+/// position-independent program and a shared library both are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DynSigns {
+    /// A loader is named (`PT_INTERP`).
+    interpreter: bool,
+    /// The file has a name to be loaded by (`DT_SONAME`).
+    soname: bool,
+    /// The linker was told to make a program (`DF_1_PIE` in `DT_FLAGS_1`).
+    pie: bool,
+    /// The file needs a library (a `DT_NEEDED`).
+    needs_a_library: bool,
+    /// `DT_DEBUG`, which linkers give to programs and not to libraries.
+    debug_entry: bool,
+    /// The entry point lies in `.text`.
+    entry_in_text: bool,
+    /// The dynamic symbol table defines a function that others can call.
+    offers_a_function: bool,
+}
+
+impl DynSigns {
+    /// Whether the file is a library: an object that a loader brings into a program, and
+    /// whose entry point nothing calls then.
+    ///
+    /// The entry point alone does not say. Older versions of GNU ld gave every library
+    /// the start of its `.text` for one, and a library that can also be run (the C
+    /// library is one) has a real one. A plug-in from such a linker has no `DT_SONAME`
+    /// either. Both were taken for programs: their init code was hooked to the entry
+    /// point, where it never ran in a program that loaded the library. Every patched
+    /// block ran, and none was recorded: the C library, rewritten, reported nothing for
+    /// the programs that used it.
+    ///
+    /// * A linker that is told to make a position-independent program says so in the
+    ///   file (`DF_1_PIE`; older linkers did not), with a loader named or without (a
+    ///   static PIE).
+    /// * A file with a name to be loaded by is a library, also when it names a loader.
+    /// * A file that names a loader and has no such name is a program, of a linker that
+    ///   did not say so.
+    /// * A file that names no loader and needs a library is a library: nothing would
+    ///   bring in what a static PIE needed.
+    /// * What is left names no loader and needs nothing. It is a static PIE when its
+    ///   entry point lies in its code and it carries what linkers give to programs only
+    ///   (`DT_DEBUG`) or at least offers no function to anybody else, and a library
+    ///   otherwise.
+    fn is_library(self) -> bool {
+        if self.pie {
+            return false;
+        }
+        if self.soname {
+            return true;
+        }
+        if self.interpreter {
+            return false;
+        }
+        if self.needs_a_library || !self.entry_in_text {
+            return true;
+        }
+        !self.debug_entry && self.offers_a_function
+    }
 }
 
 /// Whether the notes in `bytes`, each part of which is padded to `align` bytes, include a
@@ -2415,9 +2485,142 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::{AllocEntryKind, find_allocator_symbols};
     use super::{
-        Elf, ElfContext, MergeableLoads, PT_GNU_PROPERTY, find_mergeable_loads, find_note_segment,
-        holds_build_id, program_header, room_for_the_table,
+        DynSigns, Elf, ElfContext, MergeableLoads, PT_GNU_PROPERTY, find_mergeable_loads,
+        find_note_segment, holds_build_id, program_header, room_for_the_table,
     };
+
+    /// What a file of type `ET_DYN` is, by what it says about itself.
+    #[test]
+    fn a_library_is_told_from_a_position_independent_program() {
+        let none = DynSigns::default();
+        let program = DynSigns {
+            interpreter: true,
+            pie: true,
+            needs_a_library: true,
+            debug_entry: true,
+            entry_in_text: true,
+            ..none
+        };
+        let library = DynSigns {
+            soname: true,
+            needs_a_library: true,
+            offers_a_function: true,
+            ..none
+        };
+        // What the linkers of today write: a program, also one that offers its functions
+        // (`-rdynamic`) and a static one; a library, also one without a name, and one
+        // that needs nothing.
+        assert!(!program.is_library());
+        assert!(
+            !DynSigns {
+                offers_a_function: true,
+                ..program
+            }
+            .is_library()
+        );
+        assert!(
+            !DynSigns {
+                interpreter: false,
+                needs_a_library: false,
+                ..program
+            }
+            .is_library()
+        );
+        assert!(library.is_library());
+        assert!(
+            DynSigns {
+                soname: false,
+                ..library
+            }
+            .is_library()
+        );
+        assert!(
+            DynSigns {
+                soname: false,
+                needs_a_library: false,
+                ..library
+            }
+            .is_library()
+        );
+        assert!(none.is_library());
+
+        // A library with an entry point: one of an older GNU ld, with and without a name
+        // and with nothing that it needs, and one that can also be run.
+        for soname in [true, false] {
+            for needs_a_library in [true, false] {
+                let old = DynSigns {
+                    soname,
+                    needs_a_library,
+                    entry_in_text: true,
+                    ..library
+                };
+                assert!(old.is_library(), "{old:?}");
+            }
+        }
+        assert!(
+            DynSigns {
+                interpreter: true,
+                entry_in_text: true,
+                ..library
+            }
+            .is_library()
+        );
+
+        // A library that offers no function and does its work when it is loaded: that it
+        // needs a library tells it from a static program.
+        assert!(
+            DynSigns {
+                needs_a_library: true,
+                entry_in_text: true,
+                ..none
+            }
+            .is_library()
+        );
+
+        // A program of a linker that did not mark it: with a loader; static, with the
+        // entry that only programs have, whatever it offers; static with nothing at all.
+        let unmarked = DynSigns {
+            pie: false,
+            ..program
+        };
+        assert!(!unmarked.is_library());
+        assert!(
+            !DynSigns {
+                debug_entry: false,
+                offers_a_function: true,
+                ..unmarked
+            }
+            .is_library()
+        );
+        let unmarked_static = DynSigns {
+            interpreter: false,
+            needs_a_library: false,
+            ..unmarked
+        };
+        assert!(!unmarked_static.is_library());
+        assert!(
+            !DynSigns {
+                offers_a_function: true,
+                ..unmarked_static
+            }
+            .is_library()
+        );
+        assert!(
+            !DynSigns {
+                debug_entry: false,
+                ..unmarked_static
+            }
+            .is_library()
+        );
+        // A program that was given a name, and says that it is a program.
+        assert!(
+            !DynSigns {
+                soname: true,
+                ..program
+            }
+            .is_library()
+        );
+    }
 
     /// Program header table of an ELF64 file: (offset, entry size, count).
     #[cfg(target_os = "linux")]
