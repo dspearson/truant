@@ -708,13 +708,15 @@ fn describes_bytes_between(elf: &Elf, (start, end): (u64, u64)) -> bool {
 
 /// Whether the notes in `bytes`, each part of which is padded to `align` bytes, include a
 /// GNU build ID. Bytes that are no notes hold none.
+///
+/// The name of a note follows its header of twelve bytes at once, and it is the two
+/// together that are padded, not the name alone. Padded to four bytes that is the same.
+/// Padded to eight it is not: a name of four bytes ends sixteen bytes into its note, where
+/// the descriptor starts, and not twenty.
 fn holds_build_id(bytes: &[u8], align: usize) -> bool {
     const NT_GNU_BUILD_ID: u32 = 3;
-    let padded = |len: u32| {
-        (len as usize)
-            .checked_add(align - 1)
-            .map(|n| n & !(align - 1))
-    };
+    const HEADER: usize = 12;
+    let padded = |len: usize| len.checked_add(align - 1).map(|n| n & !(align - 1));
     let word = |at: usize| -> Option<u32> {
         Some(u32::from_le_bytes(
             bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
@@ -730,9 +732,12 @@ fn holds_build_id(bytes: &[u8], align: usize) -> bool {
         if kind == NT_GNU_BUILD_ID && name == Some(b"GNU\0") {
             return true;
         }
-        let next = padded(name_len)
-            .zip(padded(desc_len))
-            .and_then(|(name, desc)| at.checked_add(12)?.checked_add(name)?.checked_add(desc));
+        let next = HEADER
+            .checked_add(name_len as usize)
+            .and_then(padded)
+            .and_then(|descriptor| descriptor.checked_add(desc_len as usize))
+            .and_then(padded)
+            .and_then(|size| at.checked_add(size));
         match next {
             Some(next) if next <= bytes.len() => at = next,
             _ => return false,
@@ -2543,6 +2548,35 @@ mod tests {
         let mut long_name = abi_tag();
         long_name[..4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(!holds_build_id(&long_name, 8));
+    }
+
+    /// Among notes that are padded to eight bytes the header and the name are padded
+    /// together: the descriptor of a note with a name of four bytes starts sixteen bytes
+    /// in. Counted as twenty, the note behind the first was looked for four bytes late,
+    /// and a build ID there was not seen: its entry was then given up as one that costs
+    /// nothing, without a word.
+    #[test]
+    fn a_build_id_is_found_behind_a_note_that_is_padded_to_eight_bytes() {
+        assert_eq!(properties().len(), 32);
+        let behind =
+            |name: &[u8], desc_len| [note(name, 5, desc_len, 8), note(b"GNU\0", 3, 20, 8)].concat();
+        assert!(holds_build_id(&behind(b"GNU\0", 16), 8));
+        // Names and descriptors of every length up to two paddings.
+        for name_len in 1..=17 {
+            let mut name = vec![b'n'; name_len - 1];
+            name.push(0);
+            for desc_len in 0..=17 {
+                assert!(
+                    holds_build_id(&behind(&name, desc_len), 8),
+                    "name of {name_len} bytes, descriptor of {desc_len}"
+                );
+                let four = [note(&name, 5, desc_len, 4), build_id()].concat();
+                assert!(
+                    holds_build_id(&four, 4),
+                    "padded to four: name of {name_len} bytes, descriptor of {desc_len}"
+                );
+            }
+        }
     }
 
     /// A file that is nothing but a program header table and the notes it describes: each
