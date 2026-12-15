@@ -774,8 +774,11 @@ Things to know:
   reports no coverage, and the code stays what it was. In a program with one such byte in a
   function, a patch went over the number that a `mov` loads, and the rewritten program
   computed something else. Of the 11,199 programs and libraries of the system this was counted
-  on, two have patches withdrawn: a prebuilt image library with the hand-written assembly of
-  several codecs in it (211 patches) and one program (1 patch).
+  on, two have patches withdrawn: one program (1 patch) and a prebuilt image library (211
+  patches). In the library they are in the cleanup code of C++ exceptions: one byte of padding
+  follows a call that does not return, the sweep decodes from that byte, and a block that it
+  planned behind it began inside an instruction of the cleanup code that comes next (191 of the
+  211 lie within five bytes of such a byte, the others further on in the same stretches).
 - The coverage code runs on the stack of the program: at every block it uses 152 bytes below the
   stack pointer on x86-64 (it steps over the 128 bytes of the red zone first) and 32 bytes on
   AArch64 (96 in a Go program, see below).
