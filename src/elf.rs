@@ -370,11 +370,14 @@ impl ElfContext {
         let mut occupied_file_ranges = Vec::new();
         if !elf.section_headers.is_empty() {
             occupied_file_ranges.push((0, elf.header.e_ehsize as u64));
+            // As many headers as were read, and not as many as `e_shnum` says: that is zero
+            // in a file with more sections than the field can count, which keeps the
+            // number in its first section header.
             occupied_file_ranges.push((
                 elf.header.e_shoff,
-                elf.header
-                    .e_shoff
-                    .saturating_add(elf.header.e_shnum as u64 * elf.header.e_shentsize as u64),
+                elf.header.e_shoff.saturating_add(
+                    elf.section_headers.len() as u64 * elf.header.e_shentsize as u64,
+                ),
             ));
             for sh in &elf.section_headers {
                 if sh.sh_type != section_header::SHT_NOBITS
@@ -2500,6 +2503,37 @@ mod tests {
             "{:x?}",
             ctx.occupied_file_ranges
         );
+    }
+
+    /// A file with more sections than its header can count keeps the number in its first
+    /// section header and has a zero where the count would be. Its table of section
+    /// headers is as long as it is all the same, and holds what it holds: counted by the
+    /// zero it was taken for empty, and its first bytes for bytes that hold nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_section_header_table_that_is_counted_elsewhere_is_occupied() {
+        let plain = std::fs::read("/usr/bin/true").expect("cannot read /usr/bin/true");
+        let (table, count) = {
+            let elf = Elf::parse(&plain).unwrap();
+            (elf.header.e_shoff, elf.section_headers.len() as u64)
+        };
+        let expected = ElfContext::parse(&plain).unwrap().occupied_file_ranges;
+        assert!(
+            expected.contains(&(table, table + count * 64)),
+            "{expected:x?}"
+        );
+
+        let mut counted_elsewhere = plain.clone();
+        counted_elsewhere[60..62].copy_from_slice(&0u16.to_le_bytes()); // e_shnum
+        let first = table as usize;
+        counted_elsewhere[first + 32..first + 40].copy_from_slice(&count.to_le_bytes()); // sh_size
+        let elf = Elf::parse(&counted_elsewhere).unwrap();
+        assert_eq!(
+            (elf.header.e_shnum, elf.section_headers.len() as u64),
+            (0, count)
+        );
+        let ctx = ElfContext::parse(&counted_elsewhere).unwrap();
+        assert_eq!(ctx.occupied_file_ranges, expected);
     }
 
     /// One note: the name, a descriptor of `desc_len` bytes and the type, each part padded
