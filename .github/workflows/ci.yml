@@ -88,17 +88,26 @@ jobs:
       # Everything: unit tests and every integration test. The tests marked #[ignore]
       # (Wine, the AFL++ campaign) run in the extended-tests job.
       - name: Test suite
-        run: cargo test -- --test-threads=1
+        run: cargo test --no-fail-fast -- --test-threads=1
 
+      # The live steps run also when a test failed (`!cancelled()`): one failing test
+      # should not hide whether rewritten programs work on this platform.
       # ── Live ELF: rewrite system binary, run it ──────────────
       - name: "ELF: rewrite /bin/ls and execute"
+        if: ${{ !cancelled() }}
         run: |
           ./target/debug/truant /bin/ls --info
-          ./target/debug/truant /bin/ls -o /tmp/ls_rewritten
-          chmod +x /tmp/ls_rewritten
+          # The copy keeps the name, in a directory of its own. Where the tools of the
+          # system are one program with many names (Ubuntu 26.04), `ls` goes by the name
+          # it is called with, and under another name the original fails as well.
+          mkdir -p /tmp/rewritten
+          ./target/debug/truant /bin/ls -o /tmp/rewritten/ls
+          chmod +x /tmp/rewritten/ls
           # Same listing, same status, nothing extra on stderr.
           STATUS_ORIG=0; /bin/ls -a / > /tmp/ls_orig.out 2> /tmp/ls_orig.err || STATUS_ORIG=$?
-          STATUS_NEW=0; /tmp/ls_rewritten -a / > /tmp/ls_new.out 2> /tmp/ls_new.err || STATUS_NEW=$?
+          STATUS_NEW=0; /tmp/rewritten/ls -a / > /tmp/ls_new.out 2> /tmp/ls_new.err || STATUS_NEW=$?
+          echo "exit status: original $STATUS_ORIG, rewritten $STATUS_NEW"
+          head -n 5 /tmp/ls_new.err
           test "$STATUS_ORIG" = "$STATUS_NEW"
           cmp /tmp/ls_orig.out /tmp/ls_new.out
           cmp /tmp/ls_orig.err /tmp/ls_new.err
@@ -106,6 +115,7 @@ jobs:
 
       # ── Live ELF: coverage rewrite produces valid binary ─────
       - name: "ELF: coverage-rewritten binary runs clean"
+        if: ${{ !cancelled() }}
         run: |
           cat > /tmp/cov_test.c << 'EOF'
           #include <stdio.h>
@@ -120,6 +130,7 @@ jobs:
 
       # ── Live ELF: hook rewrite ───────────────────────────────
       - name: "ELF: hook rewrite"
+        if: ${{ !cancelled() }}
         run: |
           cat > /tmp/hook_test.c << 'EOF'
           #include <stdio.h>
@@ -152,6 +163,7 @@ jobs:
 
       # ── Live ELF: hook on PIE binary ─────────────────────────
       - name: "ELF: hook on PIE binary"
+        if: ${{ !cancelled() }}
         run: |
           cat > /tmp/pie_test.c << 'EOF'
           __attribute__((noinline))
@@ -181,6 +193,7 @@ jobs:
 
       # ── Live ELF: hook on static binary ──────────────────────
       - name: "ELF: hook on static binary"
+        if: ${{ !cancelled() }}
         run: |
           cat > /tmp/static_test.c << 'EOF'
           __attribute__((noinline))
@@ -209,7 +222,7 @@ jobs:
           test "$HOOKED" = "99"
 
       - name: "ELF: hook on musl-linked binary (x64 only)"
-        if: matrix.name == 'x64'
+        if: ${{ !cancelled() && matrix.name == 'x64' }}
         run: |
           cat > /tmp/musl_test.c << 'EOF'
           __attribute__((noinline))
@@ -236,6 +249,7 @@ jobs:
 
       # ── Live ELF: rewrite .so ────────────────────────────────
       - name: "ELF: rewrite shared object (.so)"
+        if: ${{ !cancelled() }}
         run: |
           cat > /tmp/so_test.c << 'EOF'
           int so_func(int x) { return x * 3; }
@@ -273,17 +287,17 @@ jobs:
         run: cargo build
 
       - name: Unit + feature parity + hook + corpus tests
-        run: |
-          cargo test --lib -- --test-threads=1
-          cargo test --test feature_parity -- --test-threads=1
-          cargo test --test hook_e2e -- --test-threads=1
-          cargo test --test corpus_e2e -- --test-threads=1
+        run: >
+          cargo test --no-fail-fast --lib --test feature_parity --test hook_e2e
+          --test corpus_e2e -- --test-threads=1
 
       - name: "Mach-O: info on system binary"
+        if: ${{ !cancelled() }}
         run: |
           ./target/debug/truant /bin/ls --info
 
       - name: "Mach-O: coverage rewrite of custom binary"
+        if: ${{ !cancelled() }}
         run: |
           cat > /tmp/mac_test.c << 'EOF'
           #include <stdio.h>
@@ -297,6 +311,7 @@ jobs:
           echo "PASS: coverage-rewritten Mach-O output correct"
 
       - name: "Mach-O: replace hook changes the return value"
+        if: ${{ !cancelled() }}
         run: |
           cat > /tmp/mac_hook.c << 'EOF'
           __attribute__((noinline))
@@ -323,6 +338,7 @@ jobs:
           test "$HOOKED" = "0"
 
       - name: "Mach-O: system binary corpus (LC stripping)"
+        if: ${{ !cancelled() }}
         run: |
           set +e  # individual binary failures are counted, not fatal
           PASS=0; FAIL=0; TOTAL=0
@@ -359,6 +375,7 @@ jobs:
         run: cargo test --lib -- --test-threads=1
 
       - name: "PE: rewrite and execute"
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           cat > /tmp/pe_test.c << 'EOF'
@@ -372,6 +389,7 @@ jobs:
           echo "PASS: coverage-rewritten PE executed correctly on Windows"
 
       - name: "PE: hook changes return value"
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           cat > /tmp/pe_hook.c << 'EOF'
@@ -397,6 +415,7 @@ jobs:
           test "$HOOKED" = "7"
 
       - name: "PE: coverage rewrite preserves execution"
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           cat > /tmp/pe_cov.c << 'EOF'
@@ -412,6 +431,7 @@ jobs:
           echo "PASS: coverage-rewritten PE produces same output (fib(10)=$ORIG)"
 
       - name: Install MinGW 32-bit toolchain
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           pacman -S --noconfirm mingw-w64-i686-gcc 2>/dev/null || true
@@ -419,6 +439,7 @@ jobs:
           /c/msys64/mingw32/bin/gcc --version && echo "mingw32 gcc available" || echo "mingw32 gcc not available"
 
       - name: "PE32: rewrite and execute"
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           GCC32=/c/msys64/mingw32/bin/gcc
@@ -434,6 +455,7 @@ jobs:
           echo "PASS: coverage-rewritten PE32 executed correctly on Windows"
 
       - name: "PE32: coverage rewrite preserves execution"
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           GCC32=/c/msys64/mingw32/bin/gcc
@@ -451,6 +473,7 @@ jobs:
           echo "PASS: coverage-rewritten PE32 produces same output (fib(10)=$ORIG)"
 
       - name: "PE32: heap-san companion DLL generated"
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           GCC32=/c/msys64/mingw32/bin/gcc
@@ -498,7 +521,7 @@ jobs:
       - name: Test suite, including ignored tests
         env:
           WINEDEBUG: "-all"
-        run: cargo test -- --include-ignored --test-threads=1
+        run: cargo test --no-fail-fast -- --include-ignored --test-threads=1
 
   # ── Clippy + format ───────────────────────────────────────────
   lint:
