@@ -110,6 +110,27 @@ fn decode_window(bytes: &[u8], ip: u64, bitness: u32) -> Result<Vec<Instruction>
     Ok(out)
 }
 
+/// The instruction of a window at `[start, end)` that addresses a place in the window
+/// itself through the instruction pointer (`lea rax, [rip - 7]`: the address of the
+/// `lea`), if there is one.
+///
+/// Such a window cannot be moved. The block encoder takes an address that is the start of
+/// an instruction of the block for a label in it, and the operand comes out pointing at
+/// the copy: the program gets an address in the added code where it meant its own (a
+/// function that takes its own address at its start, the anchor from which code of the
+/// large position-independent model computes where its GOT is). And an operand that
+/// addresses the bytes of the window otherwise would read the patch that stands there.
+pub(crate) fn names_its_own_window(
+    instructions: &[Instruction],
+    start: u64,
+    end: u64,
+) -> Option<u64> {
+    instructions
+        .iter()
+        .find(|i| i.is_ip_rel_memory_operand() && (start..end).contains(&i.ip_rel_memory_address()))
+        .map(Instruction::ip)
+}
+
 fn encode(instructions: &[Instruction], ip: u64, bitness: u32) -> Result<Vec<u8>> {
     if instructions.is_empty() {
         return Ok(Vec::new());
@@ -135,6 +156,12 @@ pub fn relocate_displaced(
     policy: CallPolicy,
 ) -> Result<Vec<u8>> {
     let instructions = decode_window(bytes, orig_ip, bitness)?;
+    if let Some(at) = names_its_own_window(&instructions, orig_ip, orig_ip + bytes.len() as u64) {
+        bail!(
+            "the instruction at 0x{at:x} takes the address of a place in the displaced window \
+             at 0x{orig_ip:x} itself: moved, it would mean the copy and not the program's code"
+        );
+    }
 
     let Some(call_index) = instructions
         .iter()
@@ -386,6 +413,40 @@ mod tests {
                 msg.contains("2 GiB") || msg.contains("cannot span"),
                 "{from:#x} -> {to:#x}: {msg}"
             );
+        }
+    }
+
+    /// An instruction that takes the address of a place in its own window cannot be moved
+    /// with it: what the block encoder makes of it means the copy.
+    #[test]
+    fn a_window_that_takes_its_own_address_is_not_moved() {
+        // lea rax, [rip - 7]: the address of the lea itself.
+        let itself = [0x48, 0x8D, 0x05, 0xF9, 0xFF, 0xFF, 0xFF];
+        // push rbp ; lea rax, [rip - 8]: the address of the push.
+        let its_start = [0x55, 0x48, 0x8D, 0x05, 0xF8, 0xFF, 0xFF, 0xFF];
+        for bytes in [&itself[..], &its_start[..]] {
+            // This is what would happen: the operand follows the instruction to the copy.
+            let moved = encode(&decode_window(bytes, ORIG, 64).unwrap(), NEW, 64).unwrap();
+            let lea = decode_window(&moved, NEW, 64).unwrap().pop().unwrap();
+            assert_eq!(lea.ip_rel_memory_address(), NEW, "the copy, not {ORIG:#x}");
+
+            let err = relocate_displaced(bytes, ORIG, NEW, 64, CallPolicy::Transform)
+                .expect_err("the program means its own code");
+            assert!(
+                format!("{err:#}").contains("takes the address of a place in the displaced window"),
+                "{err:#}"
+            );
+        }
+        // The address of something else, however near, is the same wherever it is taken:
+        // one byte in front of the window, and the byte behind it.
+        for bytes in [
+            [0x48, 0x8D, 0x05, 0xF8, 0xFF, 0xFF, 0xFF], // lea rax, [rip - 8]
+            [0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00], // lea rax, [rip + 0]
+        ] {
+            let target = decode_window(&bytes, ORIG, 64).unwrap()[0].ip_rel_memory_address();
+            let moved = relocate_displaced(&bytes, ORIG, NEW, 64, CallPolicy::Transform).unwrap();
+            let lea = decode_window(&moved, NEW, 64).unwrap().pop().unwrap();
+            assert_eq!(lea.ip_rel_memory_address(), target);
         }
     }
 

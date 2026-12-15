@@ -412,6 +412,15 @@ patches: with `--hooks` it treats the hooks as part of what every rewrite does.
 
 Things to know:
 
+- A block is left alone when one of the instructions its patch would move takes the address of
+  a place among those very instructions (`lea rax, [rip - 7]`: the address of the `lea`
+  itself). Code of the large position-independent model (`-mcmodel=large -fPIC`) finds its GOT
+  from such an address at the start of every function, and a function can take its own
+  address there. Moved, the instruction would give the address of its copy: the first kind of
+  program crashed, the second went on with a pointer into the added code. Such a block is
+  skipped (the reason in the log: "instruction that takes the address of a place in the
+  displaced region"), and a hook on such a place is refused with a message. An instruction that
+  takes the address of code elsewhere is moved as before, and still means that code.
 - Run truant on the original binary with every option you want at once. The output of a rewrite
   cannot be rewritten again (the second analysis does not see the code reached from the first one's
   trampolines), and truant refuses it with an error.
@@ -1201,6 +1210,7 @@ behind a pipe from being started.
 | `data_in_function_e2e` | A function with a byte of data in it that the code jumps over: the patch that the sweep, out of step behind that byte, plans in the middle of an instruction is withdrawn, and the program computes what it computed |
 | `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so |
 | `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes |
+| `own_address_e2e` | Code that takes the address of its own first instructions: a function that hands itself to another, and a program of the large position-independent model (which finds its GOT that way), built at three optimisation levels, behave as they did |
 | `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
 

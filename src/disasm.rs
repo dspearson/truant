@@ -36,6 +36,9 @@ pub enum SkipReason {
     /// was to begin or end, or enters the bytes it was to displace (see
     /// [`crate::x86_descent`]): the patch was withdrawn.
     DisagreesWithTheCode,
+    /// An instruction of the window addresses a place in the window itself (a function
+    /// that takes its own address at its start): moved, it would mean the copy.
+    OwnAddressInWindow,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -62,6 +65,12 @@ impl std::fmt::Display for SkipReason {
             }
             Self::DisagreesWithTheCode => {
                 write!(f, "the code, followed from its entries, has no such block")
+            }
+            Self::OwnAddressInWindow => {
+                write!(
+                    f,
+                    "instruction that takes the address of a place in the displaced region"
+                )
             }
         }
     }

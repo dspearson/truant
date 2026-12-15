@@ -1487,6 +1487,12 @@ fn window_at(
         return Err(Some(SkipReason::CallInWindow));
     }
 
+    // An instruction that takes the address of a place in the window means the program's
+    // code, and its copy would mean the copy.
+    if crate::x86_reloc::names_its_own_window(&insns[at..idx], start, window_end).is_some() {
+        return Err(Some(SkipReason::OwnAddressInWindow));
+    }
+
     if input.faults_in_place && insns[at..idx].iter().any(may_fault) {
         return Err(Some(SkipReason::FaultInWindow));
     }
@@ -2331,6 +2337,36 @@ mod tests {
 
     fn emit(code: &[u8], extra: &[u64], tainted: &[(u64, u64)]) -> DisassemblyResult {
         emit_with(code, extra, tainted, false)
+    }
+
+    /// A function that takes its own address with its first instruction, alone and behind
+    /// a `push`: the instruction is not moved together with the place it names.
+    #[test]
+    fn an_instruction_that_takes_the_address_of_its_window_stays() {
+        // lea rax, [rip - 7] ; ret
+        let result = emit(&[0x48, 0x8D, 0x05, 0xF9, 0xFF, 0xFF, 0xFF, 0xC3], &[], &[]);
+        assert!(result.blocks.is_empty(), "{:?}", result.blocks);
+        assert!(
+            result
+                .skipped
+                .iter()
+                .any(|&(va, why)| va == TEXT_VA && matches!(why, SkipReason::OwnAddressInWindow)),
+            "{:?}",
+            result.skipped
+        );
+        // push rbp ; lea rax, [rip - 8] ; pop rbp ; ret: the patch goes behind the push,
+        // where the lea is moved alone and names a place that stays.
+        let result = emit(
+            &[0x55, 0x48, 0x8D, 0x05, 0xF8, 0xFF, 0xFF, 0xFF, 0x5D, 0xC3],
+            &[],
+            &[],
+        );
+        let blocks: Vec<(u64, usize)> = result
+            .blocks
+            .iter()
+            .map(|b| (b.va, b.displaced_len))
+            .collect();
+        assert_eq!(blocks, [(TEXT_VA + 1, 7)]);
     }
 
     /// The blocks of a Go program: faults stay in place.
