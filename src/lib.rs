@@ -10,6 +10,7 @@
 pub mod addr;
 pub mod arch;
 pub mod binary_patch;
+pub mod bisect;
 pub mod detect;
 pub mod disasm;
 pub mod elf;
@@ -75,7 +76,7 @@ pub const GO_HOOK_WARNING: &str = "hooks in a Go program are not reliable: the h
 /// The filter is applied to the finished plan: what is safe to patch is decided for the
 /// whole text first. It is for finding out which patch a program does not survive, and for
 /// leaving code alone that must not be touched.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct PatchFilter {
     /// If not empty: only blocks whose patch begins in one of these ranges.
     pub only: Vec<(u64, u64)>,
@@ -201,6 +202,36 @@ pub struct RewriteResult {
     /// For a dry run with `hooks` set: what the rewrite would do for every hook, as text
     /// (see [`hooks::describe_hook_plan`]). `None` in every other case.
     pub hook_plan: Option<String>,
+    /// The coverage patches of the plan in address order: what [`PatchFilter`] chooses
+    /// from, and what a dry run counts. A rewrite can still leave one of them out
+    /// (`blocks_skipped`). Empty for a universal binary, whose slices each have a plan of
+    /// their own.
+    pub patch_plan: Vec<PlannedPatch>,
+}
+
+/// One coverage patch of the plan of a rewrite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedPatch {
+    /// The address at which the patch begins.
+    pub va: u64,
+    /// Where that is in the input file.
+    pub file_offset: u64,
+    /// How many bytes of the original code the patch replaces.
+    pub len: usize,
+}
+
+/// The plan as the result of a rewrite carries it.
+fn patch_plan(blocks: &[disasm::BasicBlock]) -> Vec<PlannedPatch> {
+    let mut plan: Vec<PlannedPatch> = blocks
+        .iter()
+        .map(|block| PlannedPatch {
+            va: block.va,
+            file_offset: block.file_offset,
+            len: block.displaced_len,
+        })
+        .collect();
+    plan.sort_by_key(|patch| patch.va);
+    plan
 }
 
 /// Result of a post-rewrite validation run.
@@ -1146,6 +1177,7 @@ fn rewrite_impl(
             hooks_applied: 0,
             hook_preload_lib_path: None,
             hook_plan,
+            patch_plan: patch_plan(&blocks),
         });
     }
 
@@ -1218,6 +1250,7 @@ fn rewrite_impl(
             hooks_applied: patch_result.hooks_applied,
             hook_preload_lib_path: None,
             hook_plan: None,
+            patch_plan: patch_plan(&blocks),
         };
         *capture = patch_result.data;
         return Ok(result);
@@ -1386,6 +1419,7 @@ fn rewrite_impl(
         hooks_applied: patch_result.hooks_applied,
         hook_preload_lib_path,
         hook_plan: None,
+        patch_plan: patch_plan(&blocks),
     })
 }
 
@@ -1660,6 +1694,37 @@ fn codesign(program: &Path, file: &Path, identifier: &std::ffi::OsStr) -> Result
 
 #[cfg(test)]
 mod tests {
+    /// The plan that a result carries is in address order, whatever order the blocks were
+    /// found in: `--bisect` halves it by position.
+    #[test]
+    fn the_plan_of_a_result_is_in_address_order() {
+        let block = |va: u64, len: usize| disasm::BasicBlock {
+            va,
+            file_offset: va - 0x40_0000,
+            displaced_len: len,
+            displaced_bytes: vec![0x90; len],
+            block_id: 0,
+        };
+        let plan = patch_plan(&[
+            block(0x40_1020, 6),
+            block(0x40_1000, 5),
+            block(0x40_1010, 9),
+        ]);
+        let patch = |va: u64, len: usize| PlannedPatch {
+            va,
+            file_offset: va - 0x40_0000,
+            len,
+        };
+        assert_eq!(
+            plan,
+            [
+                patch(0x40_1000, 5),
+                patch(0x40_1010, 9),
+                patch(0x40_1020, 6)
+            ]
+        );
+    }
+
     /// The address filter of coverage patches: ranges as they are written, and which
     /// blocks they let through.
     #[test]

@@ -291,6 +291,7 @@ pub fn rewrite_fat(config: &RewriteConfig) -> Result<RewriteResult> {
         hooks_applied: 0,
         hook_preload_lib_path: None,
         hook_plan: None,
+        patch_plan: Vec::new(),
     };
     let mut companions = Companions::default();
 
@@ -595,6 +596,7 @@ mod tests {
             hooks_applied: 0,
             hook_preload_lib_path: hook.then(|| named(".hook_preload.dylib")),
             hook_plan: None,
+            patch_plan: Vec::new(),
         }
     }
 

@@ -165,6 +165,19 @@ fn main() -> Result<()> {
                 .num_args(1..)
                 .value_name("RANGE")
                 .help("Patch no block that begins in one of these address ranges (as --only)"),
+        )
+        .arg(
+            Arg::new("bisect")
+                .long("bisect")
+                .value_name("COMMAND")
+                .requires("output")
+                .conflicts_with_all(["dry_run", "validate", "info", "no_coverage"])
+                .help(
+                    "Find the coverage patch that breaks the program: COMMAND is run by the \
+                     shell on the original and on rewrites with ever fewer blocks patched, \
+                     each at the path of --output (TRUANT_REWRITTEN holds it), and says with \
+                     its exit status whether that file works (0) or not",
+                ),
         );
 
     let matches = cli.get_matches();
@@ -350,6 +363,10 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
         );
     }
 
+    if let Some(command) = matches.get_one::<String>("bisect") {
+        return cmd_bisect(&config, command, matches.get_flag("verbose"));
+    }
+
     #[cfg(all(feature = "coverage", unix))]
     if validate {
         let timeout = std::time::Duration::from_secs(
@@ -452,6 +469,209 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// --bisect
+// ---------------------------------------------------------------------------
+
+/// Run the test command of `--bisect` on the program at `file`, and say how it ended.
+/// What the command prints is shown only when `show` is set.
+fn run_test(command: &str, file: &Path, show: bool) -> Result<std::process::ExitStatus> {
+    use std::process::Stdio;
+    let (shell, flag) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    };
+    let mut test = std::process::Command::new(shell);
+    test.arg(flag)
+        .arg(command)
+        .env("TRUANT_REWRITTEN", file)
+        .stdin(Stdio::null());
+    if !show {
+        test.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    test.status()
+        .with_context(|| format!("failed to run the test command with `{shell} {flag}`"))
+}
+
+/// Find the coverage patch with which the program at `config.input` fails the test
+/// `command`: see [`truant::bisect`]. Every file that is tried is put at `config.output`.
+fn cmd_bisect(config: &truant::RewriteConfig, command: &str, verbose: bool) -> Result<()> {
+    use truant::bisect::{Culprit, Finding};
+
+    let input = &config.input;
+    let output = std::path::absolute(&config.output).unwrap_or_else(|_| config.output.clone());
+    let image =
+        std::fs::read(input).with_context(|| format!("failed to read {}", input.display()))?;
+    if matches!(truant::detect_format(&image), Ok(truant::BinaryFormat::Fat)) {
+        anyhow::bail!(
+            "--bisect goes by the blocks of one program, and {} is a universal binary with \
+             several: take one slice out of it (`lipo -thin`) and search that",
+            input.display()
+        );
+    }
+    if let (Ok(from), Ok(to)) = (std::fs::canonicalize(input), std::fs::canonicalize(&output))
+        && from == to
+    {
+        anyhow::bail!("--bisect writes every file it tries to --output, which is the input");
+    }
+
+    // The original, at the place where every rewrite is put: the test always sees one path.
+    std::fs::copy(input, &output)
+        .with_context(|| format!("failed to copy {} to {}", input.display(), output.display()))?;
+    let status = run_test(command, &output, verbose)?;
+    if !status.success() {
+        anyhow::bail!(
+            "the original program does not pass the test ({status}): there is nothing to \
+             compare a rewrite with{}",
+            if verbose {
+                ""
+            } else {
+                " (--verbose shows what the test command prints)"
+            }
+        );
+    }
+    println!("bisect: the original passes the test");
+
+    // Every block: an ordinary rewrite, which says once what a rewrite has to say.
+    let plan = truant::rewrite(config)?.patch_plan;
+    if plan.is_empty() {
+        anyhow::bail!(
+            "no block of {} is patched: there is nothing to look for",
+            input.display()
+        );
+    }
+    let addresses: Vec<u64> = plan.iter().map(|patch| patch.va).collect();
+    let mut in_place = true;
+    let mut trials = 0usize;
+    let finding = truant::bisect::search(&addresses, &config.patch_filter, |trial| {
+        trials += 1;
+        if !(std::mem::take(&mut in_place) && trial.filter == config.patch_filter) {
+            let candidate = truant::RewriteConfig {
+                patch_filter: trial.filter.clone(),
+                ..config.clone()
+            };
+            let rewrite = || truant::rewrite(&candidate);
+            let rewritten = if verbose {
+                rewrite()
+            } else {
+                tracing::subscriber::with_default(
+                    tracing::subscriber::NoSubscriber::default(),
+                    rewrite,
+                )
+            };
+            let patched = rewritten
+                .with_context(|| format!("the rewrite with {} patched failed", trial.what))?
+                .patch_plan
+                .len();
+            // The search and the rewrite have to mean the same blocks by a filter.
+            anyhow::ensure!(
+                patched == trial.blocks,
+                "the rewrite with {} patched has {patched} blocks in its plan where {} were meant",
+                trial.what,
+                trial.blocks
+            );
+        }
+        let failed = !run_test(command, &output, verbose)?.success();
+        println!(
+            "bisect: {trials:>2}. {}: {}",
+            trial.what,
+            if failed { "fails" } else { "works" }
+        );
+        Ok::<bool, anyhow::Error>(failed)
+    })?;
+
+    let architecture = truant::detect_architecture(&image).ok();
+    let code = |va: u64| -> String {
+        let patch = plan.iter().find(|patch| patch.va == va);
+        match (patch, architecture) {
+            (Some(patch), Some(architecture)) => {
+                truant::bisect::original_code(&image, architecture, patch)
+            }
+            _ => format!("  {va:#x}\n"),
+        }
+    };
+    let (culprit, rest_works) = match finding {
+        Finding::Found {
+            culprit,
+            rest_works,
+        } => (culprit, rest_works),
+        Finding::NothingFails => {
+            eprintln!(
+                "bisect: the rewritten program passes the test: there is nothing to look for"
+            );
+            std::process::exit(1);
+        }
+        Finding::AnyPatch(addresses) => {
+            let addresses: Vec<String> = addresses.iter().map(|va| format!("{va:#x}")).collect();
+            eprintln!(
+                "bisect: the program fails with a single block patched, whichever of these it \
+                 is: {}.\nIt is no particular patch that it does not survive. What every \
+                 rewrite does is left: the code that runs at start-up (try --no-forkserver), \
+                 the new segment and its program header entry, and that the file is not the \
+                 one the program may expect to find.",
+                addresses.join(", ")
+            );
+            std::process::exit(1);
+        }
+        Finding::Unsteady(culprit) => {
+            let what = match culprit {
+                Culprit::One(va) => format!("the block at {va:#x}"),
+                Culprit::Two(one, other) => format!("the blocks at {one:#x} and {other:#x}"),
+                Culprit::Run { first, last, count } => {
+                    format!("the {count} blocks from {first:#x} to {last:#x}")
+                }
+            };
+            eprintln!(
+                "bisect: the test gave two answers for one file: with {what} patched and \
+                 nothing else the program failed, and when the same was tried again it \
+                 passed. A search needs a test that gives one answer."
+            );
+            std::process::exit(1);
+        }
+    };
+
+    println!("bisect: found with {trials} rewrites");
+    let (exclude, these) = match culprit {
+        Culprit::One(va) => {
+            println!("The program fails with one block patched and nothing else:");
+            print!("{}", code(va));
+            (format!("{va:#x}"), "this patch")
+        }
+        Culprit::Two(one, other) => {
+            println!(
+                "The program fails with two blocks patched and nothing else, and works with \
+                 only the second of them:"
+            );
+            print!("{}{}", code(one), code(other));
+            (format!("{one:#x} {other:#x}"), "these two patches")
+        }
+        Culprit::Run { first, last, count } => {
+            println!(
+                "The program fails with the {count} blocks from {first:#x} to {last:#x} patched \
+                 and nothing else. It works when the first or the last of them is left out, \
+                 and the two alone are not enough: something between them belongs to it. \
+                 The first and the last:"
+            );
+            print!("{}{}", code(first), code(last));
+            (
+                format!("{first:#x}-{:#x}", last.saturating_add(1)),
+                "these patches",
+            )
+        }
+    };
+    match rest_works {
+        Some(true) => println!("With every other block patched it works: --exclude {exclude}"),
+        Some(false) => println!(
+            "With every other block patched it still fails: there is another patch that it \
+             does not survive. Look for it with --exclude {exclude} added."
+        ),
+        None => {}
+    }
+    println!("{} is the program with {these} alone.", output.display());
     Ok(())
 }
 

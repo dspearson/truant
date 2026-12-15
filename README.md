@@ -369,6 +369,47 @@ not survive: halve the ranges until one block is left.
 truant target -o target.cov --only 0x401000-0x420000 --exclude 0x40a3f0
 ```
 
+`--bisect COMMAND` does that halving. COMMAND is a line for the shell (`sh -c`) that says with
+its exit status whether the program at the path of `--output` works (0) or does not; the path
+is in `TRUANT_REWRITTEN` as well. truant puts the original there first, which has to pass, then
+the rewrite with every block patched, which has to fail, and after that rewrites with ever fewer
+blocks patched: it looks for the shortest run of blocks from the first one on with which the
+program fails, then for the latest start of a run that ends there. That is two rewrites for
+every doubling of the number of blocks, and a handful more: 13 for a program of 28 blocks, 38
+for /usr/bin/git with its 132,637 (nine seconds in all, with a test that starts the program
+each time).
+
+```
+truant prog -o prog.tried --bisect 'timeout 10 "$TRUANT_REWRITTEN" --self-test >/dev/null'
+```
+
+What it says at the end is one of these:
+
+- One block: the program fails with this one patch and nothing else. The bytes of the original
+  program under the patch and the instructions they are get printed, and the file at `--output`
+  is the program with that patch alone.
+- Two blocks, or a run of blocks named by its first and its last: the program fails only with
+  several patches at once. For a run, the two ends alone were tried and were not enough.
+- With either, whether the program works when every block but the ones found is patched (the
+  line gives the `--exclude` for it). If it does not, there is another patch that the program
+  does not survive: search again with that `--exclude` added.
+- "Whichever of these it is": the program fails with a single block patched, and that for each
+  of three blocks far from one another. Then no patch is to blame. What every rewrite does is
+  left (the code that runs at start-up, the new segment and its program header entry), or the
+  program looks at its own file.
+- That there is nothing to look for (the rewritten program passes, or the original does not),
+  or that the test gave two answers for one file: the blocks found are tried a second time
+  before they are reported.
+
+The exit status is 0 when a patch was named and 1 otherwise. The command runs with the limits
+and the environment of truant itself. Give it a time limit of its own, since a rewritten program
+that hangs would hang the search, and know that a program which crashes in it is a crash like
+any other for the system (a core file, a crash handler): `tools/audit/capped.sh` runs a command
+where neither happens. What the command prints is shown with `--verbose` only. Every step
+rewrites the file from the start, so a step takes as long as a rewrite and a run of the test. A
+universal binary is searched one slice at a time (`lipo -thin`), and the search is over coverage
+patches: with `--hooks` it treats the hooks as part of what every rewrite does.
+
 Things to know:
 
 - Run truant on the original binary with every option you want at once. The output of a rewrite
@@ -1138,6 +1179,7 @@ behind a pipe from being started.
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
 | `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
 | `data_in_function_e2e` | A function with a byte of data in it that the code jumps over: the patch that the sweep, out of step behind that byte, plans in the middle of an instruction is withdrawn, and the program computes what it computed |
+| `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so |
 | `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes |
 | `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |

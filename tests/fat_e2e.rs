@@ -361,3 +361,26 @@ fn a_slice_beyond_the_end_of_the_file_is_refused() {
     let err = rewrite(&config(&f)).expect_err("slice beyond the end of the file");
     assert!(format!("{err:#}").contains("slice"), "{err:#}");
 }
+
+/// `--bisect` goes by the blocks of one program. A universal file is refused before the
+/// test command is run and before anything is written.
+#[test]
+fn a_search_for_a_bad_patch_is_refused_for_a_universal_file() {
+    let (fat, _) = universal();
+    let f = fixture(&fat);
+    let ran = f.dir.path().join("ran");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_truant"))
+        .arg(&f.input)
+        .arg("-o")
+        .arg(&f.output)
+        .args(["--bisect", &format!("touch '{}'", ran.display())])
+        .output()
+        .expect("run truant");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("is a universal binary") && said.contains("lipo -thin"),
+        "{said}"
+    );
+    assert!(!ran.exists() && !f.output.exists());
+}
