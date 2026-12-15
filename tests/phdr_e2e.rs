@@ -171,6 +171,105 @@ fn the_table_moves_when_there_is_no_room() {
     );
 }
 
+/// A program without a C library: it ends itself with the status that `work` computes.
+const ALONE: &str = r#"
+static int work(int x)
+{
+    int s = 0;
+    for (int i = 0; i < x; i++) {
+        if (i % 3 == 0)
+            s += i;
+        else
+            s -= 1;
+    }
+    return s;
+}
+
+void _start(void)
+{
+    long status = work(10) & 0xff;
+#if defined(__x86_64__)
+    __asm__ volatile("syscall" : : "a"(60L), "D"(status) : "rcx", "r11", "memory");
+#elif defined(__aarch64__)
+    register long x8 __asm__("x8") = 93;
+    register long x0 __asm__("x0") = status;
+    __asm__ volatile("svc 0" : : "r"(x8), "r"(x0) : "memory");
+#endif
+    for (;;) {
+    }
+}
+"#;
+
+/// The room for an appended entry reaches to the end of the page that the table lies in,
+/// which can be behind the end of the segment that holds the table: in a program whose
+/// first segment is its two headers and nothing else, the table is the last thing in it.
+/// The entry was appended and the segment left as long as it was, so the table reached
+/// out of it. The kernel and glibc go by the page and saw the whole table. The loader of
+/// musl takes such a table for missing, and whatever copies a file segment by segment
+/// leaves the entry behind. The segment grows over the entry now.
+#[test]
+fn an_entry_appended_behind_the_end_of_its_segment_is_taken_into_it() {
+    use goblin::elf::program_header::PT_LOAD;
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    // No notes, no unwind tables: nothing but the headers stands in front of the code.
+    #[cfg(target_arch = "x86_64")]
+    const NO_NOTES: &str = "-fcf-protection=none";
+    #[cfg(target_arch = "aarch64")]
+    const NO_NOTES: &str = "-mbranch-protection=none";
+    let flags = [
+        "-O1",
+        "-static",
+        "-nostdlib",
+        "-fno-asynchronous-unwind-tables",
+        "-fno-stack-protector",
+        NO_NOTES,
+        "-Wl,--build-id=none",
+        CODE_APART,
+    ];
+    let dir = test_dir();
+    let built = compile_bin_flags(dir.path(), "alone", ALONE, &flags);
+    let before = std::fs::read(&built).unwrap();
+    let table_end = |image: &[u8]| phoff(image) + u64::from(phnum(image)) * 56;
+    let holder = |image: &[u8]| {
+        program_headers(image)
+            .into_iter()
+            .find(|ph| ph.p_type == PT_LOAD && ph.p_offset <= phoff(image))
+            .expect("a segment that holds the table")
+    };
+    // The shape that this is about: the table ends its segment.
+    let first = holder(&before);
+    assert_eq!(
+        (first.p_offset + first.p_filesz, first.p_memsz),
+        (table_end(&before), first.p_filesz),
+        "the first segment is not the two headers alone: {:x?}",
+        program_headers(&before)
+    );
+    let expected = run_capture(&built, &[]);
+    assert_eq!(expected.code, Some(12), "{}", expected.describe());
+
+    let rewritten = dir.path().join("alone.rewritten");
+    rewrite_coverage(&built, &rewritten);
+    let after = std::fs::read(&rewritten).unwrap();
+    assert_eq!(placement(&before, &after), Placement::InPlace);
+    let grown = holder(&after);
+    assert_eq!(
+        (grown.p_offset + grown.p_filesz, grown.p_memsz),
+        (table_end(&after), grown.p_filesz),
+        "the table reaches out of the segment that holds it: {:x?}",
+        program_headers(&after)
+    );
+    // Nothing else about the segment changed, and no other segment starts in it.
+    assert_eq!(
+        (grown.p_offset, grown.p_vaddr, grown.p_flags, grown.p_align),
+        (first.p_offset, first.p_vaddr, first.p_flags, first.p_align)
+    );
+    let loads = load_addresses(&after);
+    assert!(loads.is_sorted(), "{loads:x?}");
+    assert_same_behaviour(&built, &rewritten, &[]);
+}
+
 /// The file with its program header table at its end and `count` entries in it: the
 /// entries it had, and behind them entries of a type that no loader knows.
 fn with_a_table_of(data: &[u8], count: u16) -> Vec<u8> {

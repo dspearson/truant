@@ -451,7 +451,10 @@ Things to know:
      program looks for its own (`dl_iterate_phdr`).
   2. A spare entry: `PT_NULL`, or `PT_GNU_PROPERTY` in a file without such a note entry.
   3. Unused bytes behind the table, where the table can grow by an entry: bytes that no header
-     describes and that a loader has in memory next to the table. Few files have them.
+     describes and that a loader has in memory next to the table. Few files have them. Where
+     the table is the last thing in its segment (a program whose first segment is its headers
+     and nothing else), the segment is made longer by the entry, so that the table lies in
+     it and not just in the page that is mapped with it.
   4. Two loadable segments that lie next to each other get one entry, and the new segment gets
      the entry of the second. Every byte is loaded where it was, and every note is still found.
      The two segments are allowed the same from then on. They are segments that cannot be
@@ -1192,7 +1195,7 @@ behind a pipe from being started.
 | `corpus_e2e` | 24 binary shapes x 7 hook types (~170 combos), multiple optimisation levels, rewrites of system binaries |
 | `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, hooks combined with coverage and persistent mode |
 | `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, and what is said about code that is not instrumented |
-| `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output with the permissions the umask leaves, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry or their only spare entry in front of the loadable segments, with a full program header table or without a spare dynamic entry, a program and a library that look up their own build ID (with several note entries, and with the one that most libraries have: two segments share an entry then, and the table says what it did), rewriting an already rewritten binary, command-line behaviour |
+| `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output with the permissions the umask leaves, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry or their only spare entry in front of the loadable segments, with a full program header table (full for the header's count, for the 64 KiB that Linux starts and for the page that Linux up to 6.16 starts, with programs made by hand to show what the kernel here does), with a table that ends its segment, or without a spare dynamic entry, a program and a library that look up their own build ID (with several note entries, and with the one that most libraries have: two segments share an entry then, and the table says what it did), rewriting an already rewritten binary, command-line behaviour |
 | `appended_data_e2e` | A program that reads data appended to its own file (from the end of the file and behind its image) finds it after the rewrite: ELF natively, PE under Wine |
 | `restartable_sequence_e2e` | A restartable sequence (`rseq(2)`) that waits for a signal is aborted by the kernel every time, before and after the rewrite; the sequence, the instruction that announces it and the signature of its abort handler are the bytes they were; a hook that would reach into them is refused |
 | `tracing_probe_e2e` | A tracing probe (SDT) is traced by hand, the breakpoint written over it as the kernel does for a tracer: the probe is hit as often after the rewrite as before, and is the NOP it was |

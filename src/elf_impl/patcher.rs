@@ -983,6 +983,31 @@ pub fn patch(
             let new_phnum = one_more_entry(ctx.e_phnum, ctx.phdr_entry_size)?;
             // e_phnum is at offset 56 of the ELF64 header.
             data[56..58].copy_from_slice(&new_phnum.to_le_bytes());
+            // The table has to lie in the contents of the segment that holds it, and not
+            // only in the page that is mapped with them, where the room reaches (see
+            // `room_for_the_table`). The kernel and glibc go by the page. The loader of
+            // musl takes a library whose table reaches behind the contents of its segment
+            // for one without a table, and a tool that copies a file segment by segment
+            // leaves the entry behind. The segment has no zero-filled memory behind its
+            // contents, or the room would have ended with them: both sizes grow alike.
+            let new_end = new_phdr_offset + ctx.phdr_entry_size;
+            if let Some((holder, size)) = ctx
+                .phdr_holder
+                .and_then(|holder| Some((holder, holder.grown_to(new_end)?)))
+            {
+                use crate::binary_patch::PatchSet;
+                let at = holder.entry_offset as usize;
+                let mut ps = PatchSet::new();
+                ps.write_u64(at + 32, size, "p_filesz of the segment of the table");
+                ps.write_u64(at + 40, size, "p_memsz of the segment of the table");
+                ps.apply(&mut data)
+                    .context("the segment that holds the program header table cannot grow")?;
+                tracing::info!(
+                    "the segment that holds the program header table grew from 0x{:x} to \
+                     0x{size:x} bytes, over the appended entry",
+                    holder.file_size,
+                );
+            }
             // PT_PHDR describes the table, which just grew by one entry.
             if let Some(off) = ctx.pt_phdr_offset {
                 let off = off as usize;

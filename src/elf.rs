@@ -184,6 +184,9 @@ pub struct ElfContext {
     /// The file offset up to which a program header entry can be appended to the table:
     /// see [`room_for_the_table`]. `None` when no loadable segment holds the table.
     pub phdr_room_end: Option<u64>,
+    /// The loadable segment that holds the table, which has to hold an entry that is
+    /// appended to it as well.
+    pub phdr_holder: Option<TableHolder>,
     /// The data that was appended to the file, as file offsets `(start, end)`: see
     /// [`appended_data`].
     pub appended: Option<(u64, u64)>,
@@ -436,6 +439,24 @@ impl ElfContext {
             pt_phdr_offset,
             occupied_file_ranges,
             phdr_room_end: room_for_the_table(&elf),
+            phdr_holder: holder_of_the_table(&elf).map(|(index, holder)| {
+                let memory_end = holder.p_vaddr.saturating_add(holder.p_memsz);
+                TableHolder {
+                    entry_offset: phdr_file_offset(index),
+                    offset: holder.p_offset,
+                    file_size: holder.p_filesz,
+                    mem_size: holder.p_memsz,
+                    free_behind: elf
+                        .program_headers
+                        .iter()
+                        .filter(|ph| ph.p_type == program_header::PT_LOAD)
+                        .filter(|ph| !std::ptr::eq(*ph, holder))
+                        .filter(|ph| ph.p_vaddr.saturating_add(ph.p_memsz) > memory_end)
+                        .map(|ph| ph.p_vaddr.saturating_sub(memory_end))
+                        .min()
+                        .unwrap_or(u64::MAX),
+                }
+            }),
             appended: appended_data(&elf, data.len()),
         })
     }
@@ -497,14 +518,7 @@ fn room_for_the_table(elf: &Elf) -> Option<u64> {
     let table = elf.header.e_phoff;
     let table_len = elf.program_headers.len() as u64 * u64::from(elf.header.e_phentsize);
     let table_end = table.checked_add(table_len)?;
-    let holds = |ph: &&goblin::elf::ProgramHeader| {
-        ph.p_offset <= table
-            && ph
-                .p_offset
-                .checked_add(ph.p_filesz)
-                .is_some_and(|end| table_end <= end)
-    };
-    let holder = loads().find(holds)?;
+    let (_, holder) = holder_of_the_table(elf)?;
     let contents_end = holder.p_offset + holder.p_filesz;
     let mapped_end = if holder.p_memsz == holder.p_filesz {
         contents_end.checked_next_multiple_of(PAGE)?
@@ -523,6 +537,49 @@ fn room_for_the_table(elf: &Elf) -> Option<u64> {
         }
     });
     Some(end)
+}
+
+/// The loadable segment whose contents hold the whole program header table, and the
+/// index of its entry.
+fn holder_of_the_table<'a>(elf: &'a Elf) -> Option<(usize, &'a goblin::elf::ProgramHeader)> {
+    let table = elf.header.e_phoff;
+    let table_len = elf.program_headers.len() as u64 * u64::from(elf.header.e_phentsize);
+    let table_end = table.checked_add(table_len)?;
+    elf.program_headers.iter().enumerate().find(|(_, ph)| {
+        ph.p_type == program_header::PT_LOAD
+            && ph.p_filesz > 0
+            && ph.p_offset <= table
+            && ph
+                .p_offset
+                .checked_add(ph.p_filesz)
+                .is_some_and(|end| table_end <= end)
+    })
+}
+
+/// The loadable segment whose contents the program header table lies in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableHolder {
+    /// File offset of the program header entry of the segment.
+    pub entry_offset: u64,
+    /// File offset of its contents, and how long they are in the file and in memory.
+    pub offset: u64,
+    pub file_size: u64,
+    pub mem_size: u64,
+    /// How many bytes of address space are free behind the segment, up to the next
+    /// loadable segment.
+    pub free_behind: u64,
+}
+
+impl TableHolder {
+    /// The size of the segment when its contents are to reach `end` in the file, if they
+    /// do not yet and can: a segment with zero-filled memory behind its contents has no
+    /// bytes of the file there, and one with another segment right behind it has no
+    /// addresses for them.
+    pub fn grown_to(&self, end: u64) -> Option<u64> {
+        let size = end.checked_sub(self.offset)?;
+        let more = size.checked_sub(self.file_size).filter(|&more| more > 0)?;
+        (self.mem_size == self.file_size && more <= self.free_behind).then_some(size)
+    }
 }
 
 /// The `PT_NOTE` entry that can become the entry of the new segment, and whether its notes
@@ -3015,6 +3072,48 @@ mod tests {
             merged(&[shifted(library[0]), shifted(library[1])], 0x4000),
             Some(0)
         );
+    }
+
+    /// The segment that holds the program header table is made longer for an entry that
+    /// is appended behind its end, where that can be done.
+    #[test]
+    fn the_segment_of_the_table_grows_only_where_it_can() {
+        // The two headers of a program with four entries and nothing else, at the start
+        // of a file, and the rest of the page free behind them.
+        let holder = super::TableHolder {
+            entry_offset: 64,
+            offset: 0,
+            file_size: 0x120,
+            mem_size: 0x120,
+            free_behind: 0x1000 - 0x120,
+        };
+        assert_eq!(holder.grown_to(0x158), Some(0x158));
+        // It reaches that far already.
+        assert_eq!(holder.grown_to(0x120), None);
+        assert_eq!(holder.grown_to(0x100), None);
+        assert_eq!(holder.grown_to(0), None);
+        // Zero-filled memory behind the contents: the bytes of the file are not there.
+        let with_bss = super::TableHolder {
+            mem_size: 0x200,
+            ..holder
+        };
+        assert_eq!(with_bss.grown_to(0x158), None);
+        // Another segment behind it, with and without room for one entry in between.
+        let tight = |free_behind| super::TableHolder {
+            free_behind,
+            ..holder
+        };
+        assert_eq!(tight(0x37).grown_to(0x158), None);
+        assert_eq!(tight(0x38).grown_to(0x158), Some(0x158));
+        // Contents that do not begin at the start of the file.
+        let later = super::TableHolder {
+            offset: 0x40,
+            file_size: 0xe0,
+            mem_size: 0xe0,
+            ..holder
+        };
+        assert_eq!(later.grown_to(0x158), Some(0x118));
+        assert_eq!(later.grown_to(0x20), None);
     }
 
     /// An entry can be appended to the program header table where a loader has the bytes
