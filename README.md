@@ -958,6 +958,20 @@ What is known not to work, or has not been run where it would have to run:
   program, and none of them after the rewrite. The same goes for a sample that a profiler takes
   there. Exceptions and panics are not affected: they start at a call, and calls return into
   the original code. Look at a crash with the original program and the same input.
+- **An instruction that traps on purpose can be moved, and what stands behind it can be
+  patched.** `ud2`, `int3`, `hlt` and their like are instructions like any other to the rewrite.
+  One that is among the first instructions of a block is carried into the trampoline with them
+  and traps there, at an address in the added code. And the bytes behind an instruction that
+  only traps are read as the start of the next block: they get a patch when they decode as
+  five bytes of instructions or more, whatever they are. A program that ends at its trap is
+  not affected, apart from the address (see the limit above). A program that goes on from a
+  trap is: one whose handler looks the address of the trap up in a table, or reads data that
+  was put behind the trap and steps over both. A test program with three such traps (`ud2`,
+  `int3` and `hlt`, each with a byte behind it that the handler reads) prints its three
+  results and the three bytes as it was built, and prints nothing and ends with status 3 after
+  the rewrite. This was seen in ELF files for x86-64; PE and Mach-O files for x86 go through
+  the same code, and AArch64 was not looked at for it. A block whose address is known can be
+  left alone with `--exclude`.
 - **Hooks in Go programs are not reliable**, and the coverage map of a Go program is noisy: see
   [Go programs](#go-programs).
 - **A file that names few functions** (no unwind tables, no symbols) is instrumented as far as
