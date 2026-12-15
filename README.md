@@ -391,17 +391,21 @@ What it says at the end is one of these:
   program under the patch and the instructions they are get printed, and the file at `--output`
   is the program with that patch alone.
 - Two blocks, or a run of blocks named by its first and its last: the program fails only with
-  several patches at once. For a run, the two ends alone were tried and were not enough.
+  several patches at once. For a run, the two ends alone were tried and were not enough. Two
+  blocks are named only after each of them alone was tried once more and worked.
 - With either, whether the program works when every block but the ones found is patched (the
   line gives the `--exclude` for it). If it does not, there is another patch that the program
   does not survive: search again with that `--exclude` added.
 - "Whichever of these it is": the program fails with a single block patched, and that for each
   of three blocks far from one another. Then no patch is to blame. What every rewrite does is
   left (the code that runs at start-up, the new segment and its program header entry), or the
-  program looks at its own file.
+  program looks at its own file. This is said of a plan with more than three blocks: when the
+  three are all there is, each may as well be a patch the program does not survive, and the
+  search goes on.
 - That there is nothing to look for (the rewritten program passes, or the original does not),
   or that the test gave two answers for one file: the blocks found are tried a second time
-  before they are reported.
+  before they are reported, and a pair whose one block fails alone after all is not reported
+  as a pair.
 
 The exit status is 0 when a patch was named and 1 otherwise. The command runs with the limits
 and the environment of truant itself. Give it a time limit of its own, since a rewritten program

@@ -635,6 +635,23 @@ fn cmd_bisect(config: &truant::RewriteConfig, command: &str, verbose: bool) -> R
             );
             std::process::exit(1);
         }
+        Finding::NotAPair { culprit, alone } => {
+            let pair = match culprit {
+                Culprit::Two(one, other) => format!("the blocks at {one:#x} and {other:#x}"),
+                Culprit::One(va) => format!("the block at {va:#x}"),
+                Culprit::Run { first, last, .. } => {
+                    format!("the blocks at {first:#x} and {last:#x}")
+                }
+            };
+            eprintln!(
+                "bisect: the answers of the test do not fit together: the search came to \
+                 {pair} as two patches that the program fails with only together, and with \
+                 the block at {alone:#x} patched and nothing else it fails after all. An \
+                 answer on the way was not the one the test gives now: a search needs a \
+                 test that gives one answer. (Try --only {alone:#x} to see that block alone.)"
+            );
+            std::process::exit(1);
+        }
     };
 
     println!("bisect: found with {trials} rewrites");

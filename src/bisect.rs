@@ -11,11 +11,13 @@
 //! When it is more, the program fails only with several patches at once, and the search
 //! says which of them it knows.
 //!
-//! Three things are checked besides. A program that fails with a single block patched,
-//! whichever of three unrelated blocks it is, does not fail because of a patch. A program
-//! that still fails when everything but the blocks found is patched has more than one
-//! patch that it does not survive. And the blocks found are tried a second time at the
-//! end: a test that fails and then passes on the same file cannot be searched with.
+//! Four things are checked besides. A program that fails with a single block patched,
+//! whichever of three unrelated blocks it is (of a plan that has more than those three),
+//! does not fail because of a patch. A program that still fails when everything but the
+//! blocks found is patched has more than one patch that it does not survive. Two blocks
+//! are named only when each of them alone has been tried once more and found to work.
+//! And the blocks found are tried a second time at the end: a test that fails and then
+//! passes on the same file cannot be searched with.
 
 use std::collections::HashMap;
 
@@ -59,6 +61,10 @@ pub enum Finding {
     /// The program failed with these blocks patched and worked when the same was tried
     /// again: the test does not give one answer.
     Unsteady(Culprit),
+    /// The search came to these two blocks as a pair that the program fails with only
+    /// together, and with the one at `alone` patched and nothing else it fails after all:
+    /// an answer that the search went by was not the one the test gives now.
+    NotAPair { culprit: Culprit, alone: u64 },
     /// The program fails with these blocks patched and nothing else.
     Found {
         culprit: Culprit,
@@ -92,14 +98,11 @@ pub fn search<E>(
     }
 
     // One patch far from the others: a program that fails with any of them fails with
-    // what every rewrite does, or because its file is not the one it was.
-    let mut apart = vec![count - 1];
-    for block in [0, count / 2] {
-        if !apart.contains(&block) {
-            apart.push(block);
-        }
-    }
-    if apart.len() > 1 {
+    // what every rewrite does, or because its file is not the one it was. That is said
+    // of a plan with more blocks than the three that are tried: when they are all there
+    // is, each of them may as well be a patch that the program does not survive.
+    let apart = [count - 1, 0, count / 2];
+    if count > apart.len() {
         let mut failing = Vec::new();
         for &block in &apart {
             if !asked.run(block, block + 1)? {
@@ -157,6 +160,20 @@ pub fn search<E>(
     } else {
         None
     };
+    // Two blocks are named when neither is enough alone. The search has not asked that of
+    // each (of the first never), and it came to them by answers that were given once: a
+    // test that passed by chance names an innocent block beside the one that matters. So
+    // each is tried alone now, whatever is known about it.
+    if let Culprit::Two(..) = culprit {
+        for block in [start, end - 1] {
+            if asked.alone_again(block)? {
+                return Ok(Finding::NotAPair {
+                    culprit,
+                    alone: blocks[block],
+                });
+            }
+        }
+    }
     // Once more, and last, so that the file the caller is left with is the one with these
     // patches and nothing else.
     if !asked.again(&culprit, start, end)? {
@@ -287,6 +304,20 @@ impl<E, F: FnMut(&Trial) -> Result<bool, E>> Asked<'_, F> {
             Culprit::One(_) | Culprit::Run { .. } => self.run_of(start, end),
         };
         trial.what.push_str(", once more");
+        (self.fails)(&trial)
+    }
+
+    /// One block of the plan alone, once more, whatever is known about it.
+    fn alone_again(&mut self, block: usize) -> Result<bool, E> {
+        let va = self.blocks[block];
+        let trial = Trial {
+            filter: PatchFilter {
+                only: vec![(va, va.saturating_add(1))],
+                exclude: self.base.exclude.clone(),
+            },
+            blocks: 1,
+            what: format!("the block at {va:#x} alone, once more"),
+        };
         (self.fails)(&trial)
     }
 
@@ -442,10 +473,11 @@ mod tests {
     }
 
     /// The most trials a search over `count` blocks may take: every block and three single
-    /// ones, two searches by halves, the two ends, the rest, and the blocks found again.
+    /// ones, two searches by halves, the two ends, the rest, each of two alone, and the
+    /// blocks found again.
     fn at_most(count: usize) -> usize {
         let halvings = usize::BITS as usize - count.leading_zeros() as usize;
-        4 + 2 * halvings + 3
+        4 + 2 * halvings + 5
     }
 
     #[test]
@@ -552,15 +584,14 @@ mod tests {
 
     #[test]
     fn a_program_that_fails_whatever_is_patched_is_told_from_one_bad_patch() {
-        for count in 2..=20u64 {
+        for count in 4..=20u64 {
             let blocks = plan(count);
             let (finding, trials) = find(&blocks, &|_| true);
-            let mut apart = vec![
+            let apart = vec![
                 blocks[0],
                 blocks[blocks.len() / 2],
                 blocks[blocks.len() - 1],
             ];
-            apart.dedup();
             assert_eq!(finding, Finding::AnyPatch(apart), "{count} blocks");
             assert!(trials <= 4, "{count} blocks: {trials} trials");
         }
@@ -573,6 +604,82 @@ mod tests {
                 culprit: Culprit::One(blocks[0]),
                 rest_works: None,
             }
+        );
+    }
+
+    /// Two or three blocks that each break the program are all there is to try: that
+    /// says nothing against each of them being a bad patch. The first is named, and that
+    /// the program still fails without it.
+    #[test]
+    fn a_plan_of_two_or_three_blocks_is_too_small_to_blame_every_rewrite() {
+        for count in 2..=3u64 {
+            let blocks = plan(count);
+            let (finding, _) = find(&blocks, &|_| true);
+            assert_eq!(
+                finding,
+                Finding::Found {
+                    culprit: Culprit::One(blocks[0]),
+                    rest_works: Some(false),
+                },
+                "{count} blocks"
+            );
+        }
+    }
+
+    /// A test that passes once by chance, the first time the bad block is tried alone,
+    /// leads the search to that block and its neighbour as a pair. Each of the two is
+    /// tried alone before a pair is named, and the bad one fails.
+    #[test]
+    fn a_pair_is_not_named_before_each_of_the_two_was_tried_alone_again() {
+        let blocks = plan(16);
+        let bad = blocks[5];
+        let mut asked_alone = 0;
+        let mut trials = Vec::new();
+        let finding = search(&blocks, &PatchFilter::default(), |trial| {
+            let alone = trial.blocks == 1 && trial.filter.allows(bad);
+            if alone {
+                asked_alone += 1;
+            }
+            trials.push(trial.what.clone());
+            Ok::<bool, String>(trial.filter.allows(bad) && !(alone && asked_alone == 1))
+        })
+        .unwrap();
+        assert_eq!(
+            finding,
+            Finding::NotAPair {
+                culprit: Culprit::Two(blocks[4], bad),
+                alone: bad,
+            },
+            "{trials:?}"
+        );
+        assert_eq!(
+            trials.last().unwrap(),
+            &format!("the block at {bad:#x} alone, once more")
+        );
+
+        // A real pair: each alone is tried again and works, and the pair comes last.
+        let (one, other) = (blocks[3], blocks[11]);
+        let mut trials = Vec::new();
+        let finding = search(&blocks, &PatchFilter::default(), |trial| {
+            trials.push(trial.what.clone());
+            Ok::<bool, String>(trial.filter.allows(one) && trial.filter.allows(other))
+        })
+        .unwrap();
+        assert_eq!(
+            finding,
+            Finding::Found {
+                culprit: Culprit::Two(one, other),
+                rest_works: Some(true),
+            }
+        );
+        let n = trials.len();
+        assert_eq!(
+            trials[n - 3..],
+            [
+                format!("the block at {one:#x} alone, once more"),
+                format!("the block at {other:#x} alone, once more"),
+                format!("the blocks at {one:#x} and {other:#x}, once more"),
+            ]
         );
     }
 
