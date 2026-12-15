@@ -1570,6 +1570,16 @@ pub(crate) fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {
     write_output_then(path, bytes, |_| Ok(()))
 }
 
+/// Put a program at `path` the way a rewrite puts its output there: complete or not at
+/// all, as a new file in place of whatever the name stood for, and with the permissions
+/// of an output (what the umask leaves for a new file; who may read and write it for a
+/// file that is replaced). Nothing is written through the name: another name of the same
+/// file, the input of a rewrite among them, keeps what it has.
+pub fn place_program(path: &Path, bytes: &[u8]) -> error::Result<()> {
+    write_output(path, bytes)?;
+    Ok(())
+}
+
 /// [`write_output`] for a Mach-O or universal file: the complete temporary file is ad-hoc
 /// signed before it replaces `path`. A file that `codesign` refuses therefore never appears
 /// at `path`, and a previous output stays as it was.

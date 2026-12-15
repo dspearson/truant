@@ -362,6 +362,66 @@ fn a_program_that_fails_with_any_patch_is_not_blamed_on_one() {
     assert!(!report.contains("found with"), "{report}");
 }
 
+/// The copy of the original that the search starts with is put at `--output` as every
+/// rewrite is: a new file in place of what the name stood for, with the permissions of an
+/// output. Written through the name, it emptied the input where `--output` was a second
+/// name of it, and it carried the permissions of the input.
+#[test]
+fn the_original_is_put_at_the_output_as_a_rewrite_is() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some(subject) = Subject::build() else {
+        return;
+    };
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let before = std::fs::read(&subject.original).unwrap();
+    assert_eq!(mode(&subject.original) & 0o700, 0o700);
+    std::fs::set_permissions(&subject.original, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // A second name of the input.
+    std::fs::hard_link(&subject.original, subject.output()).unwrap();
+    let out = subject.bisect("exit 3", &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(
+        std::fs::read(&subject.original).unwrap(),
+        before,
+        "the input was written to: {}",
+        text(&out.stderr)
+    );
+    assert!(
+        text(&out.stderr).contains("the original program does not pass the test"),
+        "{}",
+        text(&out.stderr)
+    );
+    let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
+    assert_ne!(inode(&subject.original), inode(&subject.output()));
+    assert_eq!(std::fs::read(subject.output()).unwrap(), before);
+
+    // A file that is replaced keeps who may read and write it, and who may read it may
+    // run it.
+    std::fs::set_permissions(subject.output(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let out = subject.bisect("exit 3", &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(mode(&subject.output()), 0o700, "an output that was there");
+
+    // A new file gets what the umask leaves, whatever the input has.
+    std::fs::remove_file(subject.output()).unwrap();
+    let out = Command::new("sh")
+        .args(["-c", r#"umask 077; exec "$@""#, "sh"])
+        .arg(env!("CARGO_BIN_EXE_truant"))
+        .arg(&subject.original)
+        .arg("-o")
+        .arg(subject.output())
+        .args(["--bisect", "exit 3"])
+        .output()
+        .expect("run truant");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(
+        mode(&subject.output()),
+        0o700,
+        "a new output under umask 077"
+    );
+}
+
 /// Nothing to look for: a rewritten program that passes the test, and an original that
 /// does not.
 #[test]

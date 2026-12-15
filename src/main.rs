@@ -520,7 +520,10 @@ fn cmd_bisect(config: &truant::RewriteConfig, command: &str, verbose: bool) -> R
     }
 
     // The original, at the place where every rewrite is put: the test always sees one path.
-    std::fs::copy(input, &output)
+    // It is put there as a rewrite is, a new file in place of what the name stood for. A
+    // copy written through the name would empty the input where --output is a second name
+    // of it (a hard link), and would give the output the permissions of the input.
+    truant::place_program(&output, &image)
         .with_context(|| format!("failed to copy {} to {}", input.display(), output.display()))?;
     let status = run_test(command, &output, verbose)?;
     if !status.success() {
