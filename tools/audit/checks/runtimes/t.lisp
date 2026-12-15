@@ -1,0 +1,7 @@
+(defun fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+(format t "~a ~a ~a " (fib 27) (handler-case (/ 1 (- 1 1)) (division-by-zero () :div0)) (handler-case (car (list-length '(1))) (type-error () :type)))
+(format t "~a " (length (loop for i below 300000 collect (make-string 8))))
+(gc :full t)
+(format t "~a " (handler-case (labels ((f (n) (1+ (f n)))) (f 1)) (storage-condition () :deep)))
+(format t "~a " (sb-thread:join-thread (sb-thread:make-thread (lambda () (fib 22)))))
+(format t "~a ~a~%" (reduce #'+ (sort (loop for i below 50000 collect (mod (* i 7919) 1009)) #'<)) (expt 3 200))

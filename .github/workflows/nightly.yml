@@ -1,0 +1,39 @@
+name: nightly
+
+# The checks on real programs (tools/audit/nightly.sh): system programs, a hook on every
+# function of two of them, and the language runtimes that are installed, each rewritten
+# and compared with the original. They take longer than the test suite and depend on what
+# the runner has installed, so they run on a schedule and by hand, not for every push.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  real-programs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Runtimes to rewrite
+        run: sudo apt-get update && sudo apt-get install -y nodejs ruby sbcl
+      - run: cargo build --release
+      - name: The checks
+        run: |
+          # A rewritten program that crashes is a finding, not a core file.
+          ulimit -c 0
+          TRUANT_AUDIT_DIR="$RUNNER_TEMP/audit" tools/audit/nightly.sh target/release/truant
+      - name: Keep the details of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly
+          path: ${{ runner.temp }}/audit/nightly
+          if-no-files-found: ignore

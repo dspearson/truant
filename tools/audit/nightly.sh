@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# usage: nightly.sh TRUANT [WORKDIR]
+#
+# The checks on real programs as one command: every one rewrites programs of this machine
+# with the release build TRUANT and compares what they do with what the originals do. One
+# line for every check (PASS, FAIL, or SKIP when what it needs is not installed), and an
+# exit status of 1 when one failed. The details of each check are in WORKDIR (default: a
+# directory `nightly` under the audit directory).
+#
+# Run it inside capped.sh on a desktop: a rewritten program that crashes is then no crash
+# report, and one that runs away is killed alone. Settings, all in the environment:
+#   NIGHTLY_BULK     how many programs of /usr/bin the bulk check rewrites and starts with
+#                    --version and --help (default 250; 0 leaves the check out, which is
+#                    right wherever starting any program of /usr/bin is not harmless)
+#   NIGHTLY_TIMEOUT  seconds one run of a runtime may take (default 300)
+#   NIGHTLY_ONLY     names of the checks to run, separated by spaces (default: all)
+here=$(dirname "$(readlink -f "$0")")
+. "$here/lib.sh"
+T=$(readlink -f "${1:?the release build of truant}")
+W="${2:-$AUDIT/nightly}"
+mkdir -p "$W/home" && W=$(readlink -f "$W") || exit 2
+limit="${NIGHTLY_TIMEOUT:-300}"
+failed=0
+
+# A home of its own, and nothing that reports to anyone.
+export HOME="$W/home" DO_NOT_TRACK=1 BUN_ENABLE_CRASH_REPORTING=0 NO_COLOR=1
+
+wanted() { [ -z "${NIGHTLY_ONLY:-}" ] || [[ " $NIGHTLY_ONLY " == *" $1 "* ]]; }
+say() { printf '%-5s %-10s %s\n' "$1" "$2" "$3"; [ "$1" = FAIL ] && failed=1; return 0; }
+
+# One run of a program: everything it prints, and how it ended.
+run() { timeout "$limit" "$@" 2>&1; echo "[exit $?]"; }
+
+# same NAME DIR: the two runs that a check left in DIR are compared.
+same() {
+    if cmp -s "$2/original.txt" "$2/rewritten.txt"; then
+        say PASS "$1" "the same output ($(tail -n 2 "$2/rewritten.txt" | tr '\n' ' ' | cut -c1-90))"
+    else
+        say FAIL "$1" "the rewritten one does something else: diff $2/original.txt $2/rewritten.txt"
+    fi
+}
+
+# library NAME PROGRAM PATTERN ARGUMENTS...: the library of PROGRAM whose name matches
+# PATTERN is rewritten, and PROGRAM ARGUMENTS runs with the installed and with the
+# rewritten library. A program that has no such library is rewritten itself.
+library() {
+    local name="$1" tool="$2" pattern="$3" program lib dir="$W/$1"; shift 3
+    wanted "$name" || return 0
+    program=$(command -v "$tool") || { say SKIP "$name" "$tool is not installed"; return 0; }
+    mkdir -p "$dir"
+    lib=$(ldd "$program" 2>/dev/null | awk -v p="$pattern" '$1 ~ p && $3 ~ /^\// {print $3; exit}')
+    run "$program" "$@" > "$dir/original.txt"
+    if [ -n "$lib" ]; then
+        "$T" "$lib" -o "$dir/$(basename "$lib")" > "$dir/rewrite.txt" 2>&1 ||
+            { say FAIL "$name" "$lib is not rewritten: see $dir/rewrite.txt"; return 0; }
+        LD_LIBRARY_PATH="$dir" run "$program" "$@" > "$dir/rewritten.txt"
+    else
+        "$T" "$program" -o "$dir/$(basename "$program")" > "$dir/rewrite.txt" 2>&1 ||
+            { say FAIL "$name" "$program is not rewritten: see $dir/rewrite.txt"; return 0; }
+        run "$dir/$(basename "$program")" "$@" > "$dir/rewritten.txt"
+    fi
+    same "$name" "$dir"
+}
+
+if wanted workloads; then
+    python3 -I "$here/checks/workloads.py" "$T" "$W/workloads" > "$W/workloads.txt" 2>&1
+    last=$(tail -n 1 "$W/workloads.txt")
+    case "$last" in
+        *", 0 problems") say PASS workloads "$last" ;;
+        *) say FAIL workloads "$last: see $W/workloads.txt" ;;
+    esac
+fi
+
+if wanted bulk && [ "${NIGHTLY_BULK:-250}" != 0 ]; then
+    BULK_OUT="$W/bulk" python3 -I "$here/checks/bulk.py" "$T" "${NIGHTLY_BULK:-250}" > "$W/bulk.txt" 2>&1
+    last=$(tail -n 1 "$W/bulk.txt")
+    # Every program is counted as OK or SKIP when nothing is wrong.
+    if grep -qvE "^[0-9]+ binaries: " "$W/bulk.txt"; then
+        say FAIL bulk "$last: see $W/bulk.txt"
+    else
+        say PASS bulk "$last"
+    fi
+fi
+
+if wanted sweeps; then
+    bash "$here/checks/run-sweeps.sh" "$T" "$W/sweeps" > "$W/sweeps.txt" 2>&1
+    wrong=$(grep -oE 'MISMATCH [0-9]+' "$W/sweeps.txt" | awk '{n += $2} END {print n + 0}')
+    refused=$(grep -oE 'REWRITE-FAIL [0-9]+' "$W/sweeps.txt" | awk '{n += $2} END {print n + 0}')
+    if [ "$(wc -l < "$W/sweeps.txt")" -lt 6 ]; then
+        say FAIL sweeps "the sweeps did not run: see $W/sweeps.txt"
+    elif [ "$wrong" = 0 ]; then
+        say PASS sweeps "a hook on every function of ls and sort, three kinds: 0 behave differently, $refused hooks refused"
+    else
+        say FAIL sweeps "$wrong hooked programs behave differently: see $W/sweeps.txt"
+    fi
+fi
+
+library node node '^libnode' "$here/checks/runtimes/t.js"
+library bun bun '^$' "$here/checks/runtimes/t.js"
+library ruby ruby '^libruby' "$here/checks/runtimes/t.rb"
+library luajit luajit '^libluajit' "$here/checks/runtimes/t.lua"
+
+# The runtime of SBCL is the program; the Lisp it runs is in a core file beside the
+# original, which a copy has to be told about.
+if wanted sbcl; then
+    if sbcl=$(command -v sbcl); then
+        core=$("$sbcl" --noinform --non-interactive --no-sysinit --no-userinit \
+            --eval '(progn (princ sb-ext:*core-pathname*) (terpri))' 2>/dev/null | tail -n 1)
+        lisp=(--core "$core" --noinform --non-interactive --no-sysinit --no-userinit --load "$here/checks/runtimes/t.lisp")
+        mkdir -p "$W/sbcl"
+        run "$sbcl" "${lisp[@]}" > "$W/sbcl/original.txt"
+        if "$T" "$sbcl" -o "$W/sbcl/sbcl" > "$W/sbcl/rewrite.txt" 2>&1; then
+            run "$W/sbcl/sbcl" "${lisp[@]}" > "$W/sbcl/rewritten.txt"
+            same sbcl "$W/sbcl"
+        else
+            say FAIL sbcl "$sbcl is not rewritten: see $W/sbcl/rewrite.txt"
+        fi
+    else
+        say SKIP sbcl "sbcl is not installed"
+    fi
+fi
+
+exit $failed

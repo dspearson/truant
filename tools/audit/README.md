@@ -35,6 +35,16 @@ them inside `capped.sh`, with a release build of truant.
 | `bulk.py TRUANT [N]` | Rewrites N programs of `/usr/bin` and compares `--version` / `--help`. Only on a machine where running every program of `/usr/bin` is harmless: on a desktop, programs that abort without a display each raise a crash report unless the core limit is one byte. |
 | `run-sweeps.sh TRUANT WORKDIR` | A do-nothing hook on every function of `ls` and `sort` (`fde_funcs.py` lists them, `sweep.py` runs them), in the three hook modes, without and with coverage. Refusals with a reason are counted apart from programs that behave differently. |
 
+`nightly.sh TRUANT [WORKDIR]` runs the three of them and, with a fixed script each
+(`checks/runtimes/`), the language runtimes that are installed: Node, Ruby and LuaJIT
+(the library of each is rewritten), bun, and SBCL (the runtime; the Lisp it runs is in a
+core file). It prints one line for every check, `PASS`, `FAIL`, or `SKIP` when what the check
+needs is not installed, and ends with status 1 when one failed; the details are in the
+work directory. `NIGHTLY_ONLY="node sbcl"` picks checks, `NIGHTLY_BULK=0` leaves the bulk
+check out. `.github/workflows/nightly.yml` runs it every night and on request. Not in it:
+the runtime of .NET, a Java virtual machine, the tools of Valgrind and the browsers. Each
+was run by hand during the audit and needs more than one file put in place to run again.
+
 ## Measuring scripts (`measure/`)
 
 Each says in its first lines what it reads and prints. They were written to answer one

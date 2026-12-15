@@ -1251,6 +1251,17 @@ What each CI job does:
   workflow.
 - `lint`: `cargo clippy -- -D warnings` and `cargo fmt --check`.
 
+A second workflow, `nightly`, runs once a night and on request and is no part of a push: it
+builds a release binary and calls `tools/audit/nightly.sh`, the checks on real programs as one
+command. 51 fixed jobs go through 47 rewritten system programs, 250 programs of `/usr/bin` are
+rewritten and started, every function of `ls` and of `sort` gets a hook that does nothing (in
+the three kinds of hook, with and without coverage), and Node, Ruby, LuaJIT, bun and SBCL each
+run a fixed script with their library or themselves rewritten, as far as they are installed.
+Each check prints one line (`PASS`, `FAIL`, or `SKIP` for what is not installed), and one
+failure is an exit status of 1. On the machine the audit was done on, all of them pass (LuaJIT
+is skipped there) and the hook sweeps count 88 hooks that the rewrite refuses with a reason.
+The workflow itself has not run yet. `tools/audit/README.md` describes the scripts.
+
 ### Cross-compiling PE test binaries
 
 PE integration tests require MinGW cross-compilers:
