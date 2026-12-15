@@ -774,7 +774,10 @@ mod tests {
     }
 
     /// The generated C compiles (syntax only), for both the PIE-style and the fixed-address
-    /// executable and with duplicate handlers.
+    /// executable and with duplicate handlers. It is the companion of an ELF file and uses
+    /// what the C library of Linux has (`link.h`, `dl_iterate_phdr`): the C compiler of
+    /// another system has no business with it.
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_generated_source_is_valid_c() {
         use std::io::Write;
