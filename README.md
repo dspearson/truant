@@ -361,9 +361,12 @@ one or more ranges, written `0xSTART-0xEND` (the end is not part of the range), 
 or `0xADDRESS` for the one block whose patch begins there. With `--only`, only blocks that begin
 in one of its ranges are patched; no block that begins in a range of `--exclude` is. Both go by
 the address at which a patch begins, and both are applied to the finished plan: what is safe to
-patch is decided for the whole text first. A choice that leaves no block is an error. They are
-for leaving code alone that must not be touched, and for finding the patch that a program does
-not survive: halve the ranges until one block is left.
+patch is decided for the whole text first. A choice that leaves no block is an error, also when
+it is a hook or the persistent function that takes the last of the blocks chosen. Each option
+can be given more than once, and the ranges add up. Neither can be given with `--no-coverage`,
+which patches no block to choose from. They are for leaving code alone that must not be touched,
+and for finding the patch that a program does not survive: halve the ranges until one block is
+left.
 
 ```
 truant target -o target.cov --only 0x401000-0x420000 --exclude 0x40a3f0

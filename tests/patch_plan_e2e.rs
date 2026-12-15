@@ -48,6 +48,55 @@ fn coverage_inside_a_hook_window_is_dropped() {
     assert_same_behaviour(&original, &rewritten, &[]);
 }
 
+/// A choice of blocks that leaves none to be patched is an error. It was only when the
+/// choice itself left none: here it leaves one, the block four bytes into `f`, and that
+/// one lies in the window of the hook on `f`, which takes it. The rewrite went through
+/// and patched no block, as if nothing had been asked for.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_choice_of_blocks_of_which_a_hook_leaves_none_is_an_error() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let original = asm(dir.path(), "hvc", HOOK_VS_COVERAGE);
+    let f = find_symbol_va(&original, "f").expect("symbol f");
+    let hooks = write_hooks(dir.path(), "hvc", &hook_toml(&["f"]));
+    let output = dir.path().join("hvc.out");
+    let rewrite = |only: (u64, u64), hooked: bool| {
+        let mut config = coverage_config(&original, &output);
+        config.hooks = hooked.then(|| hooks.clone());
+        config.patch_filter.only = vec![only];
+        truant::rewrite(&config)
+    };
+
+    // Without the hook the choice is one block, and it is patched.
+    let alone = rewrite((f, f + 8), false).expect("one block is chosen");
+    assert_eq!(alone.blocks_instrumented, 1);
+    std::fs::remove_file(&output).unwrap();
+
+    let err = rewrite((f, f + 8), true).expect_err("the hook takes the only block chosen");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("leave no block to be patched"), "{msg}");
+    assert!(!output.exists(), "a refused rewrite left an output");
+
+    // Without coverage no block is patched whatever is chosen: there is nothing for the
+    // choice to leave, and the hook is applied.
+    let mut hooks_only = coverage_config(&original, &output);
+    hooks_only.hooks = Some(hooks.clone());
+    hooks_only.no_coverage = true;
+    hooks_only.patch_filter.only = vec![(1, 2)];
+    let applied = truant::rewrite(&hooks_only).expect("hooks alone, with a choice of no block");
+    assert_eq!((applied.blocks_instrumented, applied.hooks_applied), (0, 1));
+    std::fs::remove_file(&output).unwrap();
+
+    // A choice of which something is left goes through, with the hook.
+    let main = find_symbol_va(&original, "main").expect("symbol main");
+    let both = rewrite((f.min(main), f.max(main) + 8), true).expect("blocks of main are left");
+    assert!(both.blocks_instrumented >= 1);
+    assert_same_behaviour(&original, &output, &[]);
+}
+
 /// The persistent-mode entry also displaces code; coverage must not patch inside it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]

@@ -849,8 +849,9 @@ fn rewrite_impl(
             result.blocks.len()
         );
         // What the user asked to have patched, or not patched. The analysis above went by
-        // the whole text all the same.
-        if !config.patch_filter.is_empty() {
+        // the whole text all the same. (Without coverage nothing is patched, and there
+        // is nothing to choose from.)
+        if !config.patch_filter.is_empty() && !config.no_coverage {
             let all = result.blocks.len();
             result
                 .blocks
@@ -1133,6 +1134,7 @@ fn rewrite_impl(
         ),
         _ => None,
     };
+    let chosen = blocks.len();
     let blocks = plan::reconcile(
         blocks,
         &resolved_hooks,
@@ -1141,6 +1143,13 @@ fn rewrite_impl(
     )
     .map_err(|e| TruantError::InvalidConfig(format!("{e:#}")))?
     .blocks;
+    // A choice of blocks that leaves none is an error, also when the last of them go here.
+    if blocks.is_empty() && chosen > 0 && !config.patch_filter.is_empty() {
+        return Err(TruantError::InvalidConfig(format!(
+            "--only / --exclude leave no block to be patched: the {chosen} that they choose \
+             lie where a hook or the persistent function is patched in"
+        )));
+    }
     if binary_format == BinaryFormat::Elf {
         plan::check_return_hook_at_elf_entry(&resolved_hooks, ctx.entry_point())
             .map_err(|e| TruantError::InvalidConfig(format!("{e:#}")))?;
