@@ -22,6 +22,16 @@
  *          called before every instruction, including the trampoline's own save and restore
  *          code, prologues and epilogues, and checks the walk each time.
  *
+ * A walk that starts where the unwinder has no entry (or a wrong one) goes on from whatever
+ * stands on the stack: sooner or later an address in some function, with registers that are
+ * not that function's. The known values in the callee-saved registers are no addresses, so
+ * a function that keeps its frame in `rbp` makes the system's unwinder read through one of
+ * them, and it faults. Which function a wrong walk comes by depends on what the system left
+ * on the stack: Wine 10 faults where Wine 11 does not. In a `step` run that is a walk that
+ * went wrong, and is counted as one (`faulted`); the handler is taken up again where it
+ * started the walk. In a `fault` run every walk has to be right, and such a fault ends the
+ * program.
+ *
  * Lines that start with '#' carry details that differ between the original and the rewritten
  * program (how many instructions ran, whether the fault address has a function table entry).
  * Every other line must be the same for both.
@@ -394,6 +404,7 @@ static struct {
     long with_entry_bad;   /* an entry was found and the walk was wrong: wrong unwind data */
     long no_entry;         /* no entry: the instruction is treated as part of a leaf function */
     long no_entry_bad;     /* ... and that was wrong */
+    long faulted;          /* wrong walks in which the unwinder of the system faulted */
     int bad_count;         /* distinct instructions with a wrong walk */
     uint64_t bad[MAX_BAD]; /* their RVAs */
 } step;
@@ -417,14 +428,27 @@ static int regs_match(const CONTEXT *c) {
            memcmp(&c->Xmm6, magic_xmm6, 16) == 0 && memcmp(&c->Xmm7, magic_xmm7, 16) == 0;
 }
 
+/* A walk of a `step` run that faults is taken up again at `walk_from`, as one that went
+ * wrong: RtlCaptureContext comes back a second time then, which the compiler has to be
+ * told, and what is read after that is static and volatile. */
+NTSYSAPI VOID NTAPI RtlCaptureContext(PCONTEXT) __attribute__((returns_twice));
+static CONTEXT walk_from;
+static volatile int walk_guarded; /* a fault inside the handler is the walk's */
+static volatile int walk_faulted;
+static volatile int walk_frames;
+static volatile int walk_has_entry;
+static int trip_walks;            /* the `trip` run: every walk faults in its first frame */
+
 /* Walk from `c` towards drive_ret. Returns the number of frames walked, or -1. */
-static int walk(CONTEXT *c, int *first_has_entry) {
+static int walk(CONTEXT *c, volatile int *first_has_entry) {
     for (int frames = 0; frames < 8; frames++) {
         if (c->Rip == (uint64_t)drive_ret) return frames;
         if (!stack_ok(c->Rsp)) return -1;
         DWORD64 base = 0;
         PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(c->Rip, &base, NULL);
         if (frames == 0) *first_has_entry = entry != NULL;
+        /* What the unwinder does with a frame register that holds no address. */
+        if (trip_walks) c->Rip = *(volatile uint64_t *)M_RBP;
         if (entry == NULL) {
             /* What the system does for an address without an entry: a leaf function. */
             c->Rip = *(uint64_t *)c->Rsp;
@@ -442,6 +466,12 @@ static int walk(CONTEXT *c, int *first_has_entry) {
 static LONG CALLBACK on_exception(PEXCEPTION_POINTERS info) {
     DWORD code = info->ExceptionRecord->ExceptionCode;
     CONTEXT *live = info->ContextRecord;
+    if (in_handler && walk_guarded) {
+        walk_guarded = 0;
+        walk_faulted = 1;
+        *live = walk_from;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (in_handler) {
         /* Where it happened and what address it was about say whose fault it is: the
          * unwinder of the system's, or an entry that sent it somewhere. */
@@ -479,9 +509,19 @@ static LONG CALLBACK on_exception(PEXCEPTION_POINTERS info) {
         if (live->Rip == (uint64_t)drive_ret) return EXCEPTION_CONTINUE_EXECUTION;
         in_handler = 1;
         CONTEXT c = *live;
-        int has_entry = 0;
-        int frames = walk(&c, &has_entry);
-        int good = frames >= 0 && c.Rsp == expect_rsp && regs_match(&c);
+        walk_has_entry = 0;
+        walk_frames = -1;
+        walk_faulted = 0;
+        RtlCaptureContext(&walk_from);
+        if (!walk_faulted) {
+            walk_guarded = 1;
+            walk_frames = walk(&c, &walk_has_entry);
+            walk_guarded = 0;
+        } else {
+            step.faulted++;
+        }
+        int has_entry = walk_has_entry;
+        int good = walk_frames >= 0 && c.Rsp == expect_rsp && regs_match(&c);
         step.steps++;
         if (!has_entry) step.no_entry++;
         if (good) {
@@ -519,17 +559,19 @@ static void run_step(const char *name, void *fn, void *good_arg) {
     mode = MODE_IDLE;
     printf("step  %-10s returned=%llx clobbered=%llx wrong_with_entry=%ld\n", name,
            (unsigned long long)last_rax, (unsigned long long)mask, step.with_entry_bad);
-    printf("# step  %-10s steps=%ld ok=%ld no_entry=%ld no_entry_bad=%ld bad=", name, step.steps,
-           step.ok, step.no_entry, step.no_entry_bad);
+    printf("# step  %-10s steps=%ld ok=%ld no_entry=%ld no_entry_bad=%ld faulted=%ld bad=", name,
+           step.steps, step.ok, step.no_entry, step.no_entry_bad, step.faulted);
     for (int i = 0; i < step.bad_count; i++)
         printf("%s%llx", i ? "," : "", (unsigned long long)step.bad[i]);
     printf("\n");
 }
 
-/* Usage: probe behind | first | step
+/* Usage: probe behind | first | step | trip
  *   behind  faults at instructions behind the prologue of their function (and in leaf code)
  *   first   faults in the first block of a function, with the prologue partly run
- *   step    every function single-stepped from its first instruction to its return */
+ *   step    every function single-stepped from its first instruction to its return
+ *   trip    one function single-stepped, and every walk made to fault, as the unwinder of
+ *           the system does when a walk has gone wrong */
 int main(int argc, char **argv) {
     static uint64_t words[2] = {41, 1};
     static int ints[2] = {40, 2};
@@ -566,8 +608,12 @@ int main(int argc, char **argv) {
         run_step("c_leaf", c_leaf, ints);
         run_step("c_o2", call_c_o2, &c_good);
         run_step("c_o0", call_c_o0, &c_good);
+    } else if (!strcmp(group, "trip")) {
+        trip_walks = 1;
+        run_step("body", f_body, words);
+        trip_walks = 0;
     } else {
-        printf("usage: probe behind|first|step\n");
+        printf("usage: probe behind|first|step|trip\n");
         return 2;
     }
     printf("done\n");

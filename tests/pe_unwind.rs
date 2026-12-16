@@ -1683,11 +1683,14 @@ fn the_system_unwinder_as_published_agrees_with_the_original_everywhere() {
             "{name}: {with_entry} of {displaced} displaced instructions behind a prologue \
              have an entry"
         );
+        // (A block that starts inside a prologue or an epilogue is not linked either, and
+        // the instruction in front of it is read through its patch as well.)
+        let unlinked = report.sites - report.linked_sites;
         assert!(
-            report.misread <= 2 * (body - linked),
+            report.misread <= 2 * unlinked,
             "{name}: {} instructions read differently for {} unlinked blocks",
             report.misread,
-            body - linked
+            unlinked
         );
         // Wherever the unwinder is still wrong in a trampoline, that is a documented gap.
         assert!(
@@ -1868,8 +1871,43 @@ fn single_stepping_finds_the_unwinder_wrong_only_in_the_documented_gaps() {
             *gaps.entry(gap).or_default() += 1;
         }
     }
-    eprintln!("instructions stepped through at which the unwinder is wrong: {gaps:?}");
+    // A wrong walk goes on from whatever stands on the stack, and what the unwinder of the
+    // system makes of that is its own affair: it may fault (the probe says when), and
+    // that is then a wrong walk like the others, at one of the same instructions.
+    let faulted: u64 = rewritten
+        .details
+        .keys()
+        .map(|what| rewritten.count(what, "faulted"))
+        .sum();
+    eprintln!(
+        "instructions stepped through at which the unwinder is wrong: {gaps:?}; in {faulted} of \
+         the walks from them the unwinder of the system faulted"
+    );
     assert!(gaps[&Gap::RestoreCode] >= 3 * rewritten.details.len());
+}
+
+/// A walk that has gone wrong hands the unwinder of the system registers that hold no
+/// addresses, and it can fault on them: Wine 10 did, in a single-step run of the rewritten
+/// probe, where Wine 11 does not. Such a walk is a wrong one and not the end of the run.
+/// Here every walk is made to fault the same way, in the original and in the rewritten
+/// program, and both run to their end with every walk counted.
+#[test]
+fn a_walk_in_which_the_unwinder_faults_is_counted_and_the_run_goes_on() {
+    let Some(probe) = probe() else {
+        return;
+    };
+    if !common::require_wine_pe(false) {
+        return;
+    }
+    for exe in [&probe.original, &probe.rewritten] {
+        let run = run_probe(exe, "trip");
+        let steps = run.count("step body", "steps");
+        assert!(steps > 0, "nothing was stepped through");
+        assert_eq!(run.count("step body", "faulted"), steps);
+        assert_eq!(run.count("step body", "ok"), 0);
+        // Whether the address a walk started at has an entry is known all the same.
+        assert!(run.count("step body", "no_entry") < steps);
+    }
 }
 
 // ---------------------------------------------------------------------------------------
