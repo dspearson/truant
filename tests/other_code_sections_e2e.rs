@@ -12,7 +12,10 @@
 //! nine-byte patch, in `librustc_driver` a jump table was read up to its first entry for
 //! `.text.cold` and a case behind that entry lay in a patch.
 //!
-//! The fixture has both, written by hand so that they go wrong for certain.
+//! The fixture has both, written by hand so that they go wrong for certain. It has a part
+//! that comes back by way of an address it takes as well: such a place is kept whole like
+//! one that is branched to. It is not code for certain, though, and a second program has
+//! what else such an address can be: that of a table in the text.
 
 #![cfg(all(
     target_os = "linux",
@@ -106,4 +109,94 @@ fn code_that_is_not_instrumented_is_named() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{said}");
     assert!(!said.contains("other sections"), "{said}");
+}
+
+/// A table in the text that only code in another section reads. The table lies between
+/// two functions; a byte of data in front of it decodes together with it, and its own two
+/// bytes, decoded from where the table begins, are a jump into the first instruction of
+/// the function behind it.
+#[cfg(target_arch = "x86_64")]
+const TABLE_IN_TEXT: &str = r#"
+#include <stdio.h>
+
+int table_byte(long which);
+long behind(void);
+
+__asm__(
+    "    .text\n"
+    "    .balign 16\n"
+    "    .byte 0xb8\n"                  /* with what follows: mov $0x90900eeb, %eax */
+    "table_in_text:\n"
+    "    .byte 0xeb, 0x0e\n"            /* from here: jmp behind+1 */
+    "    .fill 13, 1, 0x90\n"
+    "    .globl behind\n"
+    "    .type behind, @function\n"
+    "behind:\n"
+    "    movabs $0x1122334455667788, %rax\n"
+    "    ret\n"
+    "    .size behind, .-behind\n"
+    "\n"
+    "    .section cold_parts,\"ax\",@progbits\n"
+    "    .globl table_byte\n"
+    "    .type table_byte, @function\n"
+    "table_byte:\n"
+    "    lea  table_in_text(%rip), %rdx\n"
+    "    movzbl (%rdx,%rdi), %eax\n"
+    "    ret\n"
+    "    .size table_byte, .-table_byte\n"
+    "    .text\n");
+
+int main(void) {
+    printf("%x %x %lx\n", table_byte(0), table_byte(1), behind());
+    return 0;
+}
+"#;
+
+/// What code in another section takes the address of is no code for certain: the second
+/// look at the plan follows the code from what is, and a table is not followed. Followed,
+/// this one jumped into the function behind it, and the patch at the start of that
+/// function was withdrawn for it.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_table_that_another_section_reads_is_not_followed_as_code() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    for pie in ["-no-pie", "-pie"] {
+        let dir = test_dir();
+        let original = compile_bin_flags(dir.path(), "table", TABLE_IN_TEXT, &["-O1", pie]);
+        let rewritten = dir.path().join("table.cov");
+        let out = Command::new(env!("CARGO_BIN_EXE_truant"))
+            .arg(&original)
+            .arg("-o")
+            .arg(&rewritten)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("run truant");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{pie}: {said}");
+        assert!(said.contains("cold_parts ("), "{pie}: {said}");
+        assert!(!said.contains("withdrawn"), "{pie}: {said}");
+        assert_same_behaviour(&original, &rewritten, &[]);
+
+        // The function behind the table has its patch, and the table is what it was.
+        let before = std::fs::read(&original).unwrap();
+        let after = std::fs::read(&rewritten).unwrap();
+        let elf = goblin::elf::Elf::parse(&before).unwrap();
+        let behind = elf
+            .syms
+            .iter()
+            .find(|symbol| elf.strtab.get_at(symbol.st_name) == Some("behind"))
+            .expect("the symbol `behind`");
+        let segment = elf
+            .program_headers
+            .iter()
+            .find(|ph| (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&behind.st_value))
+            .expect("the function is in a segment");
+        let at = (behind.st_value - segment.p_vaddr + segment.p_offset) as usize;
+        assert_eq!(before[at..at + 2], [0x48, 0xB8], "{pie}: movabs");
+        assert_eq!(after[at], 0xE9, "{pie}: no patch at the start of `behind`");
+        assert_eq!(before[at - 16..at], after[at - 16..at], "{pie}: the table");
+        assert_eq!(before[at - 16..at - 13], [0xB8, 0xEB, 0x0E], "{pie}");
+    }
 }

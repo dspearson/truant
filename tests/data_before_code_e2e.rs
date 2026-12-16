@@ -21,6 +21,12 @@
 //! calls and whose address the code hands on (as the start-up code hands `main` to the C
 //! library), and tables in the text whose addresses the code takes as well. An address
 //! leads on only where what it leads to passes for code.
+//!
+//! In a third program the code that takes those addresses is in a section of its own,
+//! beside `.text`. What such code branches to and calls is entered for certain. What it
+//! takes the address of is a function or a table like everything else whose address is
+//! taken, and it was all taken for code that runs: a table in the text that only code in
+//! another section reads had a patch written over it.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod common;
@@ -525,5 +531,160 @@ fn an_address_that_the_code_takes_leads_on_where_code_lies() {
             led_on >= 1 && (1..=2).contains(&not),
             "{name}: {led_on} led on, {not} not"
         );
+    }
+}
+
+/// A function that nothing in the text names, and two tables in the text. The code that
+/// takes their addresses is in a section of its own: of the function to jump there, of
+/// the first table to read through it, of the second to hand it on.
+const ELSEWHERE: &str = r#"
+long doubled(long number);
+long nth(long which);
+const char *the_words(void);
+
+__asm__(
+    ".text\n"
+    ".globl _start\n"
+    "_start:\n"
+    "    xorl %ebp, %ebp\n"
+    "    andq $-16, %rsp\n"
+    "    call run\n"
+    "    movl %eax, %edi\n"
+    "    movl $231, %eax\n"              /* exit_group */
+    "    syscall\n"
+    "    hlt\n"
+
+    /* Nothing in the text calls this, jumps to it or takes its address. */
+    ".balign 16\n"
+    ".globl twice\n"
+    ".type twice, @function\n"
+    "twice:\n"
+    "    leaq 0x100(%rdi,%rdi), %rax\n"
+    "    subq $0x100, %rax\n"
+    "    ret\n"
+    ".size twice, .-twice\n"
+
+    ".balign 16\n"
+    "like_code:\n"                       /* what `twice` begins with, and a return */
+    "    .byte 0x48, 0x8d, 0x84, 0x3f, 0x00, 0x01, 0x00, 0x00, 0xc3\n"
+    "words:\n"
+    "    .ascii \"look, no code\\n\"\n"
+    "tables_end:\n"
+
+    ".section elsewhere,\"ax\",@progbits\n"
+    ".globl doubled\n"
+    "doubled:\n"                         /* `twice`, by way of its address */
+    "    leaq twice(%rip), %rax\n"
+    "    jmp *%rax\n"
+    ".globl nth\n"
+    "nth:\n"                             /* a byte of the first table */
+    "    leaq like_code(%rip), %rdx\n"
+    "    movzbl (%rdx,%rdi), %eax\n"
+    "    ret\n"
+    ".globl the_words\n"
+    "the_words:\n"                       /* the second table, handed on */
+    "    leaq words(%rip), %rax\n"
+    "    ret\n"
+    ".text\n"
+);
+
+static void put(const char *text, long length)
+{
+    long done;
+    __asm__ volatile("syscall" : "=a"(done) : "a"(1L), "D"(1L), "S"(text), "d"(length)
+                     : "rcx", "r11", "memory");
+}
+
+__attribute__((noinline)) static void put_number(const char *what, long value)
+{
+    char digits[24];
+    int at = sizeof digits;
+    long length = 0;
+    digits[--at] = '\n';
+    do {
+        digits[--at] = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    while (what[length])
+        length++;
+    put(what, length);
+    put(digits + at, sizeof digits - at);
+}
+
+int run(void)
+{
+    put_number("twice ", doubled(21));
+    for (long i = 0; i < 4; i++)
+        put_number("nth ", nth(i));
+    put(the_words(), 14);
+    return 0;
+}
+"#;
+
+const ELSEWHERE_SAYS: &str = "twice 42\nnth 72\nnth 141\nnth 132\nnth 63\nlook, no code\n";
+
+/// What code in another section takes the address of is asked like what the text's own
+/// code takes the address of: the function is instrumented, and the tables stay what
+/// they are.
+#[test]
+fn an_address_that_code_in_another_section_takes_is_asked_as_well() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    for (name, flags) in BUILDS {
+        let dir = test_dir();
+        let (linked, original) = build_of(ELSEWHERE, dir.path(), name, flags);
+        let want = run_capture(&original, &[]);
+        assert_eq!(
+            (String::from_utf8_lossy(&want.stdout).as_ref(), want.code),
+            (ELSEWHERE_SAYS, Some(0)),
+            "{name}, the original: {}",
+            want.describe()
+        );
+        // The fixture is what it says: the linker kept the section apart, and the file
+        // names none of its functions.
+        let image = std::fs::read(&original).unwrap();
+        let elf = goblin::elf::Elf::parse(&image).unwrap();
+        let section = |wanted: &str| {
+            elf.section_headers
+                .iter()
+                .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(wanted))
+                .unwrap_or_else(|| panic!("{name}: no section {wanted}"))
+        };
+        let executable = u64::from(goblin::elf::section_header::SHF_EXECINSTR);
+        assert!(section("elsewhere").sh_flags & executable != 0, "{name}");
+        let text = section(".text");
+        let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
+        let named = truant::elf_targets::named_function_ranges(&image, start, end);
+        assert_eq!(
+            truant::elf_targets::between_functions(named, start, end),
+            None,
+            "{name}"
+        );
+
+        let rewritten = dir.path().join(format!("{name}.cov"));
+        rewrite_coverage(&original, &rewritten);
+        assert_same_behaviour(&original, &rewritten, &[]);
+
+        let after = std::fs::read(&rewritten).unwrap();
+        let with_symbols = std::fs::read(&linked).unwrap();
+        // The function that only the other section names is instrumented.
+        let (at, size) = in_file(&with_symbols, "twice");
+        assert!(size > 8, "{name}: {size}");
+        assert!(
+            (at..at + size).any(|byte| after[byte] != image[byte]),
+            "{name}: `twice` has no patch"
+        );
+        // The tables are as they were, the one that would pass for code as well.
+        let tables = in_file(&with_symbols, "like_code").0..in_file(&with_symbols, "tables_end").0;
+        assert_eq!(tables.len(), 9 + 14, "{name}: {tables:?}");
+        assert!(
+            after[tables.clone()] == image[tables],
+            "{name}: a table was patched"
+        );
+
+        // The address of the function led on and that of the words did not; the table
+        // that memory is read through is not asked.
+        assert_eq!(led_on_and_not(&says_of(&original)), (1, 1), "{name}");
     }
 }

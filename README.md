@@ -738,10 +738,12 @@ Things to know:
   machine code of a .NET program ahead of time puts all of it into `__managedcode`; a program
   can name a section itself. truant says how much such code a file has and where (as a warning
   when it is a twentieth of `.text` or more). That code reports no coverage. It is read all the
-  same: the places where it branches into `.text` are found, a jump table is read on over its
-  entries for the other sections, and no patch is put across any of them. In the two big
-  libraries of the Rust compiler, which BOLT has laid out, three quarters and more of the code
-  are outside `.text`.
+  same: the places where it branches into `.text` and the addresses of `.text` that it takes are
+  found, a jump table is read on over its entries for the other sections, and no patch is put
+  across any of them. Only what it branches to or calls is code for certain; an address that it
+  takes is that of a function or of a table, as in `.text` itself. In the two big libraries of
+  the Rust compiler, which BOLT has laid out, three quarters and more of the code are outside
+  `.text`.
 - A patch does not have to stand at the start of its block. A window is refused when its bytes
   would contain a `call` that is not its last instruction, and, in a function with an indirect
   jump whose targets cannot be worked out, when it covers more than one instruction (it could
@@ -792,21 +794,24 @@ Things to know:
   from symbols, relocations and jump tables.
 - In an ELF file for x86-64 that names less than half of its text, only what the known entries
   lead to is taken for code. Entered for certain are the entry point, what a symbol or an
-  unwind table does name, landing pads, the places where other code sections enter the text,
-  and tracing probes. From them an instruction is reached when the one in front of it runs on
-  into it, when a reached instruction branches to it or calls it, and when a reached jump goes
-  to it through a table. What nothing leads to is left as it is and reports no coverage.
-  - An address that the code takes (`lea`, and in a program at a fixed address a `mov` or
-    `push` of a number that is an address of the text) or that the data of the file holds (a
-    pointer, a relocation, a symbol without a type) is the address of a function in most
-    cases: `main`, which the start-up code hands to the C library, a callback, a function
-    literal. It can be that of a table in the text as well. It leads on when what it leads to
-    passes for code. It does not pass when the code reads memory through the address right
-    away, or reads what lies there; when what lies there decodes as something that the code of
-    a program does not contain (an instruction for the kernel alone or for ports, a far jump,
-    two zero bytes) or runs on into bytes that are no instruction; when it jumps to or calls a
-    place where no instruction begins or that is not code of the file; or when it lies across a
-    place that is known to be entered.
+  unwind table does name, landing pads, the places that the code of other sections branches to
+  or calls, and tracing probes. From them an instruction is reached when the one in front of it
+  runs on into it, when a reached instruction branches to it or calls it, and when a reached
+  jump goes to it through a table. What nothing leads to is left as it is and reports no
+  coverage.
+  - An address that the code takes, in the text or in another code section (`lea`, and in a program
+    at a fixed address a `mov` or `push` of a number that is an address of the text), or that the
+    data of the file holds (a pointer, a relocation, a symbol without a type) is the address of a
+    function in most cases: `main`, which the start-up code hands to the C library, a callback, a
+    function literal. It can be that of a table in the text as well. It leads on when what it leads
+    to passes for code. It does not pass when the code reads memory through the address right away,
+    or reads what lies there; when what lies there decodes as something that the code of a program
+    does not contain (an instruction for the kernel alone or for ports, a far jump, two zero bytes)
+    or runs on into bytes that are no instruction; when it jumps to or calls a place where no
+    instruction begins or that is not code of the file; or when it lies across a place that is known
+    to be entered. (What another code section takes the address of was entered for certain once,
+    like what it branches to: a table in the text that only such code read was taken for code that
+    runs, and a patch went over it.)
   - The rewrite says how much of the text it takes for code (`... is taken for code (N of M
     bytes)`), how many such addresses led on and how many did not, and it warns when less than
     half of the text is reached. In `busybox` 99% of the text is reached (24,554 blocks, of
@@ -1256,7 +1261,7 @@ behind a pipe from being started.
 | `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
 | `data_in_function_e2e` | A function with a byte of data in it that the code jumps over: the patch that the sweep, out of step behind that byte, plans in the middle of an instruction is withdrawn, and the program computes what it computed |
 | `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so; the original is put at the output as a new file (a second name of the input keeps the input) with the permissions of an output |
-| `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes |
+| `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes; the same where the code that takes them is in another section |
 | `own_address_e2e` | Code that takes the address of its own first instructions: a function that hands itself to another, and a program of the large position-independent model (which finds its GOT that way), built at three optimisation levels, behave as they did |
 | `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |

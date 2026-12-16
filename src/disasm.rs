@@ -279,7 +279,9 @@ pub fn find_basic_blocks(
 
     // Code in other sections is not instrumented, but it enters the text: the cold part of
     // a function jumps back into the middle of the part it was split from. Those places
-    // are entries like the branch targets of the text itself.
+    // are entries like the branch targets of the text itself. What such code takes the
+    // address of is an entry too, and no more than that: it may be a function, and it may
+    // be a table in the text.
     let scan = x86_blocks::OtherCodeScan {
         text: &region,
         text_sweep: &swept,
@@ -289,10 +291,10 @@ pub fn find_basic_blocks(
         bitness: 64,
         absolute_addresses,
     };
-    let mut from_other_code: BTreeSet<u64> = BTreeSet::new();
+    let mut from_other_code = x86_blocks::FromOtherCode::default();
     for (other, other_hints) in other_code.iter().zip(&hints_of_others) {
         let bytes = &data[other.region.file_offset..other.region.file_offset + other.region.size];
-        from_other_code.extend(x86_blocks::targets_from_other_code(
+        from_other_code.add(x86_blocks::targets_from_other_code(
             &scan,
             bytes,
             other.region.va,
@@ -318,8 +320,13 @@ pub fn find_basic_blocks(
     let between =
         elf_targets::between_functions(hints.function_ranges.clone(), region.va, region.end());
     let reached = between.is_none().then(|| {
-        let also: BTreeSet<u64> = from_other_code.union(&probes).copied().collect();
-        x86_blocks::reached_from(&scan, &hints.seeds, &hints.certain, &also)
+        x86_blocks::reached_from(
+            &scan,
+            &hints.seeds,
+            &hints.certain,
+            &probes,
+            &from_other_code,
+        )
     });
     let of_the_whole_sweep;
     let (mut entries, boundaries, tables) = match &reached {
@@ -348,6 +355,7 @@ pub fn find_basic_blocks(
     };
     let tainted = x86_blocks::tainted_ranges(&tables.unresolved, &hints.function_starts, &region);
     let entered_from_other_code = from_other_code
+        .names
         .iter()
         .filter(|&&target| entries.insert(target))
         .count();
@@ -488,11 +496,12 @@ pub fn find_basic_blocks(
     );
     // A second look at the plan: the code is followed from the entries that are certain,
     // and a patch that does not agree with where its instructions begin and end is
-    // withdrawn.
+    // withdrawn. (Of what other code sections name, only what they branch to and call is
+    // certain.)
     let certain: BTreeSet<u64> = hints
         .certain
         .iter()
-        .chain(&from_other_code)
+        .chain(&from_other_code.enters)
         .chain(&probes)
         .copied()
         .collect();

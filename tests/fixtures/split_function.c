@@ -15,11 +15,13 @@
 
 int classify(int x);
 int pick(unsigned i);
+int through(int x);
 
 #if defined(__x86_64__)
 
 /* classify(x): 42 when x is negative (the cold part), 1 otherwise.
- * pick(i), i < 4: 10, 99 (the cold part), 7, 10. */
+ * pick(i), i < 4: 10, 99 (the cold part), 7, 10.
+ * through(x): as classify, but its cold part comes back by way of an address it takes. */
 __asm__(
     "    .text\n"
     "    .globl classify\n"
@@ -51,10 +53,25 @@ __asm__(
     "    ret\n"
     "    .size pick, .-pick\n"
     "\n"
+    "    .globl through\n"
+    "    .type through, @function\n"
+    "through:\n"
+    "    test %edi, %edi\n"
+    "    js   .Lthrough_cold\n"
+    "    xor  %eax, %eax\n"         /* a basic block starts here, two bytes long ... */
+    ".Lthrough_back:\n"
+    "    add  $1, %eax\n"           /* ... and the cold part comes back here */
+    "    ret\n"
+    "    .size through, .-through\n"
+    "\n"
     "    .section cold_parts,\"ax\",@progbits\n"
     ".Lclassify_cold:\n"
     "    mov  $41, %eax\n"
     "    jmp  .Lclassify_back\n"
+    ".Lthrough_cold:\n"
+    "    mov  $41, %eax\n"
+    "    lea  .Lthrough_back(%rip), %rdx\n" /* no branch names the place: its address is taken */
+    "    jmp  *%rdx\n"
     ".Lpick_1:\n"
     "    mov  $99, %eax\n"
     "    ret\n"
@@ -103,6 +120,11 @@ int pick(unsigned i) {
     return values[i & 3];
 }
 
+/* Nor can an address that is taken. */
+int through(int x) {
+    return x < 0 ? 42 : 1;
+}
+
 #endif
 
 int main(int argc, char **argv) {
@@ -111,5 +133,6 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < 4; i++)
         printf("%d ", pick(i));
     printf("\n");
+    printf("%d %d %d %d\n", through(5), through(-3), through(0), through(extra));
     return 0;
 }

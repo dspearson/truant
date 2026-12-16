@@ -550,9 +550,38 @@ pub struct OtherCodeScan<'a> {
     pub absolute_addresses: bool,
 }
 
-/// The addresses in the text that code in another section of the file enters: what it
-/// branches to and calls, what it takes the address of, and what it jumps to through a
-/// table.
+/// What the code of another section of the file does with the text: see
+/// [`targets_from_other_code`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FromOtherCode {
+    /// Where it goes: what it branches to and what it calls.
+    pub enters: BTreeSet<u64>,
+    /// Where it may go: an address that it takes the way the address of a function is
+    /// taken ([`address_taken`]) and does not read memory through right away, and what a
+    /// table names that may be one of its jump tables. Such an address is that of a
+    /// function in most cases, and can be that of a table in the text, or a number.
+    pub may_enter: BTreeSet<u64>,
+    /// What it takes the address of with `lea`, whatever it does with the address then:
+    /// a place that the code means, a function or a table.
+    pub taken_by_lea: BTreeSet<u64>,
+    /// Every address of the text that it names, those above among them. No patch lies
+    /// across one.
+    pub names: BTreeSet<u64>,
+}
+
+impl FromOtherCode {
+    /// Takes in what one more section does.
+    pub fn add(&mut self, other: FromOtherCode) {
+        self.enters.extend(other.enters);
+        self.may_enter.extend(other.may_enter);
+        self.taken_by_lea.extend(other.taken_by_lea);
+        self.names.extend(other.names);
+    }
+}
+
+/// What code in another section of the file does with the text: where it goes (what it
+/// branches to and calls), where it may go (what it takes the address of, what it may
+/// jump to through a table), and every address of the text that it names at all.
 ///
 /// A file can keep code outside the section the rewrite works on: BOLT and
 /// `-z keep-text-section-prefix` put the cold parts of functions into sections of their
@@ -560,21 +589,31 @@ pub struct OtherCodeScan<'a> {
 /// jumps back into the middle of the functions it was split from, and a patch must not
 /// cut through such a place any more than through a branch target of the text itself.
 ///
+/// The kinds are told apart because only the first is code for certain. An address that
+/// is taken is as often that of a table as that of a function, in this code as in the
+/// text's own ([`reached_from`]); and the tables that are read here are every table that
+/// the instructions in front of a jump name ([`table_candidates`]), the one the jump goes
+/// through or not.
+///
 /// `code` is the other section, mapped at `va`; `seeds` are addresses in it that are known
 /// to start code (functions, landing pads), where decoding resumes after bytes that are
-/// no instruction. Nothing of the section is kept but the targets.
+/// no instruction. Nothing of the section is kept but the addresses.
 pub fn targets_from_other_code(
     scan: &OtherCodeScan<'_>,
     code: &[u8],
     va: u64,
     seeds: &BTreeSet<u64>,
-) -> BTreeSet<u64> {
+) -> FromOtherCode {
     let text = scan.text;
     let other_code = Ranges::new(scan.other_code.to_vec());
     let end = va.saturating_add(code.len() as u64);
-    let mut targets = BTreeSet::new();
+    let mut found = FromOtherCode::default();
     // The instructions before the current one, for the search for a jump table.
     let mut lookback: Vec<Instruction> = Vec::with_capacity(2 * JUMP_LOOKBACK);
+    // The addresses that were put into a register and of which it is not known yet what
+    // is done with them: the address, the register, and how many more instructions are
+    // looked at (as [`addresses_memory_next`] does for the text).
+    let mut held: Vec<(u64, Register, usize)> = Vec::new();
     let mut decoder = Decoder::with_ip(scan.bitness, code, va, DecoderOptions::NONE);
     while decoder.can_decode() {
         let here = va + decoder.position() as u64;
@@ -582,6 +621,9 @@ pub fn targets_from_other_code(
         if instr.is_invalid() {
             // On to the next address known to be code; never guess byte by byte.
             lookback.clear();
+            found
+                .may_enter
+                .extend(held.drain(..).map(|(address, ..)| address));
             match seeds.range(here + 1..end).next() {
                 Some(&next) if decoder.set_position((next - va) as usize).is_ok() => {
                     decoder.set_ip(next);
@@ -599,9 +641,33 @@ pub fn targets_from_other_code(
             _ => false,
         };
         if branches && text.contains(instr.near_branch_target()) {
-            targets.insert(instr.near_branch_target());
+            found.enters.insert(instr.near_branch_target());
         }
-        pointers_taken(&instr, text, scan.absolute_addresses, &mut targets);
+        // What this instruction does with the addresses that the ones before it took: one
+        // that memory is read through is that of a table.
+        held.retain_mut(|(address, register, left)| {
+            let done_with_it = use_of_an_address(&instr, *register);
+            *left -= 1;
+            if done_with_it.is_none() && *left > 0 {
+                return true;
+            }
+            if done_with_it != Some(true) {
+                found.may_enter.insert(*address);
+            }
+            false
+        });
+        pointers_taken(&instr, text, scan.absolute_addresses, &mut found.names);
+        if let Some(taken) = address_taken(&instr, text, scan.absolute_addresses) {
+            if instr.mnemonic() == Mnemonic::Lea {
+                found.taken_by_lea.insert(taken.address);
+            }
+            match taken.into {
+                Some(register) => held.push((taken.address, register, USE_AHEAD)),
+                None => {
+                    found.may_enter.insert(taken.address);
+                }
+            }
+        }
         let recent = &lookback[lookback.len().saturating_sub(JUMP_LOOKBACK)..];
         if let Some(candidates) = table_candidates(&instr, recent, text) {
             for table in candidates {
@@ -613,7 +679,7 @@ pub fn targets_from_other_code(
                     &other_code,
                     None,
                 );
-                targets.extend(entries);
+                found.may_enter.extend(entries);
             }
         }
 
@@ -622,7 +688,12 @@ pub fn targets_from_other_code(
         }
         lookback.push(instr);
     }
-    targets
+    found
+        .may_enter
+        .extend(held.into_iter().map(|(address, ..)| address));
+    found.names.extend(found.enters.iter().copied());
+    found.names.extend(found.may_enter.iter().copied());
+    found
 }
 
 /// Jump table targets found, and the indirect jumps whose targets are still unknown.
@@ -1783,43 +1854,53 @@ fn address_taken(
     text.contains(address).then_some(Taken { address, into })
 }
 
+/// How many instructions behind the one that takes an address are looked at for what is
+/// done with it.
+const USE_AHEAD: usize = 12;
+
 /// True if one of the instructions that follow instruction `at` in a row reads or writes
 /// memory at an address made from `register`, before the register is given another value
 /// and before the row ends at a jump or a call. That is what is done with the address of
 /// a table, not with that of a function: `lea rdx, [rip+table]`, `mov eax, [rdx+rax*4]`.
 fn addresses_memory_next(insns: &[Instruction], at: usize, register: Register) -> bool {
-    /// How far the use of an address is looked for.
-    const AHEAD: usize = 12;
-    let same = |r: Register| r != Register::None && r.full_register() == register;
-    for pair in insns[at..].windows(2).take(AHEAD) {
+    for pair in insns[at..].windows(2).take(USE_AHEAD) {
         let (before, instr) = (&pair[0], &pair[1]);
         if instr.ip() != before.next_ip() {
             return false;
         }
-        let memory = (0..instr.op_count()).any(|n| instr.op_kind(n) == OpKind::Memory);
-        if memory
-            && instr.mnemonic() != Mnemonic::Lea
-            && (same(instr.memory_base()) || same(instr.memory_index()))
-        {
-            return true;
-        }
-        let replaced = instr.op0_kind() == OpKind::Register
-            && same(instr.op0_register())
-            && matches!(
-                instr.mnemonic(),
-                Mnemonic::Mov
-                    | Mnemonic::Lea
-                    | Mnemonic::Pop
-                    | Mnemonic::Movzx
-                    | Mnemonic::Movsx
-                    | Mnemonic::Movsxd
-                    | Mnemonic::Xchg
-            );
-        if replaced || instr.flow_control() != FlowControl::Next {
-            return false;
+        if let Some(reads) = use_of_an_address(instr, register) {
+            return reads;
         }
     }
     false
+}
+
+/// What `instr` does with the address that `register` (a full register) holds, as far as
+/// [`addresses_memory_next`] asks: `Some(true)` if it reads or writes memory at an address
+/// made from it, `Some(false)` if it gives the register another value or is a jump or a
+/// call, and `None` if it is neither.
+fn use_of_an_address(instr: &Instruction, register: Register) -> Option<bool> {
+    let same = |r: Register| r != Register::None && r.full_register() == register;
+    let memory = (0..instr.op_count()).any(|n| instr.op_kind(n) == OpKind::Memory);
+    if memory
+        && instr.mnemonic() != Mnemonic::Lea
+        && (same(instr.memory_base()) || same(instr.memory_index()))
+    {
+        return Some(true);
+    }
+    let replaced = instr.op0_kind() == OpKind::Register
+        && same(instr.op0_register())
+        && matches!(
+            instr.mnemonic(),
+            Mnemonic::Mov
+                | Mnemonic::Lea
+                | Mnemonic::Pop
+                | Mnemonic::Movzx
+                | Mnemonic::Movsx
+                | Mnemonic::Movsxd
+                | Mnemonic::Xchg
+        );
+    (replaced || instr.flow_control() != FlowControl::Next).then_some(false)
 }
 
 /// True if `instr` is one that the code of a program does not contain, so that bytes
@@ -1988,19 +2069,20 @@ impl Claims<'_> {
 /// known leads to it:
 ///
 /// * it is entered for certain: one of `certain` (the entry point, what a symbol or an
-///   unwind table names as a function, landing pads) or of `also` (what else is known to
-///   be entered and is no entry of the sweep: the places where other code sections enter
-///   the text, tracing probes);
+///   unwind table names as a function, landing pads), of `also` (what else is known to
+///   be entered and is no entry of the sweep: tracing probes), or a place that the code
+///   of another section branches to or calls (`other.enters`);
 /// * or the instruction in front of it is reached and runs on into it (it is not a jump
 ///   that is always taken, a return or a trap);
 /// * or a reached instruction branches to it, calls it or jumps to it through a table;
 /// * or it is an address that may be the start of code, and what it leads to passes for
 ///   code ([`Claims::passes`]). Such addresses are the other `seeds` (pointers in data
-///   and in relocations, symbols without a type) and what a reached instruction takes
-///   the address of ([`address_taken`]): the address of a function that is handed on
-///   (`main` to the C library, a callback, a function literal), and just as well that
-///   of a table in the text. An address whose register is used to address memory right
-///   away is that of a table and leads nowhere.
+///   and in relocations, symbols without a type), what a reached instruction takes the
+///   address of ([`address_taken`]), and what the code of another section takes the
+///   address of or may jump to through a table (`other.may_enter`): the address of a
+///   function that is handed on (`main` to the C library, a callback, a function
+///   literal), and just as well that of a table in the text. An address whose register
+///   is used to address memory right away is that of a table and leads nowhere.
 ///
 /// An address counts where the sweep has an instruction; decoding does not start again
 /// at one where it has none. What is certain is followed to its end first, so that an
@@ -2010,6 +2092,7 @@ pub fn reached_from(
     seeds: &BTreeSet<u64>,
     certain: &BTreeSet<u64>,
     also: &BTreeSet<u64>,
+    other: &FromOtherCode,
 ) -> Reached {
     let (sweep, text) = (scan.text_sweep, scan.text);
     let insns = &sweep.instructions;
@@ -2036,7 +2119,8 @@ pub fn reached_from(
     let mut out_of_step: BTreeSet<u64> = BTreeSet::new();
     let (mut taken, mut refused) = (0usize, 0usize);
     let mut work: Vec<usize> = Vec::new();
-    for &va in certain.iter().chain(also).filter(|&&va| text.contains(va)) {
+    let roots = certain.iter().chain(also).chain(&other.enters);
+    for &va in roots.filter(|&&va| text.contains(va)) {
         match index_of(va) {
             Some(index) => work.push(index),
             None => {
@@ -2044,11 +2128,21 @@ pub fn reached_from(
             }
         }
     }
+    // An address that the code of another section takes with `lea` is one that the code
+    // means, like one that a reached instruction of the text takes (below).
+    out_of_step.extend(
+        other
+            .taken_by_lea
+            .iter()
+            .copied()
+            .filter(|&va| text.contains(va) && index_of(va).is_none()),
+    );
     // What may be the start of code, and may be something else: where the sweep has an
     // instruction. (An address of this kind where it has none says nothing: it may be a
     // number that happens to equal an address of the text.)
     let mut maybe: Vec<usize> = seeds
         .difference(certain)
+        .chain(&other.may_enter)
         .filter_map(|&va| index_of(va))
         .collect();
     loop {
@@ -2579,9 +2673,9 @@ mod tests {
         );
     }
 
-    /// Code in another section enters the text by a jump, a conditional jump, a call, an
-    /// address it takes and a jump through a table. What lies between bytes that are no
-    /// instruction and the next known start of code is not read.
+    /// Code in another section enters the text by a jump, a conditional jump and a call,
+    /// and may enter it at an address it takes and through a table. What lies between
+    /// bytes that are no instruction and the next known start of code is not read.
     #[test]
     fn code_in_another_section_names_the_places_where_it_enters_the_text() {
         // The text: 31 one-byte nops and a ret; an instruction starts at every byte.
@@ -2631,18 +2725,142 @@ mod tests {
             absolute_addresses: false,
         };
         let seeds: BTreeSet<u64> = [resume].into_iter().collect();
-        let entered = targets_from_other_code(&scan, &other, other_va, &seeds);
-        assert_eq!(
-            entered.iter().map(|va| va - TEXT_VA).collect::<Vec<_>>(),
-            vec![3, 5, 8, 9, 11, 12, 13]
-        );
+        let found = targets_from_other_code(&scan, &other, other_va, &seeds);
+        assert_eq!(in_text(&found.names), vec![3, 5, 8, 9, 11, 12, 13]);
+        // What it branches to and calls is entered. What it takes the address of, and
+        // what a table names that the instructions in front of a jump name, may be.
+        assert_eq!(in_text(&found.enters), vec![3, 5, 8, 11]);
+        assert_eq!(in_text(&found.may_enter), vec![9, 12, 13]);
+        assert_eq!(in_text(&found.taken_by_lea), vec![9]);
 
         // Without the known start, decoding stops at the bytes that are no instruction.
-        let entered = targets_from_other_code(&scan, &other, other_va, &no_seeds());
-        assert_eq!(
-            entered.iter().map(|va| va - TEXT_VA).collect::<Vec<_>>(),
-            vec![3, 5, 8, 9]
-        );
+        let found = targets_from_other_code(&scan, &other, other_va, &no_seeds());
+        assert_eq!(in_text(&found.names), vec![3, 5, 8, 9]);
+        assert_eq!(in_text(&found.enters), vec![3, 5, 8]);
+        assert_eq!(in_text(&found.may_enter), vec![9]);
+    }
+
+    /// The addresses of `set` as distances from the start of the text.
+    fn in_text(set: &BTreeSet<u64>) -> Vec<u64> {
+        set.iter().map(|va| va - TEXT_VA).collect()
+    }
+
+    /// What code in another section does with the text when it is `lea rax, [rip+..]` of
+    /// the address 0x10 of the text and then `behind`; or, with `number`, an instruction
+    /// that has that address as a 32-bit number behind the bytes `number`, and then
+    /// `behind`, in a file whose code takes absolute addresses.
+    fn other_code_takes(number: Option<&[u8]>, behind: &[u8]) -> FromOtherCode {
+        other_code_takes_from(number, behind, None)
+    }
+
+    /// [`other_code_takes`] where code is known to start `known` bytes into `behind`.
+    fn other_code_takes_from(
+        number: Option<&[u8]>,
+        behind: &[u8],
+        known: Option<usize>,
+    ) -> FromOtherCode {
+        // The text: 63 one-byte nops and a ret; an instruction starts at every byte.
+        let mut text_code = vec![0x90u8; 63];
+        text_code.push(0xC3);
+        let text = region(&text_code);
+        let swept = sweep(&text_code, TEXT_VA, 64, &no_seeds());
+        let other_va = 0x8000u64;
+        let there = TEXT_VA + 0x10;
+        let mut other = match number {
+            Some(opcode) => [opcode, (there as u32).to_le_bytes().as_slice()].concat(),
+            None => lea_rax(other_va as usize, there as usize).to_vec(),
+        };
+        other.extend_from_slice(behind);
+        let nothing = FlatImage {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        let other_code = [(other_va, other_va + other.len() as u64)];
+        let scan = OtherCodeScan {
+            text: &text,
+            text_sweep: &swept,
+            image: &nothing,
+            other_code: &other_code,
+            executable: &[],
+            bitness: 64,
+            absolute_addresses: number.is_some(),
+        };
+        let first = other.len() - behind.len();
+        let seeds: BTreeSet<u64> = known
+            .map(|known| other_va + (first + known) as u64)
+            .into_iter()
+            .collect();
+        targets_from_other_code(&scan, &other, other_va, &seeds)
+    }
+
+    /// An address that code in another section takes is asked what is done with it, as
+    /// one that the text's own code takes: the address of a table is used to read from
+    /// the table, and is no place the code may go to. It stays a place that is named.
+    #[test]
+    fn an_address_that_other_code_reads_through_is_that_of_a_table() {
+        let may_enter = |behind: &[u8]| {
+            let found = other_code_takes(None, behind);
+            assert_eq!(in_text(&found.names), vec![0x10], "{behind:02x?}");
+            assert_eq!(in_text(&found.taken_by_lea), vec![0x10], "{behind:02x?}");
+            assert!(found.enters.is_empty(), "{behind:02x?}");
+            in_text(&found.may_enter)
+        };
+        let (table, may_be_code): (Vec<u64>, Vec<u64>) = (vec![], vec![0x10]);
+        // mov ecx, [rax+rcx*4]: a read through the address.
+        assert_eq!(may_enter(&[0x8B, 0x0C, 0x88]), table);
+        // add rax, rcx; mov cl, [rax]: through what was made from it.
+        assert_eq!(may_enter(&[0x48, 0x01, 0xC8, 0x8A, 0x08]), table);
+        // mov [rcx+rax*8], rdx: a write, with the address as the index.
+        assert_eq!(may_enter(&[0x48, 0x89, 0x14, 0xC1]), table);
+        // ret: the address is handed on. What reads through the register behind the
+        // return is something else.
+        assert_eq!(may_enter(&[RET]), may_be_code);
+        assert_eq!(may_enter(&[RET, 0x8B, 0x08]), may_be_code);
+        // jmp rax
+        assert_eq!(may_enter(&[0xFF, 0xE0]), may_be_code);
+        // mov [rcx], rax; ret: the address itself is stored.
+        assert_eq!(may_enter(&[0x48, 0x89, 0x01, RET]), may_be_code);
+        // mov rax, rcx; mov ecx, [rax]: the register has another value by then.
+        assert_eq!(may_enter(&[0x48, 0x89, 0xC8, 0x8B, 0x08]), may_be_code);
+        // Nothing behind it, and bytes that are no instruction behind it: a read behind
+        // those is not a read of what the register holds here.
+        assert_eq!(may_enter(&[]), may_be_code);
+        assert_eq!(may_enter(&[0x06, 0x8B, 0x08]), may_be_code);
+        let resumed = other_code_takes_from(None, &[0x06, 0x8B, 0x08], Some(1));
+        assert_eq!(in_text(&resumed.may_enter), may_be_code);
+        // The read is looked for as far as in the text, and no further.
+        let read_behind = |nops: usize| [vec![0x90; nops], vec![0x8B, 0x08]].concat();
+        assert_eq!(may_enter(&read_behind(USE_AHEAD - 1)), table);
+        assert_eq!(may_enter(&read_behind(USE_AHEAD)), may_be_code);
+        for nops in [USE_AHEAD - 1, USE_AHEAD] {
+            let code = [lea_rax(0, 0x100).as_slice(), &read_behind(nops)].concat();
+            let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+            assert_eq!(
+                addresses_memory_next(&swept.instructions, 0, Register::RAX),
+                nops < USE_AHEAD,
+                "{nops} instructions in between, in the text"
+            );
+        }
+    }
+
+    /// In a file whose code takes absolute addresses, a number that other code moves or
+    /// pushes may be the address of a function. One that it compares, or reads at, is a
+    /// place that is named and no more.
+    #[test]
+    fn a_number_that_other_code_moves_or_pushes_may_be_an_address() {
+        let found = |opcode: &[u8], behind: &[u8]| {
+            let found = other_code_takes(Some(opcode), behind);
+            assert_eq!(in_text(&found.names), vec![0x10], "{opcode:02x?}");
+            assert!(found.enters.is_empty(), "{opcode:02x?}");
+            assert!(found.taken_by_lea.is_empty(), "{opcode:02x?}");
+            in_text(&found.may_enter)
+        };
+        assert_eq!(found(&[0xBF], &[RET]), vec![0x10], "mov edi, imm32");
+        assert_eq!(found(&[0x68], &[RET]), vec![0x10], "push imm32");
+        // mov edi, imm32; mov eax, [rdi]: read through.
+        assert_eq!(found(&[0xBF], &[0x8B, 0x07]), vec![], "a table");
+        assert_eq!(found(&[0x3D], &[RET]), vec![], "cmp eax, imm32");
+        assert_eq!(found(&[0x8B, 0x04, 0x25], &[RET]), vec![], "mov eax, [abs]");
     }
 
     #[test]
@@ -4093,6 +4311,20 @@ mod tests {
         emit_reached_as(code, known, &[], image, false)
     }
 
+    /// [`emit_reached`] for a file with code in another section, which does `other`
+    /// with the text.
+    fn emit_reached_with(
+        code: &[u8],
+        known: &[u64],
+        other: &FromOtherCode,
+    ) -> (DisassemblyResult, Reached) {
+        let nothing = FlatImage {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        emit_reached_of(code, known, &[], &nothing, false, other)
+    }
+
     /// [`emit_reached_in`] for a file that also has the addresses in `maybe` in its data
     /// (they may be the start of code and may be something else), and whose code takes
     /// absolute addresses if `absolute` is set (a program that is not position
@@ -4103,6 +4335,19 @@ mod tests {
         maybe: &[u64],
         image: &FlatImage,
         absolute: bool,
+    ) -> (DisassemblyResult, Reached) {
+        let no_other_code = FromOtherCode::default();
+        emit_reached_of(code, known, maybe, image, absolute, &no_other_code)
+    }
+
+    /// What [`emit_reached_as`] and [`emit_reached_with`] do.
+    fn emit_reached_of(
+        code: &[u8],
+        known: &[u64],
+        maybe: &[u64],
+        image: &FlatImage,
+        absolute: bool,
+        other: &FromOtherCode,
     ) -> (DisassemblyResult, Reached) {
         let certain: BTreeSet<u64> = known.iter().copied().collect();
         let seeds: BTreeSet<u64> = known.iter().chain(maybe).copied().collect();
@@ -4118,7 +4363,7 @@ mod tests {
             bitness: 64,
             absolute_addresses: absolute,
         };
-        let reached = reached_from(&scan, &seeds, &certain, &no_seeds());
+        let reached = reached_from(&scan, &seeds, &certain, &no_seeds(), other);
         // No function start is known: a jump of unknown targets taints the whole text.
         let tainted = tainted_ranges(&reached.tables.unresolved, &no_seeds(), &r);
         let input = EmitInput {
@@ -4131,7 +4376,10 @@ mod tests {
             faults_in_place: false,
             reached: Some(&reached),
         };
-        let result = emit_blocks(&input, &swept, &reached.leaders());
+        // Every place that other code names is one where a block begins.
+        let mut leaders = reached.leaders();
+        leaders.extend(other.names.iter().copied());
+        let result = emit_blocks(&input, &swept, &leaders);
         (result, reached)
     }
 
@@ -4561,6 +4809,83 @@ mod tests {
         let (_, reached) = emit_reached_as(&code, &[TEXT_VA, text], &[function], &nothing, false);
         assert_eq!((reached.taken, reached.refused), (1, 0));
         assert!(reached.bytes > 1 + 6 + 14);
+    }
+
+    /// What code in another section of the file does with `addresses` of the text, when
+    /// it `branches` to them or only takes their addresses with `lea`.
+    fn other_code_at(addresses: &[u64], branches: bool) -> FromOtherCode {
+        let set: BTreeSet<u64> = addresses.iter().copied().collect();
+        let nothing = BTreeSet::new;
+        FromOtherCode {
+            enters: if branches { set.clone() } else { nothing() },
+            may_enter: if branches { nothing() } else { set.clone() },
+            taken_by_lea: if branches { nothing() } else { set.clone() },
+            names: set,
+        }
+    }
+
+    /// Code in another section of the file takes the address of a function of the text
+    /// and that of a text in the text. Only what it branches to or calls is entered for
+    /// certain: an address that it takes leads on where code lies, like one that the
+    /// text's own code takes. Taken for an entry, the words had a patch over them.
+    #[test]
+    fn an_address_that_other_code_takes_leads_on_where_code_lies() {
+        let mut code = vec![RET]; // 0x00  the entry point
+        code.resize(0x10, 0xCC);
+        code.extend_from_slice(&[MOV_EDX_3.as_slice(), &[RET]].concat()); // 0x10  code
+        code.resize(0x20, 0xCC);
+        code.extend_from_slice(b"hello, world\n\0"); // 0x20  a text
+        code.push(RET);
+        let (function, words) = (TEXT_VA + 0x10, TEXT_VA + 0x20);
+
+        let takes = other_code_at(&[function, words], false);
+        let (result, reached) = emit_reached_with(&code, &[TEXT_VA], &takes);
+        assert_eq!(placed(&result), vec![(0x10, 5)]);
+        assert_eq!((reached.taken, reached.refused), (1, 1));
+        assert_eq!(reached.bytes, 1 + 6);
+
+        // What it branches to is not asked: whatever lies there is code that runs.
+        let branches = other_code_at(&[function, words], true);
+        let (result, reached) = emit_reached_with(&code, &[TEXT_VA], &branches);
+        assert_eq!((reached.taken, reached.refused), (0, 0));
+        assert!(reached.bytes > 1 + 6 + 14);
+        assert!(
+            placed(&result).iter().any(|&(at, _)| at == 0x20),
+            "{:?}",
+            placed(&result)
+        );
+    }
+
+    /// An address that other code takes with `lea` is a place that the code means,
+    /// whether the sweep has an instruction there or not: nothing that lies across it
+    /// passes for code. (JavaScriptCore's routines once more, found from another
+    /// section.)
+    #[test]
+    fn nothing_lies_across_an_address_that_other_code_takes() {
+        // 0x00  ret                 the entry point
+        // 0x20  .long number        `mov eax, imm32` with the first byte of the routine
+        // 0x24  mov rax, rdi; add rax, rax; add rax, rax; ret
+        let mut code = vec![RET];
+        code.resize(0x20, 0xCC);
+        code.extend_from_slice(&[0xB8, 1, 2, 3]);
+        code.extend_from_slice(&[0x48, 0x89, 0xF8, 0x48, 0x01, 0xC0, 0x48, 0x01, 0xC0, RET]);
+        let (number, routine) = (TEXT_VA + 0x20, TEXT_VA + 0x24);
+
+        let takes = other_code_at(&[number, routine], false);
+        let (result, reached) = emit_reached_with(&code, &[TEXT_VA], &takes);
+        assert_eq!(placed(&result), vec![]);
+        assert_eq!((reached.taken, reached.refused), (0, 1));
+        assert_eq!(reached.bytes, 1);
+
+        // Were the routine's address not known to be one that the code means, the number
+        // would pass for the start of code, with the routine's first byte in it.
+        let unaware = FromOtherCode {
+            taken_by_lea: BTreeSet::new(),
+            ..takes
+        };
+        let (result, reached) = emit_reached_with(&code, &[TEXT_VA], &unaware);
+        assert_eq!((reached.taken, reached.refused), (1, 0));
+        assert!(placed(&result).is_empty(), "{:?}", placed(&result));
     }
 
     /// A program that is not position independent takes the address of a function as a
