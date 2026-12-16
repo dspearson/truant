@@ -966,7 +966,12 @@ fn read_encoded(r: &mut Reader, enc: u8) -> Option<u64> {
     }
     match enc & 0x70 {
         0x00 => Some(raw),
-        0x10 => Some(raw.wrapping_add(field_va)), // pc-relative
+        // Relative to the place of the field. A zero that is stored there is no pointer
+        // and stays a zero: the unwinder adds the base to a value that is not zero only
+        // (`read_encoded_value_with_base` in libgcc), and a function without an LSDA has
+        // a zero where the pointer to one would stand.
+        0x10 if raw == 0 => Some(0),
+        0x10 => Some(raw.wrapping_add(field_va)),
         _ => None,
     }
 }
@@ -1386,6 +1391,83 @@ mod tests {
         };
         let pads = landing_pads(&image, 0x5000, 0x1000);
         assert_eq!(pads, vec![0x1020, 0x1030]);
+    }
+
+    /// A function without an LSDA has a zero where the pointer to one would stand, also
+    /// when pointers are stored relative to their own place. The zero is no pointer then,
+    /// and not the address of the field: read as that, the bytes behind the field were
+    /// taken for a table of landing pads, and what they named for block starts.
+    #[test]
+    fn a_zero_lsda_pointer_is_none_whatever_it_is_relative_to() {
+        let rec_va = 0x2000u64;
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&0x18u32.to_le_bytes()); // the pointer to the CIE
+        let start_field = rec_va + rec.len() as u64;
+        rec.extend_from_slice(&(0x40_1000u64.wrapping_sub(start_field) as u32).to_le_bytes());
+        rec.extend_from_slice(&0x40u32.to_le_bytes()); // the length of the function
+        rec.push(4); // four bytes of augmentation data
+        let lsda_field = rec_va + rec.len() as u64;
+        rec.extend_from_slice(&0u32.to_le_bytes()); // no LSDA
+        // What stands behind reads as an LSDA from the field on: a start for the landing
+        // pads (eight bytes, the rest of the field among them), no types, and a table of
+        // call sites with one record that has a landing pad.
+        rec.extend_from_slice(&[
+            0,
+            0,
+            0,
+            0,
+            0,
+            DW_EH_PE_OMIT,
+            0x01,
+            4,
+            0x00,
+            0x10,
+            0x20,
+            0x00,
+        ]);
+        let image = Flat {
+            base: rec_va,
+            bytes: rec.clone(),
+        };
+        assert!(
+            !landing_pads(&image, lsda_field, 0x40_1000).is_empty(),
+            "the bytes of the test are no table of landing pads"
+        );
+        let cie = Cie {
+            fde_enc: 0x1b,
+            lsda_enc: 0x1b,
+            has_aug_data: true,
+        };
+        let mut out = UnwindInfo::default();
+        parse_fde(&rec, rec_va, cie, &image, &mut out);
+        assert_eq!(out.functions, [(0x40_1000, 0x40_1040)]);
+        assert!(out.landing_pads.is_empty(), "{:x?}", out.landing_pads);
+
+        // A pointer that is there is still followed: the same table, eight bytes on.
+        let mut with = rec.clone();
+        let at = (lsda_field - rec_va) as usize;
+        with[at..at + 4].copy_from_slice(&8u32.to_le_bytes());
+        with.extend_from_slice(&[
+            DW_EH_PE_OMIT,
+            DW_EH_PE_OMIT,
+            0x01,
+            4,
+            0x00,
+            0x10,
+            0x20,
+            0x00,
+        ]);
+        // (the bytes at the field + 8 are the last four above, then these: not a table
+        // that begins there, so the table is put where the pointer leads)
+        let table = rec_va + with.len() as u64 - 8;
+        with[at..at + 4].copy_from_slice(&((table - lsda_field) as u32).to_le_bytes());
+        let image = Flat {
+            base: rec_va,
+            bytes: with.clone(),
+        };
+        let mut out = UnwindInfo::default();
+        parse_fde(&with, rec_va, cie, &image, &mut out);
+        assert_eq!(out.landing_pads, [0x40_1020]);
     }
 
     #[test]
