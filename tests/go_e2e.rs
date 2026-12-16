@@ -80,33 +80,36 @@ fn a_go_program_runs_as_before() {
             result.blocks_instrumented
         );
         assert_same(&original, &rewritten, &[], name);
-        // The functions of a Go program are functions: the table of its runtime says so.
-        // Most of them are neither called nor pointed at by anything in the file, and
-        // none is taken for a part of some other function for that, which would be
-        // patched an instruction at a time as soon as the file has a jump of unknown
-        // targets. (The runtime has five such jumps, in routines written by hand; with
-        // the functions that nothing refers to it is forty and more in the smallest
-        // program, and fourteen thousand in a big one.)
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_truant"))
-            .arg("--dry-run")
-            .arg("-o")
-            .arg("/dev/null")
-            .arg(&original)
-            .env("NO_COLOR", "1")
-            .output()
-            .expect("run truant");
-        let said = String::from_utf8_lossy(&out.stderr);
-        let words = " functions with unresolved indirect jumps";
-        let front = &said[..said.find(words).unwrap_or_else(|| panic!("{name}: {said}"))];
-        let one_at_a_time: usize = front
-            .rsplit(' ')
-            .next()
-            .and_then(|number| number.parse().ok())
-            .unwrap_or_else(|| panic!("{name}: {said}"));
-        assert!(
-            one_at_a_time < 20,
-            "{name}: {one_at_a_time} functions are patched an instruction at a time"
-        );
+        // (On x86-64: a patch is one instruction on AArch64, and nothing is counted there.)
+        if cfg!(target_arch = "x86_64") {
+            // The functions of a Go program are functions: the table of its runtime says so.
+            // Most of them are neither called nor pointed at by anything in the file, and
+            // none is taken for a part of some other function for that, which would be
+            // patched an instruction at a time as soon as the file has a jump of unknown
+            // targets. (The runtime has five such jumps, in routines written by hand; with
+            // the functions that nothing refers to it is forty and more in the smallest
+            // program, and fourteen thousand in a big one.)
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_truant"))
+                .arg("--dry-run")
+                .arg("-o")
+                .arg("/dev/null")
+                .arg(&original)
+                .env("NO_COLOR", "1")
+                .output()
+                .expect("run truant");
+            let said = String::from_utf8_lossy(&out.stderr);
+            let words = " functions with unresolved indirect jumps";
+            let front = &said[..said.find(words).unwrap_or_else(|| panic!("{name}: {said}"))];
+            let one_at_a_time: usize = front
+                .rsplit(' ')
+                .next()
+                .and_then(|number| number.parse().ok())
+                .unwrap_or_else(|| panic!("{name}: {said}"));
+            assert!(
+                one_at_a_time < 20,
+                "{name}: {one_at_a_time} functions are patched an instruction at a time"
+            );
+        }
         // Go's linker writes its note entry in front of the loadable segments. The entry of
         // the new segment, which is made from it, must not stay there (see `phdr_e2e`).
         let loads = load_addresses(&std::fs::read(&rewritten).unwrap());
