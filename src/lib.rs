@@ -3025,30 +3025,24 @@ int main(int argc, char **argv) {
         );
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[cfg(feature = "aarch64")]
+    /// A dry run of a program for AArch64 says how many blocks it would patch, and
+    /// writes nothing. (It looked for the program in two places of a cross toolchain,
+    /// found it on no machine this ran on, and passed for that; and it asked that no
+    /// block was skipped, which a dry run never says of any: blocks are skipped when
+    /// their trampolines are made. The fixture is in the repository, and what a rewrite
+    /// skips is asked in `aarch64_real_programs`.)
+    #[cfg(all(target_os = "linux", feature = "aarch64"))]
     #[test]
     fn test_aarch64_dry_run() {
-        // Use a known small AArch64 ELF if available on the host.
-        // On non-ARM64 Linux hosts, skip gracefully if file not found.
-        let candidates = [
-            "/usr/aarch64-linux-gnu/bin/true", // Debian/Ubuntu cross toolchain
-            "/usr/bin/aarch64-linux-gnu-true", // alternative path
-        ];
-        let path = candidates.iter().find(|p| std::path::Path::new(p).exists());
-        let path = match path {
-            Some(p) => *p,
-            None => {
-                tracing::info!(
-                    "skip: no AArch64 binary found on this host (install qemu-user or cross toolchain)"
-                );
-                return;
-            }
-        };
+        let program = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/aarch64/prog_O2.elf"
+        );
         let td = tempfile::tempdir().expect("failed to create temp dir");
+        let output = td.path().join("aarch64_test_out");
         let config = RewriteConfig {
-            input: path.into(),
-            output: td.path().join("aarch64_test_out"),
+            input: program.into(),
+            output: output.clone(),
             forkserver: false,
             dry_run: true,
             heap_san: false,
@@ -3065,16 +3059,11 @@ int main(int argc, char **argv) {
         };
         let result = rewrite(&config).expect("AArch64 dry-run rewrite failed");
         assert!(
-            result.blocks_instrumented > 0,
-            "expected non-zero block count for AArch64 binary, got 0"
+            result.blocks_instrumented >= 30,
+            "only {} blocks",
+            result.blocks_instrumented
         );
-        // Branch island synthesis should eliminate all skipped blocks.
-        assert_eq!(
-            result.blocks_skipped, 0,
-            "branch islands should eliminate all skipped blocks, but {} were skipped \
-             (out of {} instrumented)",
-            result.blocks_skipped, result.blocks_instrumented
-        );
+        assert!(!output.exists(), "a dry run wrote its output");
     }
 
     /// Whether the kernel still knows the SysV segment `id`.

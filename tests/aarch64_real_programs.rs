@@ -167,6 +167,9 @@ fn a_coverage_rewrite_computes_the_same() {
             "{level}: only {} blocks",
             result.blocks_instrumented
         );
+        // Every block that was found got its trampoline: none is out of reach of a
+        // branch in programs of this size.
+        assert_eq!(result.blocks_skipped, 0, "{level}");
 
         // By hand: nothing in the environment names a map.
         let (outcome, _) = run_by_hand(&out);
