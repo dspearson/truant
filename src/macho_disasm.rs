@@ -306,7 +306,7 @@ pub fn find_basic_blocks_macho(
         &region,
         absolute_addresses,
     ));
-    let tables = x86_blocks::resolve_jump_tables(&swept, &region, &image, &[]);
+    let tables = x86_blocks::resolve_jump_tables(&swept, &hints.seeds, &region, &image, &[]);
     entries.extend(tables.targets.iter().copied());
     let tainted = x86_blocks::tainted_ranges(&tables.unresolved, &hints.function_starts, &region);
 

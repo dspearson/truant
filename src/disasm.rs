@@ -335,8 +335,13 @@ pub fn find_basic_blocks(
                 &region,
                 absolute_addresses,
             ));
-            of_the_whole_sweep =
-                x86_blocks::resolve_jump_tables(&swept, &region, &image, &other_code_ranges);
+            of_the_whole_sweep = x86_blocks::resolve_jump_tables(
+                &swept,
+                &hints.seeds,
+                &region,
+                &image,
+                &other_code_ranges,
+            );
             entries.extend(of_the_whole_sweep.targets.iter().copied());
             (entries, &swept.boundaries, &of_the_whole_sweep)
         }

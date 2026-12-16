@@ -26,9 +26,13 @@
 //! The sweep takes every byte of the text for code. Where nothing else says what is code
 //! and what is data, [`reached_from`] does: only what the known entries lead to counts.
 
-use std::collections::BTreeSet;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    CodeSize, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
+    OpAccess, OpKind, Register,
+};
 
 use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason, fnv_hash_u16};
 use crate::ranges::Ranges;
@@ -36,8 +40,15 @@ use crate::x86_reloc::{CallShape, classify_window};
 
 /// Bytes a patch needs: a `JMP rel32`.
 const PATCH_LEN: usize = 5;
-/// How many instructions to look back from an indirect jump for its table setup.
+/// How many instructions to look back from an indirect jump for anything that may name a
+/// table, where it is enough that one may ([`table_candidates`]).
 const JUMP_LOOKBACK: usize = 64;
+/// How many instructions the walk back from one indirect jump looks at before it gives up
+/// ([`Flow`]).
+const WALK_LIMIT: usize = 16384;
+/// How many instructions in a row hand a value on to the jump at most: a copy of a sum of
+/// an entry that was read through a copy, and so on.
+const WALK_DEPTH: usize = 8;
 /// Upper bound on the entries read from one jump table.
 const MAX_TABLE_ENTRIES: usize = 4096;
 
@@ -594,8 +605,14 @@ pub fn targets_from_other_code(
         let recent = &lookback[lookback.len().saturating_sub(JUMP_LOOKBACK)..];
         if let Some(candidates) = table_candidates(&instr, recent, text) {
             for table in candidates {
-                let (entries, _) =
-                    read_table(table, text, scan.image, Some(scan.text_sweep), &other_code);
+                let (entries, _) = read_table(
+                    table,
+                    text,
+                    scan.image,
+                    Some(scan.text_sweep),
+                    &other_code,
+                    None,
+                );
                 targets.extend(entries);
             }
         }
@@ -622,8 +639,9 @@ pub struct JumpTables {
 /// How a candidate jump table is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Table {
-    /// 32-bit signed offsets relative to the table's own address (position independent).
-    Relative(u64),
+    /// Signed offsets of `size` bytes each (4 or 8) relative to the table's own address
+    /// (position independent).
+    Relative(u64, usize),
     /// Absolute addresses of `size` bytes each (4 or 8).
     Absolute(u64, usize),
 }
@@ -632,37 +650,84 @@ impl Table {
     /// Where the table starts and how large one entry is.
     fn layout(self) -> (u64, u64) {
         match self {
-            Table::Relative(base) => (base, 4),
-            Table::Absolute(base, size) => (base, size as u64),
+            Table::Relative(base, size) | Table::Absolute(base, size) => (base, size as u64),
         }
     }
 }
 
 /// Find jump tables behind indirect `jmp` instructions and read their targets.
 ///
-/// For each `jmp reg` or indexed `jmp [mem]`, the preceding instructions are searched
-/// for the table's address (a RIP-relative `lea`, or an absolute displacement), and the
-/// table is read as long as its entries are valid instruction starts in the text.
+/// The table of a jump is the one that the address it jumps to was made from. An indexed
+/// `jmp [mem]` names its table in its operand, or reads it through a register; `jmp reg`
+/// goes to an entry of a table (tables of addresses), or to the sum of an entry and the
+/// table's own address (tables of offsets, in position-independent code). The
+/// instructions are followed back from the jump to the one that read the entry, and from
+/// the register it read through to the `lea` that took the table's address ([`Flow`]).
+/// No other `lea` counts, however near: when every one of them did, a string that
+/// happened to hold the offset of an instruction made a jump count as resolved of which
+/// no target was known. The table is read as long as its entries are valid instruction
+/// starts in the text.
 /// A jump through a plain pointer (`jmp [rip+x]`, `jmp [reg+disp]`) is a tail call, not a
 /// switch, and is ignored.
 ///
-/// `other_code` is where the file has code besides the text, as `[start, end)`. A function that was split
-/// (by BOLT, say) has the entries for its cold parts there, in between those for the
-/// text: such an entry does not end the table.
+/// `entered` is where the file says the text is entered from elsewhere (the seeds of
+/// the sweep). `other_code` is where the file has code besides the text, as
+/// `[start, end)`. A function that was split (by BOLT, say) has the entries for its cold
+/// parts there, in between those for the text: such an entry does not end the table.
 pub fn resolve_jump_tables(
     sweep: &Sweep,
+    entered: &BTreeSet<u64>,
     text: &TextRegion,
     image: &dyn ImageView,
     other_code: &[(u64, u64)],
 ) -> JumpTables {
     let other_code = &Ranges::new(other_code.to_vec());
+    let flow = Flow::new(sweep, text, entered);
     let mut out = JumpTables::default();
-    for (idx, jmp) in sweep.instructions.iter().enumerate() {
-        if let Some(found) = table_jump(sweep, idx, text, image, other_code) {
-            out.add(jmp.ip(), found);
+    let mut jumps: Vec<(usize, Known)> = (0..sweep.instructions.len())
+        .filter(|&idx| through_a_table(&sweep.instructions[idx]))
+        .map(|idx| (idx, Known::Nothing))
+        .collect();
+    // Every jump is looked at until a round finds nothing new: a table that was read is
+    // a way into its cases, and what stands in a case may be a jump through the same
+    // table whose register was set in front of the first one.
+    let mut first = Some((image, other_code));
+    loop {
+        let mut news = false;
+        flow.note_tables(first.take());
+        for (idx, known) in &mut jumps {
+            let before = matches!(known, Known::Tables(_));
+            let found = flow.look(*idx, known, image, other_code, &mut out.in_text);
+            news |= before != matches!(known, Known::Tables(_));
+            out.targets.extend(found.into_iter().flatten());
+        }
+        if !news {
+            break;
         }
     }
+    for (idx, known) in &jumps {
+        if !matches!(known, Known::Tables(_)) {
+            out.unresolved.push(sweep.instructions[*idx].ip());
+        }
+    }
+    out.in_text.sort_unstable();
+    out.in_text.dedup();
     out
+}
+
+/// True if `jmp` is a jump through a table, or may be one: an indirect `jmp` that does
+/// not go through a plain pointer (`jmp [rip+x]`, `jmp [reg+disp]`: a tail call).
+fn through_a_table(jmp: &Instruction) -> bool {
+    jmp.mnemonic() == Mnemonic::Jmp
+        && jmp.flow_control() == FlowControl::IndirectBranch
+        && match jmp.op0_kind() {
+            OpKind::Memory => {
+                !matches!(jmp.memory_base(), Register::RIP | Register::EIP)
+                    && jmp.memory_index() != Register::None
+            }
+            OpKind::Register => true,
+            _ => false,
+        }
 }
 
 /// What the tables behind one indirect jump hold.
@@ -673,36 +738,30 @@ struct TableJump {
     in_text: Vec<(u64, u64)>,
 }
 
-impl JumpTables {
-    /// Take in what was found for the indirect jump at `jmp`.
-    fn add(&mut self, jmp: u64, found: TableJump) {
-        if found.targets.is_empty() {
-            self.unresolved.push(jmp);
-        }
-        self.targets.extend(found.targets);
-        self.in_text.extend(found.in_text);
-    }
-}
-
-/// The tables that instruction `idx` of `sweep` jumps through, read. `None` if it is no
-/// jump through a table (see [`table_candidates`]).
-fn table_jump(
+/// The tables `candidates` of the jump `jmp`, read. `starts` is where tables are known to
+/// begin: a table has ended where the next one begins. (Nothing in a table of offsets
+/// says how long it is. The tables of a function lie one behind the other, and the
+/// offsets of the next, read from the wrong table, name places in the code often enough.)
+fn read_tables(
+    candidates: BTreeSet<Table>,
+    jmp: &Instruction,
     sweep: &Sweep,
-    idx: usize,
     text: &TextRegion,
     image: &dyn ImageView,
     other_code: &Ranges,
-) -> Option<TableJump> {
-    let insns = &sweep.instructions;
-    let lookback = &insns[idx.saturating_sub(JUMP_LOOKBACK)..idx];
-    let candidates = table_candidates(&insns[idx], lookback, text)?;
+    starts: &BTreeSet<u64>,
+) -> TableJump {
     let mut found = TableJump {
         targets: Vec::new(),
         in_text: Vec::new(),
     };
-    let stated = stated_table(&insns[idx]);
+    let stated = stated_table(jmp);
     for table in candidates {
-        let (entries, mut read) = read_table(table, text, image, Some(sweep), other_code);
+        let end = starts
+            .range(table.layout().0.saturating_add(1)..)
+            .next()
+            .copied();
+        let (entries, mut read) = read_table(table, text, image, Some(sweep), other_code, end);
         if Some(table) == stated {
             // The jump itself says where its table is, so the words there are data,
             // whatever the sweep made of them and of what follows: it took the table for
@@ -711,7 +770,7 @@ fn table_jump(
             // the table then, an instruction start by the sweep or not. The first word is
             // read by the jump whatever it holds.
             read = read
-                .max(read_table(table, text, image, None, other_code).1)
+                .max(read_table(table, text, image, None, other_code, None).1)
                 .max(1);
         } else if entries.is_empty() {
             continue;
@@ -723,7 +782,692 @@ fn table_jump(
         }
         found.targets.extend(entries);
     }
-    Some(found)
+    found
+}
+
+/// The code around an indirect jump, for the walk back from the jump to the instruction
+/// that names its table.
+///
+/// The walk asks one question at a time: which instruction gave this register the value
+/// it has when that instruction runs ([`Flow::set_by`])? It goes back along every way
+/// that the sweep shows into the place, and has an answer only if they all come from the
+/// same instruction.
+struct Flow<'a> {
+    sweep: &'a Sweep,
+    text: &'a TextRegion,
+    /// Where the file says the text is entered from elsewhere: functions, landing pads,
+    /// addresses that its data holds. What a register holds on arriving there is not
+    /// known.
+    entered: &'a BTreeSet<u64>,
+    /// The jumps and calls of the sweep by where they go, as `(target, index of the
+    /// instruction)` in order. Made when it is first asked for: most jumps have their
+    /// table named in the instructions right before them, with no way in between.
+    sources: OnceCell<Vec<(u64, usize)>>,
+    /// The jumps whose table was read, by where they go: `(target, index of the jump)`.
+    through_tables: RefCell<BTreeSet<(u64, usize)>>,
+    /// For such a jump, the register that holds the address of its table when it jumps,
+    /// and the `lea` that put it there: what the code it jumps to starts with.
+    bases: RefCell<HashMap<usize, (Register, usize)>>,
+    /// The register through which the table of the jump last asked about was read.
+    read_through: Cell<Option<Register>>,
+    /// Where the tables of the jumps begin, as far as they are known.
+    starts: RefCell<BTreeSet<u64>>,
+    /// What [`Flow::note_tables`] found for a jump, until it is looked at.
+    noted: RefCell<HashMap<usize, Tables>>,
+    info: RefCell<InstructionInfoFactory>,
+}
+
+/// The tables of a jump, and the register through which they were read, if through one.
+type Tables = (BTreeSet<Table>, Option<Register>);
+
+/// What is known of one jump through a table, from one look at it to the next
+/// ([`Flow::look`]). A table that is read is a way into the code it names, and with more
+/// ways known a jump that had no table may have one, and one that had a table may be
+/// found to have two.
+#[derive(Debug, PartialEq, Eq)]
+enum Known {
+    /// No table was found for it.
+    Nothing,
+    /// The tables it goes through.
+    Tables(BTreeSet<Table>),
+    /// It had a table, and with more ways into it known it has another or none: nothing
+    /// is known of it, for good. What its table named stays known as places in the code.
+    Unsteady,
+}
+
+/// What a register holds when an instruction is about to run, as far as the instructions
+/// before it say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// The address that a `lea` took relative to the instruction pointer, outside the
+    /// text.
+    Address(u64),
+    /// An entry of the table at `table`: `size` bytes that were read with an index, and
+    /// extended with their sign to the width of an address if `signed`.
+    Entry {
+        table: u64,
+        size: usize,
+        signed: bool,
+    },
+    /// Bytes read at a fixed place, `at`: one entry of a table, if anything of one.
+    Fixed { at: u64, size: usize, signed: bool },
+    /// The address `base` and an entry of a table, added.
+    Sum {
+        base: u64,
+        table: u64,
+        size: usize,
+        signed: bool,
+    },
+}
+
+/// An address and an entry of a table, added in either order.
+fn sum(one: Option<Held>, other: Option<Held>) -> Option<Held> {
+    match (one?, other?) {
+        (
+            Held::Address(base),
+            Held::Entry {
+                table,
+                size,
+                signed,
+            },
+        )
+        | (
+            Held::Entry {
+                table,
+                size,
+                signed,
+            },
+            Held::Address(base),
+        ) => Some(Held::Sum {
+            base,
+            table,
+            size,
+            signed,
+        }),
+        // An entry that is read without an index is one of the table whose address it is
+        // added to, or the two would not go together.
+        (Held::Address(base), Held::Fixed { at, size, signed })
+        | (Held::Fixed { at, size, signed }, Held::Address(base)) => Some(Held::Sum {
+            base,
+            table: at,
+            size,
+            signed,
+        }),
+        _ => None,
+    }
+}
+
+/// True if what `instr` hands control to comes back with other values in the registers
+/// that a caller may not rely on: a call, a system call.
+fn calls(instr: &Instruction) -> bool {
+    matches!(
+        instr.flow_control(),
+        FlowControl::Call | FlowControl::IndirectCall | FlowControl::Interrupt
+    )
+}
+
+/// True if `register` (a full register) is one that a function hands back as it got it,
+/// by every calling convention there is for x86: the System V one keeps `rdi` and `rsi`
+/// for arguments, which the others preserve.
+fn kept_over_a_call(register: Register) -> bool {
+    matches!(
+        register,
+        Register::RBX
+            | Register::RBP
+            | Register::R12
+            | Register::R13
+            | Register::R14
+            | Register::R15
+    )
+}
+
+impl<'a> Flow<'a> {
+    fn new(sweep: &'a Sweep, text: &'a TextRegion, entered: &'a BTreeSet<u64>) -> Self {
+        Flow {
+            sweep,
+            text,
+            entered,
+            sources: OnceCell::new(),
+            through_tables: RefCell::new(BTreeSet::new()),
+            bases: RefCell::new(HashMap::new()),
+            read_through: Cell::new(None),
+            starts: RefCell::new(BTreeSet::new()),
+            noted: RefCell::new(HashMap::new()),
+            info: RefCell::new(InstructionInfoFactory::new()),
+        }
+    }
+
+    /// The tables that instruction `idx` jumps through: one, or none where nothing names
+    /// one. `None` if it is no jump through a table: not an indirect `jmp`, or one
+    /// through a plain pointer.
+    fn tables_of(&self, idx: usize) -> Option<BTreeSet<Table>> {
+        let jmp = &self.sweep.instructions[idx];
+        if !through_a_table(jmp) {
+            return None;
+        }
+        let mut steps = 0;
+        self.read_through.set(None);
+        let table = match jmp.op0_kind() {
+            OpKind::Memory => {
+                let base = jmp.memory_base();
+                let scale = jmp.memory_index_scale() as usize;
+                let named = match base {
+                    Register::None => Some(0),
+                    _ => self.address_through(base, idx, &mut steps, WALK_DEPTH),
+                };
+                named.map(|at| Table::Absolute(at.wrapping_add(jmp.memory_displacement64()), scale))
+            }
+            OpKind::Register => {
+                // An entry of four bytes is an offset in 64-bit code only if it was
+                // extended with its sign: the tables of offsets lie behind the code.
+                let whole = match jmp.code_size() {
+                    CodeSize::Code64 => 8,
+                    _ => 4,
+                };
+                match self.held(jmp.op0_register(), idx, &mut steps, WALK_DEPTH) {
+                    Some(Held::Entry { table, size, .. }) => Some(Table::Absolute(table, size)),
+                    Some(Held::Sum {
+                        base,
+                        table,
+                        size,
+                        signed,
+                    }) if base == table && (signed || size == whole) => {
+                        Some(Table::Relative(table, size))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        Some(table.into_iter().collect())
+    }
+
+    /// The address that `register` holds when instruction `at` is about to run, if a
+    /// `lea` named it.
+    fn address_in(
+        &self,
+        register: Register,
+        at: usize,
+        steps: &mut usize,
+        depth: usize,
+    ) -> Option<u64> {
+        match self.held(register, at, steps, depth)? {
+            Held::Address(address) => Some(address),
+            _ => None,
+        }
+    }
+
+    /// What `register` holds when instruction `at` is about to run: what the instruction
+    /// that set it made.
+    fn held(&self, register: Register, at: usize, steps: &mut usize, depth: usize) -> Option<Held> {
+        let depth = depth.checked_sub(1)?;
+        if !register.is_gpr() {
+            return None;
+        }
+        // Whichever instruction set it, it made the same of the same.
+        let set = self.set_by(register, at, steps);
+        let mut made = set.iter().map(|&by| self.made_by(by, steps, depth));
+        let first = made.next()??;
+        made.all(|other| other == Some(first)).then_some(first)
+    }
+
+    /// What instruction `set` of the sweep puts into the register it sets, of what the
+    /// registers it uses hold in their turn.
+    fn made_by(&self, set: usize, steps: &mut usize, depth: usize) -> Option<Held> {
+        let instr = &self.sweep.instructions[set];
+        // Of the width of an address: what is narrower holds none.
+        let wide = |register: Register| match instr.code_size() {
+            CodeSize::Code64 => register.is_gpr64(),
+            _ => register.is_gpr32(),
+        };
+        // Four bytes of an entry, moved on with or without their sign.
+        let entry = |held: Option<Held>, signed: bool| match held? {
+            Held::Entry { table, size: 4, .. } => Some(Held::Entry {
+                table,
+                size: 4,
+                signed,
+            }),
+            _ => None,
+        };
+        if instr.mnemonic() == Mnemonic::Cdqe {
+            return entry(self.held(Register::RAX, set, steps, depth), true);
+        }
+        if instr.op_count() != 2 || instr.op0_kind() != OpKind::Register {
+            return None;
+        }
+        let into = instr.op0_register();
+        match (instr.mnemonic(), instr.op1_kind()) {
+            (Mnemonic::Lea, OpKind::Memory) if wide(into) => {
+                let (base, index) = (instr.memory_base(), instr.memory_index());
+                if instr.is_ip_rel_memory_operand() {
+                    self.table_named(instr, into.full_register())
+                        .map(Held::Address)
+                } else if base != Register::None
+                    && index != Register::None
+                    && instr.memory_index_scale() == 1
+                    && instr.memory_displacement64() == 0
+                {
+                    sum(
+                        self.held(base, set, steps, depth),
+                        self.held(index, set, steps, depth),
+                    )
+                } else {
+                    None
+                }
+            }
+            (Mnemonic::Mov, OpKind::Register) if wide(into) => {
+                self.held(instr.op1_register(), set, steps, depth)
+            }
+            // Half an address is none, but an entry of four bytes is whole.
+            (Mnemonic::Mov, OpKind::Register) if into.is_gpr32() => {
+                entry(self.held(instr.op1_register(), set, steps, depth), false)
+            }
+            (Mnemonic::Movsxd, OpKind::Register) => {
+                entry(self.held(instr.op1_register(), set, steps, depth), true)
+            }
+            (Mnemonic::Mov | Mnemonic::Movsxd, OpKind::Memory) => {
+                self.entry_read(instr, set, steps, depth)
+            }
+            (Mnemonic::Add, OpKind::Register) if wide(into) => sum(
+                self.held(into, set, steps, depth),
+                self.held(instr.op1_register(), set, steps, depth),
+            ),
+            (Mnemonic::Add, OpKind::Memory) if wide(into) => sum(
+                self.held(into, set, steps, depth),
+                self.entry_read(instr, set, steps, depth),
+            ),
+            _ => None,
+        }
+    }
+
+    /// What the memory operand of `instr` (instruction `at`) reads, if that is an entry
+    /// of a table: as many bytes as the index counts in, of a table that the displacement
+    /// names alone or that the entry is read through a register of.
+    fn entry_read(
+        &self,
+        instr: &Instruction,
+        at: usize,
+        steps: &mut usize,
+        depth: usize,
+    ) -> Option<Held> {
+        let size = instr.memory_size().size();
+        let (base, index) = (instr.memory_base(), instr.memory_index());
+        let scale = instr.memory_index_scale() as usize;
+        let signed = instr.mnemonic() == Mnemonic::Movsxd;
+        if matches!(instr.segment_prefix(), Register::FS | Register::GS) {
+            return None;
+        }
+        if instr.is_ip_rel_memory_operand() {
+            let at = instr.ip_rel_memory_address();
+            return Some(Held::Fixed { at, size, signed });
+        }
+        if index == Register::None {
+            return None;
+        }
+        let named = if base == Register::None {
+            (scale == size).then_some(0)
+        } else if scale == size {
+            self.address_through(base, at, steps, depth)
+        } else if scale == 1 {
+            // Code that is not optimised scales the index beforehand, and has the two
+            // registers in either order.
+            match (
+                self.address_in(base, at, steps, depth),
+                self.address_in(index, at, steps, depth),
+            ) {
+                (Some(address), None) => {
+                    self.read_through.set(Some(base));
+                    Some(address)
+                }
+                (None, Some(address)) => {
+                    self.read_through.set(Some(index));
+                    Some(address)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }?;
+        Some(Held::Entry {
+            table: named.wrapping_add(instr.memory_displacement64()),
+            size,
+            signed,
+        })
+    }
+
+    /// [`Flow::address_in`] for the register that a table is read through, which is
+    /// taken note of.
+    fn address_through(
+        &self,
+        register: Register,
+        at: usize,
+        steps: &mut usize,
+        depth: usize,
+    ) -> Option<u64> {
+        let address = self.address_in(register, at, steps, depth)?;
+        self.read_through.set(Some(register));
+        Some(address)
+    }
+
+    /// The instructions that gave `register` the value it has when instruction `at` is
+    /// about to run, as indices into the sweep: one for every way into `at` that is
+    /// known, and mostly the same one for all of them. None if the value is not known
+    /// along one of the ways, or if there are more than a few.
+    ///
+    /// The ways into an instruction are the instruction before it, if that one runs on,
+    /// the jumps that go to it, and the jumps through a table that is already read and
+    /// names it ([`Flow::goes_through`]). A place that the file says is entered from
+    /// elsewhere (a function, a landing pad, an address that its data holds), one that
+    /// is called, and an `endbr` are come to with values that are not known, and so is
+    /// the instruction after a call for the registers a callee may change. A way that
+    /// ends with nothing before it and no jump to it is not followed: such a place is
+    /// come to through a table (the cases of the very jump that is asked about are), and
+    /// what goes through a table inside a function has the registers of that function.
+    ///
+    /// Two `lea` of the same address are one definition: a compiler takes the address
+    /// again where the register was used for something else in between.
+    ///
+    /// **Behind a call.** Every call is taken to come back, and some do not: the one that
+    /// reports an error and ends the program looks like any other. The code behind such
+    /// a call belongs to something else, and the way back through it leads to what never
+    /// gets to the jump: to a value the register had for another purpose, to the start of
+    /// the function. So what a way finds at a call or behind one counts for less than
+    /// what is found without passing a call. If the address of a table reaches the place
+    /// (a `lea`, found either way), then another instruction that sets the register, a
+    /// place where its value is not known, and a call that may change it are disregarded
+    /// where the way to them passes a call. A `lea` of another address never is. The
+    /// reason is what such a register is: the table of a switch is a constant of the
+    /// program, and a register that holds its address is given another value only where
+    /// the code is done with the table.
+    fn set_by(&self, register: Register, at: usize, steps: &mut usize) -> Vec<usize> {
+        /// How many instructions may set a register on the ways to one place.
+        const A_FEW: usize = 4;
+        let insns = &self.sweep.instructions;
+        let register = register.full_register();
+        let names = |index: usize| self.table_named(&insns[index], register);
+        let same = |one: usize, other: usize| {
+            one == other || (names(one).is_some() && names(one) == names(other))
+        };
+        // What sets the register on the ways that pass no call, what does on the ways that
+        // pass one, and whether one of those came to where the value is not known.
+        let mut plain: Vec<usize> = Vec::new();
+        let mut behind_a_call: Vec<usize> = Vec::new();
+        let mut lost_behind_a_call = false;
+        // The instructions looked at, and whether on a way that passes no call: such a
+        // way says more, and is gone again where the other kind was first.
+        let mut seen: HashMap<usize, bool> = HashMap::new();
+        let mut work = vec![(at, false)];
+        while let Some((mut here, mut called)) = work.pop() {
+            loop {
+                if seen.get(&here).is_some_and(|&plainly| plainly || called) {
+                    break;
+                }
+                seen.insert(here, !called);
+                *steps += 1;
+                if *steps > WALK_LIMIT {
+                    return Vec::new();
+                }
+                let instr = &insns[here];
+                // Come to with a value that is not known: the end of the walk, or of a
+                // way that counts for less.
+                let mut not_known = self.entered.contains(&instr.ip())
+                    || matches!(instr.mnemonic(), Mnemonic::Endbr64 | Mnemonic::Endbr32);
+                // (Only an entry of the sweep has a jump to it.)
+                if !not_known && self.sweep.entries.contains(&instr.ip()) {
+                    for &(_, source) in self.sources_of(instr.ip()) {
+                        let jump = &insns[source];
+                        if calls(jump) || self.writes(jump, register) {
+                            not_known = true;
+                        } else {
+                            work.push((source, called));
+                        }
+                    }
+                }
+                let before = here.checked_sub(1);
+                if not_known || before.is_none() {
+                    if !called {
+                        return Vec::new();
+                    }
+                    lost_behind_a_call = true;
+                    break;
+                }
+                for (_, jump) in self.through_tables_to(instr.ip()) {
+                    // The jump is known to come with the address of its table in this
+                    // register: no need to go back from it once more.
+                    let base = self.bases.borrow().get(&jump).copied();
+                    match base {
+                        Some((held, by)) if held == register => {
+                            let found = if called {
+                                &mut behind_a_call
+                            } else {
+                                &mut plain
+                            };
+                            if !found.iter().any(|&other| same(other, by)) {
+                                found.push(by);
+                            }
+                        }
+                        _ => work.push((jump, called)),
+                    }
+                }
+                let Some(before) = before else {
+                    break;
+                };
+                let prev = &insns[before];
+                if prev.next_ip() != instr.ip() || !runs_on(prev) {
+                    break;
+                }
+                if self.writes(prev, register) {
+                    let found = if called {
+                        &mut behind_a_call
+                    } else {
+                        &mut plain
+                    };
+                    if !found.iter().any(|&other| same(other, before)) {
+                        found.push(before);
+                    }
+                    break;
+                }
+                if calls(prev) {
+                    if !kept_over_a_call(register) {
+                        lost_behind_a_call = true;
+                        break;
+                    }
+                    called = true;
+                }
+                here = before;
+            }
+        }
+        // A `lea` among what was found: the address of a table reaches the place. Then
+        // every `lea` names that address, and what else there is lies behind a call.
+        let table = plain
+            .iter()
+            .chain(&behind_a_call)
+            .copied()
+            .find(|&index| names(index).is_some());
+        if let Some(table) = table {
+            let one = plain.iter().all(|&other| same(other, table))
+                && behind_a_call
+                    .iter()
+                    .all(|&other| names(other).is_none() || same(other, table));
+            return if one { vec![table] } else { Vec::new() };
+        }
+        // No table: the instructions themselves, whichever way they were come to.
+        for other in behind_a_call {
+            if !plain.contains(&other) {
+                plain.push(other);
+            }
+        }
+        if lost_behind_a_call || plain.len() > A_FEW {
+            plain.clear();
+        }
+        plain
+    }
+
+    /// The address that `instr` puts into `register` (a full register) as that of a
+    /// table may be put there: `lea register, [rip + address]`, outside the text.
+    fn table_named(&self, instr: &Instruction, register: Register) -> Option<u64> {
+        let whole = match instr.code_size() {
+            CodeSize::Code64 => instr.op0_register().is_gpr64(),
+            _ => instr.op0_register().is_gpr32(),
+        };
+        (instr.mnemonic() == Mnemonic::Lea
+            && instr.op0_kind() == OpKind::Register
+            && whole
+            && instr.op0_register().full_register() == register
+            && instr.is_ip_rel_memory_operand()
+            && !self.text.contains(instr.ip_rel_memory_address()))
+        .then(|| instr.ip_rel_memory_address())
+    }
+
+    /// The jumps that go to `target` through a table that was read, as `(target, index
+    /// of the jump)`.
+    fn through_tables_to(&self, target: u64) -> Vec<(u64, usize)> {
+        let all = self.through_tables.borrow();
+        all.range((target, 0)..=(target, usize::MAX))
+            .copied()
+            .collect()
+    }
+
+    /// Take note that the jump at `index` goes to `targets` through its table, which was
+    /// read through `register` if through one: ways into those places from now on.
+    fn goes_through(&self, index: usize, targets: &[u64], register: Option<Register>) {
+        self.through_tables
+            .borrow_mut()
+            .extend(targets.iter().map(|&target| (target, index)));
+        // What the register holds when the jump is taken, if still that address.
+        let Some(register) = register.map(|register| register.full_register()) else {
+            return;
+        };
+        if let [by] = self.set_by(register, index, &mut 0)[..]
+            && self
+                .table_named(&self.sweep.instructions[by], register)
+                .is_some()
+        {
+            self.bases.borrow_mut().insert(index, (register, by));
+        }
+    }
+
+    /// Find the tables of every jump of the sweep, as far as they can be found now, and
+    /// take note of where they begin, before one of them is read. `image` and
+    /// `other_code` are given the first time: then whatever may be a table of one of the
+    /// jumps and reads as one ([`table_candidates`]) is where a table begins as well,
+    /// whether the jump turns out to be made from it or not. The table of a jump that
+    /// is not resolved ends the one in front of it all the same.
+    fn note_tables(&self, loosely: Option<(&dyn ImageView, &Ranges)>) {
+        let insns = &self.sweep.instructions;
+        for (idx, jmp) in insns.iter().enumerate() {
+            if !through_a_table(jmp) {
+                continue;
+            }
+            if let Some((image, other_code)) = loosely {
+                let lookback = &insns[idx.saturating_sub(JUMP_LOOKBACK)..idx];
+                for table in table_candidates(jmp, lookback, self.text).unwrap_or_default() {
+                    let read =
+                        read_table(table, self.text, image, Some(self.sweep), other_code, None);
+                    if read.0.len() >= 2 {
+                        self.starts.borrow_mut().insert(table.layout().0);
+                    }
+                }
+            }
+            let Some(tables) = self.tables_of(idx) else {
+                continue;
+            };
+            self.starts
+                .borrow_mut()
+                .extend(tables.iter().map(|table| table.layout().0));
+            let register = self.read_through.take();
+            self.noted.borrow_mut().insert(idx, (tables, register));
+        }
+    }
+
+    /// Look at the jump through a table at `idx`, for the first time or again now that
+    /// more ways through tables are known. Returns where it goes if that is new. The
+    /// tables that lie in the text are added to `in_text`.
+    fn look(
+        &self,
+        idx: usize,
+        known: &mut Known,
+        image: &dyn ImageView,
+        other_code: &Ranges,
+        in_text: &mut Vec<(u64, u64)>,
+    ) -> Option<Vec<u64>> {
+        if *known == Known::Unsteady {
+            return None;
+        }
+        let jmp = &self.sweep.instructions[idx];
+        let noted = self.noted.borrow_mut().remove(&idx);
+        let (candidates, register) = match noted {
+            Some(noted) => noted,
+            None => (self.tables_of(idx)?, self.read_through.take()),
+        };
+        self.starts
+            .borrow_mut()
+            .extend(candidates.iter().map(|table| table.layout().0));
+        let found = read_tables(
+            candidates.clone(),
+            jmp,
+            self.sweep,
+            self.text,
+            image,
+            other_code,
+            &self.starts.borrow(),
+        );
+        match known {
+            Known::Tables(before) => {
+                if found.targets.is_empty() || *before != candidates {
+                    *known = Known::Unsteady;
+                    self.bases.borrow_mut().remove(&idx);
+                }
+                None
+            }
+            _ => {
+                in_text.extend(found.in_text);
+                if found.targets.is_empty() {
+                    return None;
+                }
+                self.goes_through(idx, &found.targets, register);
+                *known = Known::Tables(candidates);
+                Some(found.targets)
+            }
+        }
+    }
+
+    /// The instructions of the sweep that jump to `target` or call it.
+    fn sources_of(&self, target: u64) -> &[(u64, usize)] {
+        let all = self.sources.get_or_init(|| {
+            let mut all: Vec<(u64, usize)> = self
+                .sweep
+                .instructions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, instr)| Some((direct_target(instr)?, index)))
+                .collect();
+            all.sort_unstable();
+            all
+        });
+        let from = all.partition_point(|&(to, _)| to < target);
+        let behind = all.partition_point(|&(to, _)| to <= target);
+        &all[from..behind]
+    }
+
+    /// True if `instr` gives `register` (a full register) a value, or a part of it one.
+    fn writes(&self, instr: &Instruction, register: Register) -> bool {
+        self.info
+            .borrow_mut()
+            .info(instr)
+            .used_registers()
+            .iter()
+            .any(|used| {
+                used.register().full_register() == register
+                    && matches!(
+                        used.access(),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    )
+            })
+    }
 }
 
 /// The table that a jump names by itself: `jmp [index * 8 + table]`, an address and an
@@ -741,8 +1485,12 @@ fn stated_table(jmp: &Instruction) -> Option<Table> {
         })
 }
 
-/// The tables `jmp` may go through, judged by the instructions before it. `None` if `jmp`
-/// is no jump through a table: not an indirect `jmp`, or one through a plain pointer.
+/// The tables `jmp` may go through, judged by the instructions before it: every table
+/// that one of them names or reads with an index, whether that is what the jump is made
+/// from or not. This is for code that is kept clear of and not rewritten, where too many
+/// places to keep clear do no harm; what decides whether the targets of a jump are known
+/// is [`Flow::tables_of`]. `None` if `jmp` is no jump through a table: not an indirect
+/// `jmp`, or one through a plain pointer.
 fn table_candidates(
     jmp: &Instruction,
     lookback: &[Instruction],
@@ -815,7 +1563,7 @@ fn collect_register_jump_candidates(
         if i.mnemonic() == Mnemonic::Lea && i.is_ip_rel_memory_operand() {
             let t = i.ip_rel_memory_address();
             if !text.contains(t) {
-                out.insert(Table::Relative(t));
+                out.insert(Table::Relative(t, 4));
                 out.insert(Table::Absolute(t, 8));
             }
         }
@@ -850,25 +1598,37 @@ fn collect_register_jump_candidates(
 
 /// Read a table: the entries that are valid instruction starts in the text, and how many
 /// entries were read. An entry for code in another section of the file (`other_code`) is
-/// read over; the first entry that is neither ends the table. Without a `sweep` to say
-/// where instructions start, every address in the text counts as one.
+/// read over; the first entry that is neither ends the table, and so does `end`, where
+/// something else is known to begin. Without a `sweep` to say where instructions start,
+/// every address in the text counts as one.
 fn read_table(
     table: Table,
     text: &TextRegion,
     image: &dyn ImageView,
     sweep: Option<&Sweep>,
     other_code: &Ranges,
+    end: Option<u64>,
 ) -> (Vec<u64>, usize) {
     let mut targets = Vec::new();
     let mut read = 0;
+    let (start, size) = table.layout();
     for n in 0..MAX_TABLE_ENTRIES {
+        if end.is_some_and(|end| start.saturating_add(size * n as u64) >= end) {
+            break;
+        }
         let target = match table {
-            Table::Relative(base) => {
+            Table::Relative(base, 4) => {
                 let Some(raw) = image.read(base.wrapping_add(4 * n as u64), 4) else {
                     break;
                 };
                 let off = i32::from_le_bytes(raw.try_into().expect("4 bytes"));
                 (base as i64).wrapping_add(off as i64) as u64
+            }
+            Table::Relative(base, 8) => {
+                let Some(raw) = image.read(base.wrapping_add(8 * n as u64), 8) else {
+                    break;
+                };
+                base.wrapping_add(u64::from_le_bytes(raw.try_into().expect("8 bytes")))
             }
             Table::Absolute(base, 8) => {
                 let Some(raw) = image.read(base.wrapping_add(8 * n as u64), 8) else {
@@ -882,7 +1642,7 @@ fn read_table(
                 };
                 u32::from_le_bytes(raw.try_into().expect("4 bytes")) as u64
             }
-            Table::Absolute(..) => break,
+            Table::Relative(..) | Table::Absolute(..) => break,
         };
         if text.contains(target) && sweep.is_none_or(|sweep| sweep.is_instruction_start(target)) {
             targets.push(target);
@@ -1257,8 +2017,12 @@ pub fn reached_from(
     let index_of = |va: u64| insns.binary_search_by_key(&va, |i| i.ip()).ok();
     let entered = |instr: &Instruction| direct_target(instr).filter(|&a| text.contains(a));
 
+    let flow = Flow::new(sweep, text, seeds);
+    flow.note_tables(Some((scan.image, other_code)));
     let mut reached = vec![false; insns.len()];
     let mut tables = JumpTables::default();
+    // The jumps through a table that are reached, and what is known of each.
+    let mut table_jumps: BTreeMap<usize, Known> = BTreeMap::new();
     let mut claims = Claims {
         insns,
         text,
@@ -1301,9 +2065,13 @@ pub fn reached_from(
                 if let Some(target) = entered(instr) {
                     goes_to(target);
                 }
-                if let Some(found) = table_jump(sweep, at, text, scan.image, other_code) {
-                    found.targets.iter().for_each(|&target| goes_to(target));
-                    tables.add(instr.ip(), found);
+                if through_a_table(instr) {
+                    let known = table_jumps.entry(at).or_insert(Known::Nothing);
+                    let found = flow.look(at, known, scan.image, other_code, &mut tables.in_text);
+                    for target in found.into_iter().flatten() {
+                        goes_to(target);
+                        tables.targets.insert(target);
+                    }
                 }
                 if let Some(address) = address_taken(instr, text, scan.absolute_addresses) {
                     let of_a_table = address
@@ -1325,6 +2093,26 @@ pub fn reached_from(
                     _ => break,
                 }
             }
+        }
+        // A jump of which no table was found may have one by now: the tables that were
+        // read since are ways into the code (see `resolve_jump_tables`).
+        for (&at, known) in &mut table_jumps {
+            if *known != Known::Nothing {
+                continue;
+            }
+            let found = flow.look(at, known, scan.image, other_code, &mut tables.in_text);
+            for target in found.into_iter().flatten() {
+                tables.targets.insert(target);
+                match index_of(target) {
+                    Some(index) => work.push(index),
+                    None => {
+                        out_of_step.insert(target);
+                    }
+                }
+            }
+        }
+        if !work.is_empty() {
+            continue;
         }
         // Nothing that is certain is left to follow.
         let Some(start) = maybe.pop() else {
@@ -1356,7 +2144,13 @@ pub fn reached_from(
         if !reached[at] {
             kept_clear.extend(entered(instr));
             pointers_taken(instr, text, scan.absolute_addresses, &mut kept_clear);
-            if let Some(found) = table_jump(sweep, at, text, scan.image, other_code) {
+            // What is not reached is kept clear of, and so is whatever it may jump to.
+            let lookback = &insns[at.saturating_sub(JUMP_LOOKBACK)..at];
+            if let Some(candidates) = table_candidates(instr, lookback, text) {
+                let nothing = BTreeSet::new();
+                let found = read_tables(
+                    candidates, instr, sweep, text, scan.image, other_code, &nothing,
+                );
                 kept_clear.extend(found.targets);
                 tables.in_text.extend(found.in_text);
             }
@@ -1378,6 +2172,18 @@ pub fn reached_from(
         }
     }
     entries.extend(tables.targets.iter().copied());
+    // With every way known, a jump that has a table is looked at once more: with two
+    // tables now it has none for certain.
+    for (&at, known) in &mut table_jumps {
+        if matches!(known, Known::Tables(_)) {
+            flow.look(at, known, scan.image, other_code, &mut tables.in_text);
+        }
+        if !matches!(known, Known::Tables(_)) {
+            tables.unresolved.push(insns[at].ip());
+        }
+    }
+    tables.in_text.sort_unstable();
+    tables.in_text.dedup();
 
     Reached {
         instructions: reached,
@@ -1723,7 +2529,7 @@ mod tests {
             bytes: data,
         };
         let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
-        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
+        let jt = resolve_jump_tables(&swept, &no_seeds(), &region(&code), &image, &[]);
         assert!(jt.unresolved.is_empty(), "{:?}", jt.unresolved);
         assert_eq!(
             jt.targets.iter().copied().collect::<Vec<_>>(),
@@ -1759,13 +2565,13 @@ mod tests {
         };
         let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
 
-        let cut_short = resolve_jump_tables(&swept, &region(&code), &image, &[]);
+        let cut_short = resolve_jump_tables(&swept, &no_seeds(), &region(&code), &image, &[]);
         assert_eq!(
             cut_short.targets.iter().copied().collect::<Vec<_>>(),
             vec![case(0)]
         );
 
-        let whole = resolve_jump_tables(&swept, &region(&code), &image, &[cold]);
+        let whole = resolve_jump_tables(&swept, &no_seeds(), &region(&code), &image, &[cold]);
         assert!(whole.unresolved.is_empty(), "{:?}", whole.unresolved);
         assert_eq!(
             whole.targets.iter().copied().collect::<Vec<_>>(),
@@ -1847,7 +2653,7 @@ mod tests {
             bytes: vec![0; 64],
         };
         let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
-        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
+        let jt = resolve_jump_tables(&swept, &no_seeds(), &region(&code), &image, &[]);
         assert!(jt.targets.is_empty());
         assert_eq!(jt.unresolved, vec![TEXT_VA + 14]);
     }
@@ -1873,7 +2679,7 @@ mod tests {
             bytes: data,
         };
         let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
-        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
+        let jt = resolve_jump_tables(&swept, &no_seeds(), &region(&code), &image, &[]);
         assert!(jt.unresolved.is_empty());
         assert_eq!(
             jt.targets.iter().copied().collect::<Vec<_>>(),
@@ -1890,9 +2696,784 @@ mod tests {
             base: 0,
             bytes: Vec::new(),
         };
-        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
+        let jt = resolve_jump_tables(&swept, &no_seeds(), &region(&code), &image, &[]);
         assert!(jt.unresolved.is_empty());
         assert!(jt.targets.is_empty());
+    }
+
+    /// Where the tests of the walk back from a jump have their table.
+    const TABLE: u64 = 0x2000;
+    /// Where those with a lot of code have it.
+    const FAR: u64 = 0x10_0000;
+
+    /// Code for those tests, put together piece by piece.
+    #[derive(Default)]
+    struct Asm(Vec<u8>);
+
+    impl Asm {
+        /// The address that the next instruction gets.
+        fn here(&self) -> u64 {
+            TEXT_VA + self.0.len() as u64
+        }
+
+        fn then(mut self, bytes: &[u8]) -> Self {
+            self.0.extend_from_slice(bytes);
+            self
+        }
+
+        /// `lea register, [rip + to]`, the register by its number (0 is `rax`, 1 `rcx`,
+        /// 2 `rdx`, 3 `rbx`, 5 `rbp`, 6 `rsi`, 11 `r11`).
+        fn lea(mut self, register: u8, to: u64) -> Self {
+            let distance = (to as i64 - (self.here() as i64 + 7)) as i32;
+            self.0.extend_from_slice(&[
+                0x48 | (register >> 3) << 2,
+                0x8D,
+                0x05 | (register & 7) << 3,
+            ]);
+            self.0.extend_from_slice(&distance.to_le_bytes());
+            self
+        }
+
+        /// An instruction of `bytes` and four more that say how far `to` is from its end:
+        /// `48 63 05` is `movsxd rax, [rip + to]`, `48 8B 05` is `mov rax, [rip + to]`.
+        fn rip(mut self, bytes: &[u8], to: u64) -> Self {
+            let distance = (to as i64 - (self.here() as i64 + bytes.len() as i64 + 4)) as i32;
+            self.0.extend_from_slice(bytes);
+            self.0.extend_from_slice(&distance.to_le_bytes());
+            self
+        }
+
+        /// A jump of two bytes to `to`: `opcode` 0xEB for one that is always taken, 0x74
+        /// for `je`, 0xE2 for `loop`.
+        fn jump(mut self, opcode: u8, to: u64) -> Self {
+            let distance = i8::try_from(to as i64 - (self.here() as i64 + 2)).expect("near");
+            self.0.extend_from_slice(&[opcode, distance as u8]);
+            self
+        }
+
+        /// Three cases of eight bytes each behind the code so far, and where they are.
+        fn cases(mut self) -> (Vec<u8>, Vec<u64>) {
+            let mut cases = Vec::new();
+            for _ in 0..3 {
+                cases.push(self.here());
+                self.0
+                    .extend_from_slice(&[0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3]);
+            }
+            (self.0, cases)
+        }
+    }
+
+    /// What a table holds for `targets`.
+    #[derive(Clone, Copy, Debug)]
+    enum Entries {
+        /// Offsets of four bytes from the table.
+        Offsets,
+        /// Offsets of eight bytes from the table.
+        WideOffsets,
+        /// Addresses of eight bytes.
+        Addresses,
+        /// Addresses of four bytes.
+        ShortAddresses,
+    }
+
+    impl Entries {
+        /// The table at [`TABLE`] for `targets`, and a zero behind them.
+        fn of(self, targets: &[u64]) -> Vec<u8> {
+            self.at(TABLE, targets)
+        }
+
+        /// The table at `table` for `targets`, and a zero behind them.
+        fn at(self, table: u64, targets: &[u64]) -> Vec<u8> {
+            let offset = |&target: &u64| target.wrapping_sub(table);
+            match self {
+                Entries::Offsets => targets
+                    .iter()
+                    .map(|target| offset(target) as u32)
+                    .chain([0])
+                    .flat_map(u32::to_le_bytes)
+                    .collect(),
+                Entries::WideOffsets => targets
+                    .iter()
+                    .map(offset)
+                    .chain([0])
+                    .flat_map(u64::to_le_bytes)
+                    .collect(),
+                Entries::Addresses => targets
+                    .iter()
+                    .copied()
+                    .chain([0])
+                    .flat_map(u64::to_le_bytes)
+                    .collect(),
+                Entries::ShortAddresses => targets
+                    .iter()
+                    .map(|&target| target as u32)
+                    .chain([0])
+                    .flat_map(u32::to_le_bytes)
+                    .collect(),
+            }
+        }
+    }
+
+    /// What the resolver makes of `code`, with `data` at [`TABLE`] and the text entered
+    /// from elsewhere at `entered`.
+    fn resolved(code: &[u8], data: &[u8], entered: &[u64]) -> JumpTables {
+        resolved_at(TABLE, code, data, entered)
+    }
+
+    /// The same with the data at `table`.
+    fn resolved_at(table: u64, code: &[u8], data: &[u8], entered: &[u64]) -> JumpTables {
+        let image = FlatImage {
+            base: table,
+            bytes: data.to_vec(),
+        };
+        let entered: BTreeSet<u64> = entered.iter().copied().collect();
+        let swept = sweep(code, TEXT_VA, 64, &entered);
+        resolve_jump_tables(&swept, &entered, &region(code), &image, &[])
+    }
+
+    /// The `lea` before this jump names a table, and the jump is made from another one:
+    /// its entry is read through `rcx`, which nothing here sets. When every `lea` near a
+    /// jump counted, the one word at 0x2000 that names an instruction made the jump count
+    /// as resolved, and none of the places it really goes to was known.
+    #[test]
+    fn a_table_that_the_jump_is_not_made_from_resolves_nothing() {
+        let code = [
+            0x48, 0x8D, 0x05, 0xF9, 0x0F, 0x00, 0x00, // lea rax, [rip+0xff9]: 0x2000
+            0x48, 0x63, 0x04, 0x91, // movsxd rax, dword ptr [rcx+rdx*4]
+            0x48, 0x01, 0xC8, // add rax, rcx
+            0xFF, 0xE0, // jmp rax
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3,
+        ];
+        let jt = resolved(&code, &0x1010u64.to_le_bytes(), &[]);
+        assert_eq!(jt.unresolved, vec![TEXT_VA + 14]);
+        assert!(jt.targets.is_empty(), "{:x?}", jt.targets);
+    }
+
+    /// The ways compilers and hand-written code get from a table to a jump.
+    #[test]
+    fn the_table_is_the_one_that_the_jump_is_made_from() {
+        use Entries::*;
+        let asm = Asm::default;
+        let shapes: Vec<(&str, Asm, Entries)> = vec![
+            (
+                "GCC: lea rdx; movsxd rax, [rdx+rax*4]; add rax, rdx; jmp rax",
+                asm()
+                    .lea(2, TABLE)
+                    .then(&[0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xD0, 0xFF, 0xE0]),
+                Offsets,
+            ),
+            (
+                "Clang -O0: lea rax; movsxd rcx, [rax+rcx*4]; add rax, rcx; jmp rax",
+                asm()
+                    .lea(0, TABLE)
+                    .then(&[0x48, 0x63, 0x0C, 0x88, 0x48, 0x01, 0xC8, 0xFF, 0xE0]),
+                Offsets,
+            ),
+            (
+                "Clang: lea rdx; movsxd rcx, [rdx+rcx*4]; add rcx, rdx; xor r13d, r13d; jmp rcx",
+                asm().lea(2, TABLE).then(&[
+                    0x48, 0x63, 0x0C, 0x8A, 0x48, 0x01, 0xD1, 0x45, 0x31, 0xED, 0xFF, 0xE1,
+                ]),
+                Offsets,
+            ),
+            (
+                "lea rdx; mov rcx, rdx; movsxd rax, [rcx+rax*4]; add rax, rdx; jmp rax",
+                asm().lea(2, TABLE).then(&[
+                    0x48, 0x89, 0xD1, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xD0, 0xFF, 0xE0,
+                ]),
+                Offsets,
+            ),
+            (
+                "glibc: lea r11; movsxd rdx, [r11+rdx*4]; lea rdx, [r11+rdx]; jmp rdx",
+                asm()
+                    .lea(11, TABLE)
+                    .then(&[0x49, 0x63, 0x14, 0x93, 0x49, 0x8D, 0x14, 0x13, 0xFF, 0xE2]),
+                Offsets,
+            ),
+            (
+                "GCC -O0: lea rdx, [rax*4]; lea rax; mov eax, [rdx+rax]; cdqe; lea rdx; \
+                 add rax, rdx; jmp rax",
+                asm()
+                    .then(&[0x48, 0x8D, 0x14, 0x85, 0, 0, 0, 0])
+                    .lea(0, TABLE)
+                    .then(&[0x8B, 0x04, 0x02, 0x48, 0x98])
+                    .lea(2, TABLE)
+                    .then(&[0x48, 0x01, 0xD0, 0xFF, 0xE0]),
+                Offsets,
+            ),
+            (
+                "the same with the registers the other way round: mov eax, [rax+rdx]",
+                asm()
+                    .then(&[0x48, 0x8D, 0x14, 0x85, 0, 0, 0, 0])
+                    .lea(0, TABLE)
+                    .then(&[0x8B, 0x04, 0x10, 0x48, 0x98])
+                    .lea(2, TABLE)
+                    .then(&[0x48, 0x01, 0xD0, 0xFF, 0xE0]),
+                Offsets,
+            ),
+            (
+                "lea rdx; mov eax, [rdx+rax*4]; movsxd rax, eax; add rax, rdx; jmp rax",
+                asm().lea(2, TABLE).then(&[
+                    0x8B, 0x04, 0x82, 0x48, 0x63, 0xC0, 0x48, 0x01, 0xD0, 0xFF, 0xE0,
+                ]),
+                Offsets,
+            ),
+            (
+                "GCC, large model: lea rdx; add rdx, [rdx+rcx*8]; jmp rdx",
+                asm()
+                    .lea(2, TABLE)
+                    .then(&[0x48, 0x03, 0x14, 0xCA, 0xFF, 0xE2]),
+                WideOffsets,
+            ),
+            (
+                "GCC, large model: lea rbp; mov rdx, [rbp+rax*8]; add rdx, rbp; jmp rdx",
+                asm()
+                    .lea(5, TABLE)
+                    .then(&[0x48, 0x8B, 0x54, 0xC5, 0x00, 0x48, 0x01, 0xEA, 0xFF, 0xE2]),
+                WideOffsets,
+            ),
+            (
+                "Clang -O0, not position independent: mov rax, [rax*8+0x2000]; jmp rax",
+                asm().then(&[0x48, 0x8B, 0x04, 0xC5, 0x00, 0x20, 0x00, 0x00, 0xFF, 0xE0]),
+                Addresses,
+            ),
+            (
+                "lea rdx; mov rax, [rdx+rax*8]; jmp rax",
+                asm()
+                    .lea(2, TABLE)
+                    .then(&[0x48, 0x8B, 0x04, 0xC2, 0xFF, 0xE0]),
+                Addresses,
+            ),
+            (
+                "Go: lea rdx; jmp [rdx+rax*8]",
+                asm().lea(2, TABLE).then(&[0xFF, 0x24, 0xC2]),
+                Addresses,
+            ),
+            (
+                "mov eax, [rax*4+0x2000]; mov ecx, eax; jmp rcx",
+                asm().then(&[
+                    0x8B, 0x04, 0x85, 0x00, 0x20, 0x00, 0x00, 0x89, 0xC1, 0xFF, 0xE1,
+                ]),
+                ShortAddresses,
+            ),
+            (
+                "an index that the compiler knew: movsxd rax, [rip+table]; lea rcx; \
+                 add rax, rcx; jmp rax",
+                asm()
+                    .rip(&[0x48, 0x63, 0x05], TABLE)
+                    .lea(1, TABLE)
+                    .then(&[0x48, 0x01, 0xC8, 0xFF, 0xE0]),
+                Offsets,
+            ),
+        ];
+        for (shape, asm, entries) in shapes {
+            let (code, cases) = asm.cases();
+            let jt = resolved(&code, &entries.of(&cases), &[]);
+            assert!(jt.unresolved.is_empty(), "{shape}: {:x?}", jt.unresolved);
+            assert_eq!(
+                jt.targets.iter().copied().collect::<Vec<_>>(),
+                cases,
+                "{shape}"
+            );
+        }
+    }
+
+    /// Each of these has a table at 0x2000 that names its three cases, and a `lea` that
+    /// takes the address of it right before the jump. None of the jumps is known to be
+    /// made from that table, and every one of them counted as resolved by it.
+    #[test]
+    fn a_jump_is_not_resolved_by_a_table_it_need_not_be_made_from() {
+        use Entries::*;
+        let asm = Asm::default;
+        // movsxd rax, [rdx+rax*4]; add rax, rdx; jmp rax
+        let through_rdx = [0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xD0, 0xFF, 0xE0];
+        let shapes: Vec<(&str, Asm, Entries, Vec<u64>)> = vec![
+            (
+                "the register is given another value: mov rdx, [rsp+8]",
+                asm()
+                    .lea(2, TABLE)
+                    .then(&[0x48, 0x8B, 0x54, 0x24, 0x08])
+                    .then(&through_rdx),
+                Offsets,
+                vec![],
+            ),
+            (
+                "the file says that the text is entered behind the lea",
+                asm().lea(2, TABLE).then(&through_rdx),
+                Offsets,
+                vec![TEXT_VA + 7],
+            ),
+            (
+                "an endbr64 behind the lea: a place that is jumped to from anywhere",
+                asm()
+                    .lea(2, TABLE)
+                    .then(&[0xF3, 0x0F, 0x1E, 0xFA])
+                    .then(&through_rdx),
+                Offsets,
+                vec![],
+            ),
+            (
+                "what follows the lea is called: ret; call +7 in front of it",
+                asm()
+                    .then(&[0xC3, 0xE8, 0x07, 0x00, 0x00, 0x00])
+                    .lea(2, TABLE)
+                    .then(&through_rdx),
+                Offsets,
+                vec![],
+            ),
+            (
+                "a call between, and a register that a callee may change: \
+                 lea rsi; call [rsp+8]; movsxd rax, [rsi+rax*4]; add rax, rsi; jmp rax",
+                asm().lea(6, TABLE).then(&[
+                    0xFF, 0x54, 0x24, 0x08, 0x48, 0x63, 0x04, 0x86, 0x48, 0x01, 0xF0, 0xFF, 0xE0,
+                ]),
+                Offsets,
+                vec![],
+            ),
+            (
+                "the lea is behind a ret, and nothing leads to what follows it",
+                asm()
+                    .then(&[0xC3])
+                    .lea(2, TABLE)
+                    .then(&[0xC3])
+                    .then(&through_rdx),
+                Offsets,
+                vec![],
+            ),
+            (
+                "a pointer that is read, not an entry: lea rdx; mov rax, [rdx]; jmp rax",
+                asm().lea(2, TABLE).then(&[0x48, 0x8B, 0x02, 0xFF, 0xE0]),
+                Addresses,
+                vec![],
+            ),
+            (
+                "a pointer at a fixed place: mov rax, [rip+table]; jmp rax",
+                asm().rip(&[0x48, 0x8B, 0x05], TABLE).then(&[0xFF, 0xE0]),
+                Addresses,
+                vec![],
+            ),
+            (
+                "offsets that are not extended with their sign: \
+                 lea rdx; mov eax, [rdx+rax*4]; add rax, rdx; jmp rax",
+                asm()
+                    .lea(2, TABLE)
+                    .then(&[0x8B, 0x04, 0x82, 0x48, 0x01, 0xD0, 0xFF, 0xE0]),
+                Offsets,
+                vec![],
+            ),
+            (
+                "eight bytes read at an index that counts in fours: \
+                 lea rdx; mov rax, [rdx+rax*4]; jmp rax",
+                asm()
+                    .lea(2, TABLE)
+                    .then(&[0x48, 0x8B, 0x04, 0x82, 0xFF, 0xE0]),
+                Addresses,
+                vec![],
+            ),
+            (
+                "the same with the table named outright: mov rax, [rax*4+0x2000]; jmp rax",
+                asm().then(&[0x48, 0x8B, 0x04, 0x85, 0x00, 0x20, 0x00, 0x00, 0xFF, 0xE0]),
+                Addresses,
+                vec![],
+            ),
+            (
+                "a table of the thread: mov rax, fs:[rax*8+0x2000]; jmp rax",
+                asm().then(&[
+                    0x64, 0x48, 0x8B, 0x04, 0xC5, 0x00, 0x20, 0x00, 0x00, 0xFF, 0xE0,
+                ]),
+                Addresses,
+                vec![],
+            ),
+            (
+                "the jump reads through a register with another value: \
+                 lea rdx; mov rdx, [rsp+8]; jmp [rdx+rax*8]",
+                asm()
+                    .lea(2, TABLE)
+                    .then(&[0x48, 0x8B, 0x54, 0x24, 0x08, 0xFF, 0x24, 0xC2]),
+                Addresses,
+                vec![],
+            ),
+            (
+                "the address has gone through more instructions than are followed: \
+                 six copies of it",
+                asm().lea(2, TABLE).then(&[
+                    0x48, 0x89, 0xD6, 0x48, 0x89, 0xF7, 0x49, 0x89, 0xF8, 0x4D, 0x89, 0xC1, 0x4D,
+                    0x89, 0xCA, 0x4D, 0x89, 0xD3, // mov rsi, rdx; .. mov r11, r10
+                    0x49, 0x63, 0x04, 0x83, 0x4C, 0x01, 0xD8, 0xFF, 0xE0,
+                ]),
+                Offsets,
+                vec![],
+            ),
+        ];
+        for (shape, asm, entries, entered) in shapes {
+            let (code, cases) = asm.cases();
+            let jt = resolved(&code, &entries.of(&cases), &entered);
+            assert!(jt.targets.is_empty(), "{shape}: {:x?}", jt.targets);
+            assert_eq!(jt.unresolved.len(), 1, "{shape}: {:x?}", jt.unresolved);
+        }
+        // Offsets that are added to another address than that of their table (MSVC has
+        // them from the start of the image): lea rdx; movsxd rcx, [rdx+rax*4+0x40];
+        // add rcx, rdx; jmp rcx. Read as offsets from the table, they would name the cases.
+        let (code, cases) = asm()
+            .lea(2, TABLE)
+            .then(&[0x48, 0x63, 0x4C, 0x82, 0x40, 0x48, 0x01, 0xD1, 0xFF, 0xE1])
+            .cases();
+        let mut data = vec![0; 0x40];
+        data.extend(Offsets.at(TABLE + 0x40, &cases));
+        let jt = resolved(&code, &data, &[]);
+        assert!(jt.targets.is_empty(), "{:x?}", jt.targets);
+        assert_eq!(jt.unresolved.len(), 1);
+        // Five copies are followed.
+        let (code, cases) = asm()
+            .lea(2, TABLE)
+            .then(&[
+                0x48, 0x89, 0xD6, 0x48, 0x89, 0xF7, 0x49, 0x89, 0xF8, 0x4D, 0x89, 0xC1, 0x4D, 0x89,
+                0xCA, // mov rsi, rdx; .. mov r10, r9
+                0x49, 0x63, 0x04, 0x82, 0x4C, 0x01, 0xD0, 0xFF, 0xE0,
+            ])
+            .cases();
+        let jt = resolved(&code, &Offsets.of(&cases), &[]);
+        assert!(jt.unresolved.is_empty(), "{:x?}", jt.unresolved);
+    }
+
+    /// A loop that jumps through a table every time round has the address of the table
+    /// taken once, in front of it. The way back from the jump to that `lea` goes through
+    /// the head of the loop, which the cases jump back to, and the cases themselves have
+    /// no way in that the instructions show: they are come to through the table.
+    #[test]
+    fn a_table_that_is_named_in_front_of_a_loop_is_found() {
+        /// `lea register, table`, the loop, and what `in_a_case` puts into the second of
+        /// its three cases.
+        fn the_loop(register: u8, in_a_case: &[u8], head_is: &[u8]) -> (Vec<u8>, Vec<u64>) {
+            let through = match register {
+                6 => [0x48, 0x63, 0x04, 0x86, 0x48, 0x01, 0xF0], // [rsi+rax*4], add rax, rsi
+                3 => [0x48, 0x63, 0x04, 0x83, 0x48, 0x01, 0xD8], // [rbx+rax*4], add rax, rbx
+                1 => [0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xC8], // [rcx+rax*4], add rax, rcx
+                _ => unreachable!(),
+            };
+            let asm = Asm::default().lea(register, TABLE);
+            let head = asm.here();
+            // movzx eax, byte ptr [rdi]; and eax, 7; movsxd rax, [..]; add rax, ..; jmp rax
+            let asm = asm
+                .then(head_is)
+                .then(&[0x0F, 0xB6, 0x07, 0x83, 0xE0, 0x07])
+                .then(&through)
+                .then(&[0xFF, 0xE0]);
+            let first = asm.here();
+            let asm = asm.then(&[0x48, 0xFF, 0xC7]).jump(0xEB, head); // inc rdi; jmp head
+            let second = asm.here();
+            // In the loop that counts with `rcx`, this case goes back with `loop`.
+            let back = if register == 1 { 0xE2 } else { 0xEB };
+            let asm = asm.then(in_a_case).jump(back, head);
+            let third = asm.here();
+            (asm.then(&[0xC3]).0, vec![first, second, third])
+        }
+        let resolves = |code: &[u8], cases: &[u64]| {
+            let jt = resolved(code, &Entries::Offsets.of(cases), &[]);
+            let all = jt.targets.iter().copied().collect::<Vec<_>>() == cases;
+            assert_eq!(all, jt.unresolved.is_empty(), "{:x?}", jt.targets);
+            all
+        };
+        // GCC keeps the address in a register that a callee may change, in a loop that
+        // calls nothing.
+        let (code, cases) = the_loop(6, &[0x90], &[]);
+        assert!(resolves(&code, &cases));
+        // A call in one of the cases, which may change that register. The address of the
+        // table reaches the jump as well, so the call is taken for one that leaves the
+        // register alone or does not come back (`set_by`).
+        let (code, cases) = the_loop(6, &[0xFF, 0x54, 0x24, 0x08], &[]);
+        assert!(resolves(&code, &cases));
+        // A register that every callee hands back as it got it.
+        let (code, cases) = the_loop(3, &[0xFF, 0x54, 0x24, 0x08], &[]);
+        assert!(resolves(&code, &cases));
+        // The head of the loop is a place that anything may jump to.
+        let (code, cases) = the_loop(6, &[0x90], &[0xF3, 0x0F, 0x1E, 0xFA]);
+        assert!(!resolves(&code, &cases));
+        // The jump back changes the register itself: `loop` counts `rcx` down.
+        let (code, cases) = the_loop(1, &[0x90], &[]);
+        assert!(!resolves(&code, &cases));
+    }
+
+    /// Two ways lead to the jump, and each of them names a table of its own.
+    #[test]
+    fn two_tables_on_two_ways_to_a_jump_resolve_nothing() {
+        // test edi, edi; je other; lea rdx, TABLE; jmp both; other: lea rdx, TABLE + 0x40;
+        // both: movsxd rax, [rdx+rax*4]; add rax, rdx; jmp rax
+        let asm = Asm::default().then(&[0x85, 0xFF]);
+        let other = asm.here() + 2 + 7 + 2;
+        let both = other + 7;
+        let (code, cases) = asm
+            .jump(0x74, other)
+            .lea(2, TABLE)
+            .jump(0xEB, both)
+            .lea(2, TABLE + 0x40)
+            .then(&[0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xD0, 0xFF, 0xE0])
+            .cases();
+        let mut data = Entries::Offsets.of(&cases);
+        data.resize(0x40, 0);
+        let second: Vec<u8> = cases
+            .iter()
+            .map(|&case| (case.wrapping_sub(TABLE + 0x40)) as u32)
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        data.extend(second);
+        data.extend([0; 8]);
+        let jt = resolved(&code, &data, &[]);
+        assert!(jt.targets.is_empty(), "{:x?}", jt.targets);
+        assert_eq!(jt.unresolved, vec![both + 7]);
+
+        // The same table on both ways: a compiler takes the address again where the
+        // register was used for something else in between.
+        let (code, cases) = Asm::default()
+            .then(&[0x85, 0xFF])
+            .jump(0x74, other)
+            .lea(2, TABLE)
+            .jump(0xEB, both)
+            .lea(2, TABLE)
+            .then(&[0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xD0, 0xFF, 0xE0])
+            .cases();
+        let jt = resolved(&code, &Entries::Offsets.of(&cases), &[]);
+        assert!(jt.unresolved.is_empty(), "{:x?}", jt.unresolved);
+        assert_eq!(jt.targets.iter().copied().collect::<Vec<_>>(), cases);
+
+        // Two instructions that read an entry of the same table, and one jump for both
+        // (the interpreter of CPython starts like this): test edi, edi; je other;
+        // mov rax, [rax*8+0x2000]; jmp both; other: mov rax, [rax*8+..]; both: jmp rax
+        let of = |second: u8| {
+            let asm = Asm::default().then(&[0x85, 0xFF]);
+            let other = asm.here() + 2 + 8 + 2;
+            asm.jump(0x74, other)
+                .then(&[0x48, 0x8B, 0x04, 0xC5, 0x00, 0x20, 0x00, 0x00])
+                .jump(0xEB, other + 8)
+                .then(&[0x48, 0x8B, 0x04, 0xC5, second, 0x20, 0x00, 0x00, 0xFF, 0xE0])
+                .cases()
+        };
+        let (code, cases) = of(0x00);
+        let jt = resolved(&code, &Entries::Addresses.of(&cases), &[]);
+        assert!(jt.unresolved.is_empty(), "{:x?}", jt.unresolved);
+        assert_eq!(jt.targets.iter().copied().collect::<Vec<_>>(), cases);
+        // On the other way a call stands in front of the jump: what it left in the
+        // register is anything, and no address of a table says otherwise.
+        let asm = Asm::default().then(&[0x85, 0xFF]);
+        let other = asm.here() + 2 + 8 + 2;
+        let (code, cases) = asm
+            .jump(0x74, other)
+            .then(&[0x48, 0x8B, 0x04, 0xC5, 0x00, 0x20, 0x00, 0x00])
+            .jump(0xEB, other + 4)
+            .then(&[0xFF, 0x54, 0x24, 0x08, 0xFF, 0xE0])
+            .cases();
+        let jt = resolved(&code, &Entries::Addresses.of(&cases), &[]);
+        assert_eq!(jt.unresolved.len(), 1);
+        // The second reads another table.
+        let (code, cases) = of(0x40);
+        let mut data = Entries::Addresses.of(&cases);
+        data.resize(0x40, 0);
+        data.extend(Entries::Addresses.of(&cases));
+        let jt = resolved(&code, &data, &[]);
+        assert_eq!(jt.unresolved.len(), 1);
+    }
+
+    /// A loop that jumps through a table, with the address of the table in `rbx`, and a
+    /// case that ends in `ending` and is followed by code that goes back to the head of
+    /// the loop: `test edi, edi; je fail; lea rbx, table; head: ..; jmp rax; first: inc
+    /// rdi; jmp head; fail: (ending); nop; jmp head; last: ret`. Returns the code, the
+    /// cases (`first`, `fail`, `last`) and the address of `fail`.
+    fn a_loop_with_a_way_out(ending: &[u8]) -> (Vec<u8>, Vec<u64>) {
+        let asm = Asm::default().then(&[0x85, 0xFF]);
+        // (je, lea, the five instructions of the head, inc, jmp)
+        let fail = asm.here() + 2 + 7 + 4 + 3 + 2 + 3 + 2;
+        let asm = asm.jump(0x74, fail).lea(3, TABLE);
+        let head = asm.here();
+        let asm = asm.then(&[0x48, 0x63, 0x04, 0x83, 0x48, 0x01, 0xD8, 0xFF, 0xE0]);
+        let first = asm.here();
+        let asm = asm.then(&[0x48, 0xFF, 0xC7]).jump(0xEB, head);
+        assert_eq!(asm.here(), fail);
+        let asm = asm.then(ending).then(&[0x90]).jump(0xEB, head);
+        let last = asm.here();
+        (asm.then(&[0xC3]).0, vec![first, fail, last])
+    }
+
+    /// A call that reports an error and ends the program looks like any other call, and
+    /// the code that stands behind it belongs to something else. The way back through
+    /// such a call leads to what never gets to the jump: here to a value that the
+    /// register was given for another purpose, and to the start of the function.
+    #[test]
+    fn what_a_way_finds_behind_a_call_counts_for_less_than_the_address_of_a_table() {
+        let resolves = |code: &[u8], cases: &[u64], entered: &[u64]| {
+            let jt = resolved(code, &Entries::Offsets.of(cases), entered);
+            let all = jt.targets.iter().copied().collect::<Vec<_>>() == cases;
+            assert_eq!(all, jt.unresolved.is_empty(), "{:x?}", jt.targets);
+            all
+        };
+        let call = [0xFF, 0x54, 0x24, 0x08]; // call [rsp+8]
+        // The register is used for something else, and then comes the call.
+        let mut ending = vec![0x48, 0x89, 0xC3]; // mov rbx, rax
+        ending.extend(call);
+        let (code, cases) = a_loop_with_a_way_out(&ending);
+        assert!(resolves(&code, &cases, &[]));
+        // Without the call that other value gets to the jump.
+        let (code, cases) = a_loop_with_a_way_out(&[0x48, 0x89, 0xC3]);
+        assert!(!resolves(&code, &cases, &[]));
+        // The function starts where the code does: by way of the call, the jump is come
+        // to with whatever the caller of the function had in the register.
+        let (code, cases) = a_loop_with_a_way_out(&call);
+        assert!(resolves(&code, &cases, &[TEXT_VA]));
+        // Without the call it really is.
+        let (code, cases) = a_loop_with_a_way_out(&[]);
+        assert!(!resolves(&code, &cases, &[TEXT_VA]));
+        // The address of another table counts wherever it is found.
+        let asm = Asm::default().then(&[0x85, 0xFF]);
+        let fail = asm.here() + 2 + 7 + 4 + 3 + 2 + 3 + 2;
+        let mut ending = Asm(vec![0; (fail - TEXT_VA) as usize])
+            .lea(3, TABLE + 0x40)
+            .0;
+        ending.drain(..(fail - TEXT_VA) as usize);
+        ending.extend(call);
+        let (code, cases) = a_loop_with_a_way_out(&ending);
+        assert!(!resolves(&code, &cases, &[]));
+    }
+
+    /// Code that jumps through the same table at the end of every case has the address
+    /// of the table set once, in front of the first of those jumps. A case has no way in
+    /// but the table: what its jump is made from is known once the first table is read.
+    #[test]
+    fn a_jump_in_a_case_is_made_from_the_table_that_leads_to_the_case() {
+        // movsxd rax, [rbx+rax*4]; add rax, rbx; jmp rax
+        let dispatch = [0x48, 0x63, 0x04, 0x83, 0x48, 0x01, 0xD8, 0xFF, 0xE0];
+        // jmp start; first: inc rdi; (dispatch); start: lea rbx, table; (dispatch);
+        // second: nop; (dispatch); third: ret
+        let asm = Asm::default();
+        let first = asm.here() + 2;
+        let start = first + 3 + 9;
+        let asm = asm
+            .jump(0xEB, start)
+            .then(&[0x48, 0xFF, 0xC7])
+            .then(&dispatch)
+            .lea(3, TABLE)
+            .then(&dispatch);
+        let second = asm.here();
+        let asm = asm.then(&[0x90]).then(&dispatch);
+        let third = asm.here();
+        let code = asm.then(&[0xC3]).0;
+        let cases = vec![first, second, third];
+        let jt = resolved(&code, &Entries::Offsets.of(&cases), &[]);
+        assert!(jt.unresolved.is_empty(), "{:x?}", jt.unresolved);
+        assert_eq!(jt.targets.iter().copied().collect::<Vec<_>>(), cases);
+
+        // Many cases, each long: a walk back from the jump of one case through all the
+        // others would not come to an end in time. It need not go through them: every
+        // jump that was read is known to come with the address of the table.
+        let mut asm = Asm::default().lea(3, FAR).then(&dispatch);
+        let mut cases = Vec::new();
+        for _ in 0..40 {
+            cases.push(asm.here());
+            asm = asm.then(&[0x90; 500]).then(&dispatch);
+        }
+        assert!(40 * 500 > WALK_LIMIT && asm.here() < FAR);
+        let jt = resolved_at(FAR, &asm.0, &Entries::Offsets.at(FAR, &cases), &[]);
+        assert!(jt.unresolved.is_empty(), "{:x?}", jt.unresolved);
+        assert_eq!(jt.targets.iter().copied().collect::<Vec<_>>(), cases);
+    }
+
+    /// Nothing in a table of offsets says how long it is, and the tables of a function
+    /// lie one behind the other. Read from the first table, the offsets of the second
+    /// name places in the code as well: other places than they mean.
+    #[test]
+    fn a_table_ends_where_the_next_one_begins() {
+        // lea rdx, table; movsxd rax, [rdx+rax*4]; add rax, rdx; jmp rax; and the same
+        // again for the table that follows it, behind `between`; four cases.
+        let dispatch = [0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xD0, 0xFF, 0xE0];
+        let targets = |between: &[u8]| {
+            let asm = Asm::default()
+                .lea(2, TABLE)
+                .then(&dispatch)
+                .lea(2, TABLE + 8);
+            let mut code = asm.then(between).then(&dispatch).0;
+            let first = TEXT_VA + code.len() as u64;
+            for _ in 0..4 {
+                code.extend([0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3]);
+            }
+            let case = |n: u64| first + 8 * n;
+            // The first table names the first two cases, the second the last one twice.
+            // Read from the first table, the second names the case in front of that.
+            let mut data = Entries::Offsets.of(&[case(0), case(1)]);
+            data.truncate(8);
+            data.extend(Entries::Offsets.at(TABLE + 8, &[case(3), case(3)]));
+            let jt = resolved(&code, &data, &[]);
+            let found: Vec<u64> = jt
+                .targets
+                .iter()
+                .map(|target| (target - first) / 8)
+                .collect();
+            (found, jt.unresolved.len())
+        };
+        assert_eq!(targets(&[]), (vec![0, 1, 3], 0));
+        // The second jump is not known to be made from its table (`mov rdx, [rsp+8]`
+        // stands between), and the table is one all the same.
+        assert_eq!(targets(&[0x48, 0x8B, 0x54, 0x24, 0x08]), (vec![0, 1], 1));
+    }
+
+    /// A jump has a table until another table is read that leads to it by another way,
+    /// on which its register holds another address.
+    #[test]
+    fn a_jump_that_a_second_table_leads_to_with_another_address_has_no_table() {
+        // ret; lea rbx, table; again: movsxd rax, [rbx+rax*4]; add rax, rbx; jmp rax;
+        // lea rbx, table + 0x40; lea rdx, table + 0x80; movsxd rax, [rdx+rax*4];
+        // add rax, rdx; jmp rax; (three cases)
+        let asm = Asm::default().then(&[0xC3]).lea(3, TABLE);
+        let again = asm.here();
+        let (code, cases) = asm
+            .then(&[0x48, 0x63, 0x04, 0x83, 0x48, 0x01, 0xD8, 0xFF, 0xE0])
+            .lea(3, TABLE + 0x40)
+            .lea(2, TABLE + 0x80)
+            .then(&[0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xD0, 0xFF, 0xE0])
+            .cases();
+        let mut data = Entries::Offsets.of(&cases);
+        data.resize(0x80, 0);
+        // The second table has one entry: `again`.
+        data.extend((again.wrapping_sub(TABLE + 0x80) as u32).to_le_bytes());
+        data.extend([0; 8]);
+        let jt = resolved(&code, &data, &[]);
+        assert_eq!(jt.unresolved, vec![again + 7]);
+        // What its table named are places in the code all the same.
+        let mut all = cases.clone();
+        all.insert(0, again);
+        assert_eq!(jt.targets.iter().copied().collect::<Vec<_>>(), all);
+    }
+
+    /// Bytes that are no instruction lie between the `lea` and what reads through its
+    /// register: nothing runs from the one into the other.
+    #[test]
+    fn a_table_is_not_named_across_bytes_that_are_no_instruction() {
+        // ret; jmp load; lea rdx, TABLE; (06); load: movsxd rax, [rdx+rax*4]; add; jmp rax
+        let asm = Asm::default().then(&[0xC3]);
+        let load = asm.here() + 2 + 7 + 1;
+        let (code, cases) = asm
+            .jump(0xEB, load)
+            .lea(2, TABLE)
+            .then(&[0x06])
+            .then(&[0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xD0, 0xFF, 0xE0])
+            .cases();
+        let jt = resolved(&code, &Entries::Offsets.of(&cases), &[]);
+        assert!(jt.targets.is_empty(), "{:x?}", jt.targets);
+        assert_eq!(jt.unresolved, vec![load + 7]);
+    }
+
+    /// The walk back gives up after a number of instructions.
+    #[test]
+    fn the_walk_back_from_a_jump_has_an_end() {
+        let with = |padding: usize| {
+            let (code, cases) = Asm::default()
+                .lea(3, FAR)
+                .then(&vec![0x90; padding])
+                .then(&[0x48, 0x63, 0x04, 0x83, 0x48, 0x01, 0xD8, 0xFF, 0xE0])
+                .cases();
+            resolved_at(FAR, &code, &Entries::Offsets.at(FAR, &cases), &[])
+                .unresolved
+                .is_empty()
+        };
+        assert!(with(WALK_LIMIT / 3));
+        assert!(!with(WALK_LIMIT));
     }
 
     /// The routine of glibc 2.43 (`__syscall_cancel_arch`) and of musl 1.2
@@ -2236,7 +3817,7 @@ mod tests {
             bytes: code.clone(),
         };
         let swept = sweep(&code, TEXT_VA, 32, &no_seeds());
-        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
+        let jt = resolve_jump_tables(&swept, &no_seeds(), &region(&code), &image, &[]);
         assert!(jt.unresolved.is_empty());
         assert_eq!(
             jt.targets.iter().copied().collect::<Vec<_>>(),
@@ -2253,7 +3834,7 @@ mod tests {
         elsewhere.extend_from_slice(&0x2000u32.to_le_bytes());
         elsewhere.extend_from_slice(&code[7..19]);
         let swept = sweep(&elsewhere, TEXT_VA, 64, &no_seeds());
-        let jt = resolve_jump_tables(&swept, &region(&elsewhere), &outside, &[]);
+        let jt = resolve_jump_tables(&swept, &no_seeds(), &region(&elsewhere), &outside, &[]);
         assert_eq!(jt.targets.len(), 2);
         assert!(jt.in_text.is_empty());
     }
@@ -2284,7 +3865,7 @@ mod tests {
         // the second word of the table is one.
         assert!(!swept.is_instruction_start(case0));
         assert!(swept.is_instruction_start(table + 8));
-        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
+        let jt = resolve_jump_tables(&swept, &no_seeds(), &region(&code), &image, &[]);
         assert_eq!(jt.in_text, vec![(table, table + 16)]);
         // Where the jump goes is not known for that: it is one that is not resolved.
         assert_eq!(jt.unresolved, vec![TEXT_VA]);
@@ -2297,7 +3878,7 @@ mod tests {
             bytes: odd.clone(),
         };
         let swept = sweep(&odd, TEXT_VA, 64, &no_seeds());
-        let jt = resolve_jump_tables(&swept, &region(&odd), &image, &[]);
+        let jt = resolve_jump_tables(&swept, &no_seeds(), &region(&odd), &image, &[]);
         assert_eq!(jt.in_text, vec![(table, table + 8)]);
     }
 

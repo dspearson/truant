@@ -749,6 +749,25 @@ Things to know:
   everything before them falls through to them: in such a function the patch goes to the first
   instruction of five bytes or more. A block is skipped when no place in it will do, and the
   skipped count is reported.
+- The targets of an indirect jump are those of the table the jump is made from (x86 and
+  x86-64). From the jump the instructions are followed back to the one that read the entry,
+  and from the register it read through to the `lea` that took the address of the table,
+  along every way into the place that is known: the instruction in front, the jumps to it,
+  and the jumps through tables that are already read (code that jumps through its table
+  again at the end of every case is resolved that way). No other `lea` counts, however near:
+  a tail call through a pointer used to count as resolved when a table of some other jump
+  stood nearby. A table ends at the first entry that names no instruction, and where another
+  table begins. A jump whose table is not found has targets that are not known, and its
+  function is patched one instruction at a time, as above.
+  Two things are taken on trust there. Every call is taken to come back, and the one that
+  reports an error and ends the program does not: the way back through it leads to values
+  that never get to the jump. So where the address of a table does reach a jump, whatever
+  else is found at a call or behind one is disregarded (the address of another table is
+  not). That is right for what compilers write, where the table of a switch is a constant
+  of the program. It would be wrong for hand-written code that exchanges a table of offsets
+  at run time and has a call on the way to the jump. And the start of the cold part of a
+  function (`.cold`) counts as a place that anything may enter: a jump whose way back leads
+  through one stays unresolved.
 - A block that is shorter than the five bytes of a patch gets none and reports no coverage of
   its own (x86 and x86-64; on AArch64 a patch is one instruction). That is between a twentieth
   and a tenth of the blocks of the programs this was measured on: 8% in git, cargo and the

@@ -411,7 +411,7 @@ pub fn find_basic_blocks_pe(
     // only: 32-bit code uses absolute tables). A jump that is still unresolved after that
     // taints its function: only single-instruction patches are safe there.
     let image = PeImage { ctx, data };
-    let mut tables = x86_blocks::resolve_jump_tables(&swept, &region, &image, &[]);
+    let mut tables = x86_blocks::resolve_jump_tables(&swept, &hints.seeds, &region, &image, &[]);
     let rva_tables = if ctx.is_64bit {
         resolve_rva_tables(ctx, &swept, &region, &image, &tables.unresolved)
     } else {
