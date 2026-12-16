@@ -598,7 +598,9 @@ Things to know:
   point.) An instruction that reads from the text, at an address
   relative to itself or at a plain one, marks what it reads as data: no patch covers it, and
   a hook or a persistent address whose patch would is refused. That is so for ELF, PE and
-  Mach-O. On AArch64 a constant that an instruction loads from the text was kept out of
+  Mach-O, and in an ELF file also for an instruction in another code section that reads from
+  `.text` (a program made for the purpose read the bytes of a jump where its constant had
+  been). On AArch64 a constant that an instruction loads from the text was kept out of
   patches already. On the system this was tried on, 23 of the 11,143 ELF files have code
   that reads its own text, and in 17 of them a patch lay over what is read: Chromium (165
   patches; the renderer of the rewritten browser crashed, and now it renders the page it is
@@ -1244,7 +1246,7 @@ behind a pipe from being started.
 | `hook_e2e`, `hook_unit` | Live hook verification (pre/post/replace/return/conditional/toggle/chained/library), modes, symbol resolution |
 | `corpus_e2e` | 24 binary shapes x 7 hook types (~170 combos), multiple optimisation levels, rewrites of system binaries |
 | `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, a table of code pointers whose relocations are packed (`DT_RELR`) or that lies in the segment of the code, hooks combined with coverage and persistent mode, a choice of blocks of which a hook leaves none |
-| `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, and what is said about code that is not instrumented |
+| `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, a table and a constant in `.text` that only the other section reads, and what is said about code that is not instrumented |
 | `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output with the permissions the umask leaves, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry or their only spare entry in front of the loadable segments, with a full program header table (full for the header's count, for the 64 KiB that Linux starts and for the page that Linux up to 6.16 starts, with programs made by hand to show what the kernel here does), with a table that ends its segment, or without a spare dynamic entry, a program and a library that look up their own build ID (with several note entries, and with the one that most libraries have: two segments share an entry then, and the table says what it did), rewriting an already rewritten binary, command-line behaviour |
 | `appended_data_e2e` | A program that reads data appended to its own file (from the end of the file and behind its image) finds it after the rewrite: ELF natively, PE under Wine |
 | `restartable_sequence_e2e` | A restartable sequence (`rseq(2)`) that waits for a signal is aborted by the kernel every time, before and after the rewrite; the sequence, the instruction that announces it and the signature of its abort handler are the bytes they were; a hook that would reach into them is refused |

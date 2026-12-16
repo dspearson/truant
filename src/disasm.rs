@@ -111,8 +111,8 @@ pub struct CodeFacts {
     /// The code that the program has fenced in with pages of invalid instructions, the
     /// fences with it (see [`x86_blocks::fenced_code`]), as `[start, end)`.
     pub fenced: Vec<(u64, u64)>,
-    /// The bytes of the text that its own code reads as data (see
-    /// [`x86_blocks::read_as_data`]), as `[start, end)` in ascending order.
+    /// The bytes of the text that the code reads as data, its own and that of other
+    /// sections (see [`x86_blocks::read_as_data`]), as `[start, end)` in ascending order.
     pub read_as_data: Vec<(u64, u64)>,
     /// The tracing probes in the text (see [`elf_targets::tracing_probes`]).
     pub probes: BTreeSet<u64>,
@@ -457,7 +457,11 @@ pub fn find_basic_blocks(
     // And what the code reads as data out of its own text stays what it is. (What a
     // trampoline or a template reads is behind its copy, not behind itself in the text,
     // and what a builtin reads is in the builtins.)
-    let read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &replicated);
+    let mut read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &replicated);
+    // So does what the code of another section reads out of the text.
+    read_as_data.extend(from_other_code.reads.iter().copied());
+    read_as_data.sort_unstable();
+    read_as_data.dedup();
     excluded.extend(read_as_data.iter().copied());
     report_read_as_data(&read_as_data);
 

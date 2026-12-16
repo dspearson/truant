@@ -15,7 +15,9 @@
 //! The fixture has both, written by hand so that they go wrong for certain. It has a part
 //! that comes back by way of an address it takes as well: such a place is kept whole like
 //! one that is branched to. It is not code for certain, though, and a second program has
-//! what else such an address can be: that of a table in the text.
+//! what else such an address can be: that of a table in the text. In a third the code of
+//! the other section reads a constant that lies in the text, which has to stay what it is
+//! like one that the text's own code reads.
 
 #![cfg(all(
     target_os = "linux",
@@ -198,5 +200,105 @@ fn a_table_that_another_section_reads_is_not_followed_as_code() {
         assert_eq!(after[at], 0xE9, "{pie}: no patch at the start of `behind`");
         assert_eq!(before[at - 16..at], after[at - 16..at], "{pie}: the table");
         assert_eq!(before[at - 16..at - 13], [0xB8, 0xEB, 0x0E], "{pie}");
+    }
+}
+
+/// A constant in a function of the text, which the function jumps over and which code in
+/// another section reads. Decoded, its bytes are a `mov` of five bytes and a return: a
+/// block that would get a patch.
+#[cfg(target_arch = "x86_64")]
+const CONSTANT_IN_TEXT: &str = r#"
+#include <stdio.h>
+
+int holder(void);
+unsigned read_constant(void);
+
+/* How the other section names the constant: by its distance, or (in a program at a
+ * fixed address) by its address. */
+#ifdef BY_ADDRESS
+#define THE_CONSTANT "constant_in_text"
+#else
+#define THE_CONSTANT "constant_in_text(%rip)"
+#endif
+
+__asm__(
+    "    .text\n"
+    "    .globl holder\n"
+    "    .type holder, @function\n"
+    "holder:\n"
+    "    jmp  1f\n"
+    "constant_in_text:\n"
+    "    .byte 0xb8, 0x2a, 0x00, 0x00, 0x00\n"  /* as code: mov $42, %eax */
+    "    .byte 0xc3\n"                          /*          ret */
+    "1:  mov  $7, %eax\n"
+    "    ret\n"
+    "    .size holder, .-holder\n"
+    "\n"
+    "    .section cold_parts,\"ax\",@progbits\n"
+    "    .globl read_constant\n"
+    "    .type read_constant, @function\n"
+    "read_constant:\n"
+    "    mov  " THE_CONSTANT ", %eax\n"
+    "    ret\n"
+    "    .size read_constant, .-read_constant\n"
+    "    .text\n");
+
+int main(void) {
+    printf("%d %x\n", holder(), read_constant());
+    return 0;
+}
+"#;
+
+/// What code in another section reads out of the text is data, and stays what it is.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_constant_that_another_section_reads_is_not_patched() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let builds: [&[&str]; 3] = [
+        &["-pie", "-fPIE"],
+        &["-no-pie", "-fno-pie"],
+        &["-no-pie", "-fno-pie", "-DBY_ADDRESS"],
+    ];
+    for flags in builds {
+        let dir = test_dir();
+        let flags = [&["-O1"], flags].concat();
+        let original = compile_bin_flags(dir.path(), "constant", CONSTANT_IN_TEXT, &flags);
+        let want = run_capture(&original, &[]);
+        assert_eq!(
+            (String::from_utf8_lossy(&want.stdout).as_ref(), want.code),
+            ("7 2ab8\n", Some(0)),
+            "{flags:?}, the original: {}",
+            want.describe()
+        );
+
+        let rewritten = dir.path().join("constant.cov");
+        let result = rewrite_coverage(&original, &rewritten);
+        assert!(result.blocks_instrumented > 0, "{flags:?}");
+        assert_same_behaviour(&original, &rewritten, &[]);
+
+        // The constant is what it was, and the code behind it has its patch.
+        let before = std::fs::read(&original).unwrap();
+        let after = std::fs::read(&rewritten).unwrap();
+        let elf = goblin::elf::Elf::parse(&before).unwrap();
+        let holder = elf
+            .syms
+            .iter()
+            .find(|symbol| elf.strtab.get_at(symbol.st_name) == Some("holder"))
+            .expect("the symbol `holder`");
+        let segment = elf
+            .program_headers
+            .iter()
+            .find(|ph| (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&holder.st_value))
+            .expect("the function is in a segment");
+        let at = (holder.st_value - segment.p_vaddr + segment.p_offset) as usize;
+        assert_eq!(before[at..at + 3], [0xEB, 0x06, 0xB8], "{flags:?}");
+        assert_eq!(before[at + 2..at + 8], after[at + 2..at + 8], "{flags:?}");
+        assert_eq!(
+            after[at + 8],
+            0xE9,
+            "{flags:?}: no patch behind the constant"
+        );
     }
 }

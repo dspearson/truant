@@ -288,31 +288,35 @@ pub fn read_as_data(
     let mut read: Vec<(u64, u64)> = instructions
         .iter()
         .filter(|i| !elsewhere.contains(i.ip()))
-        .filter_map(|i| {
-            // `lea` takes the address and reads nothing; how much is read from it later
-            // is not known here.
-            let size = i.memory_size().size() as u64;
-            if size == 0 || i.mnemonic() == Mnemonic::Lea {
-                return None;
-            }
-            let address = if i.is_ip_rel_memory_operand() {
-                i.ip_rel_memory_address()
-            } else if (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
-                && i.memory_base() == Register::None
-                && i.memory_index() == Register::None
-                && !matches!(i.memory_segment(), Register::FS | Register::GS)
-            {
-                i.memory_displacement64()
-            } else {
-                return None;
-            };
-            (text.va <= address && address < text.end())
-                .then(|| (address, address.saturating_add(size).min(text.end())))
-        })
+        .filter_map(|i| read_of_the_text(i, text))
         .collect();
     read.sort_unstable();
     read.dedup();
     read
+}
+
+/// The bytes of `text` that `instr` reads or writes as data, as `[start, end)`: what it
+/// addresses relative to itself or by a plain address (see [`read_as_data`]).
+fn read_of_the_text(instr: &Instruction, text: &TextRegion) -> Option<(u64, u64)> {
+    // `lea` takes the address and reads nothing; how much is read from it later is not
+    // known here.
+    let size = instr.memory_size().size() as u64;
+    if size == 0 || instr.mnemonic() == Mnemonic::Lea {
+        return None;
+    }
+    let address = if instr.is_ip_rel_memory_operand() {
+        instr.ip_rel_memory_address()
+    } else if (0..instr.op_count()).any(|n| instr.op_kind(n) == OpKind::Memory)
+        && instr.memory_base() == Register::None
+        && instr.memory_index() == Register::None
+        && !matches!(instr.memory_segment(), Register::FS | Register::GS)
+    {
+        instr.memory_displacement64()
+    } else {
+        return None;
+    };
+    (text.va <= address && address < text.end())
+        .then(|| (address, address.saturating_add(size).min(text.end())))
 }
 
 /// The functions among `functions` (address ranges, in any order) that the runtime of .NET
@@ -567,6 +571,10 @@ pub struct FromOtherCode {
     /// Every address of the text that it names, those above among them. No patch lies
     /// across one.
     pub names: BTreeSet<u64>,
+    /// The bytes of the text that it reads as data, as `[start, end)` in no order: a
+    /// constant that lies in the code is a constant whoever reads it (see
+    /// [`read_as_data`]).
+    pub reads: Vec<(u64, u64)>,
 }
 
 impl FromOtherCode {
@@ -576,12 +584,14 @@ impl FromOtherCode {
         self.may_enter.extend(other.may_enter);
         self.taken_by_lea.extend(other.taken_by_lea);
         self.names.extend(other.names);
+        self.reads.extend(other.reads);
     }
 }
 
 /// What code in another section of the file does with the text: where it goes (what it
 /// branches to and calls), where it may go (what it takes the address of, what it may
-/// jump to through a table), and every address of the text that it names at all.
+/// jump to through a table), every address of the text that it names at all, and what of
+/// the text it reads as data.
 ///
 /// A file can keep code outside the section the rewrite works on: BOLT and
 /// `-z keep-text-section-prefix` put the cold parts of functions into sections of their
@@ -657,6 +667,7 @@ pub fn targets_from_other_code(
             false
         });
         pointers_taken(&instr, text, scan.absolute_addresses, &mut found.names);
+        found.reads.extend(read_of_the_text(&instr, text));
         if let Some(taken) = address_taken(&instr, text, scan.absolute_addresses) {
             if instr.mnemonic() == Mnemonic::Lea {
                 found.taken_by_lea.insert(taken.address);
@@ -1962,7 +1973,7 @@ struct Claims<'a> {
     text: &'a TextRegion,
     /// Where the file has code at all.
     executable: Ranges,
-    /// What the code reads as data ([`read_as_data`]).
+    /// What the code reads as data ([`read_as_data`]), the code of other sections too.
     read: Ranges,
     /// For every instruction, the last claim that looked at it.
     seen_by: Vec<u32>,
@@ -2110,7 +2121,12 @@ pub fn reached_from(
         insns,
         text,
         executable: Ranges::new(scan.executable.to_vec()),
-        read: Ranges::new(read_as_data(insns, text, &[])),
+        read: Ranges::new(
+            read_as_data(insns, text, &[])
+                .into_iter()
+                .chain(other.reads.iter().copied())
+                .collect(),
+        ),
         seen_by: vec![0; insns.len()],
         claim: 0,
         refused: BTreeSet::new(),
@@ -2759,23 +2775,35 @@ mod tests {
         behind: &[u8],
         known: Option<usize>,
     ) -> FromOtherCode {
-        // The text: 63 one-byte nops and a ret; an instruction starts at every byte.
+        let there = TEXT_VA + 0x10;
+        let mut other = match number {
+            Some(opcode) => [opcode, (there as u32).to_le_bytes().as_slice()].concat(),
+            None => lea_rax(OTHER_VA as usize, there as usize).to_vec(),
+        };
+        other.extend_from_slice(behind);
+        let first = other.len() - behind.len();
+        let seeds: BTreeSet<u64> = known
+            .map(|known| OTHER_VA + (first + known) as u64)
+            .into_iter()
+            .collect();
+        scan_of_other_code(&other, number.is_some(), &seeds)
+    }
+
+    /// Where the code of the other section is in the tests that scan it.
+    const OTHER_VA: u64 = 0x8000;
+
+    /// What `other`, the code of another section at [`OTHER_VA`], does with a text of 63
+    /// one-byte nops and a return (an instruction starts at every byte of it).
+    fn scan_of_other_code(other: &[u8], absolute: bool, seeds: &BTreeSet<u64>) -> FromOtherCode {
         let mut text_code = vec![0x90u8; 63];
         text_code.push(0xC3);
         let text = region(&text_code);
         let swept = sweep(&text_code, TEXT_VA, 64, &no_seeds());
-        let other_va = 0x8000u64;
-        let there = TEXT_VA + 0x10;
-        let mut other = match number {
-            Some(opcode) => [opcode, (there as u32).to_le_bytes().as_slice()].concat(),
-            None => lea_rax(other_va as usize, there as usize).to_vec(),
-        };
-        other.extend_from_slice(behind);
         let nothing = FlatImage {
             base: 0,
             bytes: Vec::new(),
         };
-        let other_code = [(other_va, other_va + other.len() as u64)];
+        let other_code = [(OTHER_VA, OTHER_VA + other.len() as u64)];
         let scan = OtherCodeScan {
             text: &text,
             text_sweep: &swept,
@@ -2783,14 +2811,51 @@ mod tests {
             other_code: &other_code,
             executable: &[],
             bitness: 64,
-            absolute_addresses: number.is_some(),
+            absolute_addresses: absolute,
         };
-        let first = other.len() - behind.len();
-        let seeds: BTreeSet<u64> = known
-            .map(|known| other_va + (first + known) as u64)
-            .into_iter()
-            .collect();
-        targets_from_other_code(&scan, &other, other_va, &seeds)
+        targets_from_other_code(&scan, other, OTHER_VA, seeds)
+    }
+
+    /// What code in another section reads out of the text is found like what the text's
+    /// own code reads: by its distance from the instruction, or by its plain address.
+    #[test]
+    fn what_other_code_reads_out_of_the_text_is_found() {
+        let reads = |other: &[u8]| scan_of_other_code(other, false, &no_seeds()).reads;
+        // An instruction of `opcode` and a 32-bit distance to `to`, which stands `at` bytes
+        // into the section and ends `more` bytes behind the distance.
+        let relative = |at: usize, opcode: &[u8], to: u64, more: &[u8]| {
+            let end = OTHER_VA + (at + opcode.len() + 4 + more.len()) as u64;
+            let distance = (to as i64 - end as i64) as i32;
+            [opcode, &distance.to_le_bytes(), more].concat()
+        };
+        let there = TEXT_VA + 0x10;
+        // mov ecx, [rip+..]: four bytes.
+        assert_eq!(
+            reads(&relative(0, &[0x8B, 0x0D], there, &[])),
+            [(there, there + 4)]
+        );
+        // mov rcx, [rip+..]; cmp byte [rip+..], 1: eight bytes and one.
+        let two = [
+            relative(0, &[0x48, 0x8B, 0x0D], there, &[]),
+            relative(7, &[0x80, 0x3D], there + 0x20, &[1]),
+        ]
+        .concat();
+        assert_eq!(
+            reads(&two),
+            [(there, there + 8), (there + 0x20, there + 0x21)]
+        );
+        // What is read up to the end of the text and beyond ends with the text.
+        assert_eq!(
+            reads(&relative(0, &[0x48, 0x8B, 0x0D], TEXT_VA + 60, &[])),
+            [(TEXT_VA + 60, TEXT_VA + 64)]
+        );
+        // mov eax, [abs]: the plain address, in a program at a fixed one.
+        let plain = [&[0x8B, 0x04, 0x25], (there as u32).to_le_bytes().as_slice()].concat();
+        assert_eq!(reads(&plain), [(there, there + 4)]);
+        // lea takes the address and reads nothing; and what is read elsewhere is not of
+        // the text.
+        assert_eq!(reads(&lea_rax(OTHER_VA as usize, there as usize)), []);
+        assert_eq!(reads(&relative(0, &[0x8B, 0x0D], 0x5_0000, &[])), []);
     }
 
     /// An address that code in another section takes is asked what is done with it, as
@@ -4821,6 +4886,7 @@ mod tests {
             may_enter: if branches { nothing() } else { set.clone() },
             taken_by_lea: if branches { nothing() } else { set.clone() },
             names: set,
+            reads: Vec::new(),
         }
     }
 
@@ -4854,6 +4920,32 @@ mod tests {
             "{:?}",
             placed(&result)
         );
+    }
+
+    /// What code in another section reads is data, whatever takes its address: as for
+    /// the text's own code.
+    #[test]
+    fn what_other_code_reads_is_no_code() {
+        // 0x00  ret                  the entry point
+        // 0x20  mov edx, 3; ret      what passes for code
+        let mut code = vec![RET];
+        code.resize(0x20, 0xCC);
+        code.extend_from_slice(&MOV_EDX_3);
+        code.push(RET);
+        let there = TEXT_VA + 0x20;
+
+        let takes = other_code_at(&[there], false);
+        let (result, reached) = emit_reached_with(&code, &[TEXT_VA], &takes);
+        assert_eq!(placed(&result), vec![(0x20, 5)]);
+        assert_eq!((reached.taken, reached.refused), (1, 0));
+
+        let reads_it = FromOtherCode {
+            reads: vec![(there, there + 4)],
+            ..takes
+        };
+        let (result, reached) = emit_reached_with(&code, &[TEXT_VA], &reads_it);
+        assert_eq!(placed(&result), vec![]);
+        assert_eq!((reached.taken, reached.refused), (0, 1));
     }
 
     /// An address that other code takes with `lea` is a place that the code means,
