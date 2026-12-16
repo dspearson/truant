@@ -57,11 +57,47 @@ pub enum CallShape {
 }
 
 /// Near calls that [`relocate_displaced`] knows how to turn into a jump.
-fn is_supported_call(code: Code) -> bool {
+fn is_supported_call(call: &Instruction) -> bool {
     matches!(
-        code,
+        call.code(),
         Code::Call_rel32_64 | Code::Call_rm64 | Code::Call_rel32_32 | Code::Call_rm32
-    )
+    ) && !goes_by_the_word_it_pushes(call)
+}
+
+/// Whether a call finds its target through the stack pointer in a way that the rewrite of
+/// a trailing call cannot keep. The rewrite pushes a word and jumps, where the call read
+/// its target first and pushed then.
+///
+/// * `call rsp`: the target is the stack pointer itself, which the push has moved.
+/// * `call [rsp - 8]`: the target stands in the word that the push writes, or in part of
+///   it. The jump would read what was pushed, the return address, and go there.
+///
+/// A target in a word at or above the stack pointer is read where it is (the operand is
+/// moved by the word that was pushed), and one whose place depends on an index register
+/// is taken to be such a word, as it has to be in code that is not wrong already.
+fn goes_by_the_word_it_pushes(call: &Instruction) -> bool {
+    let word: i64 = match call.code() {
+        Code::Call_rm64 | Code::Call_rel32_64 => 8,
+        _ => 4,
+    };
+    match call.op0_kind() {
+        OpKind::Register => matches!(
+            call.op0_register(),
+            Register::RSP | Register::ESP | Register::SP
+        ),
+        OpKind::Memory if call.memory_index() == Register::None => {
+            let displacement = match call.memory_base() {
+                Register::RSP => call.memory_displacement64() as i64,
+                // With 32-bit addressing the displacement is kept as 32 bits.
+                Register::ESP => i64::from(call.memory_displacement64() as u32 as i32),
+                _ => return false,
+            };
+            // The word that is pushed lies in the `word` bytes below the stack pointer,
+            // and the target is `word` bytes long.
+            (-2 * word < displacement) && (displacement < 0)
+        }
+        _ => false,
+    }
 }
 
 /// Classify how the instructions in `bytes` use `call`, without relocating them.
@@ -82,7 +118,7 @@ pub fn classify_window(bytes: &[u8], bitness: u32) -> CallShape {
             return CallShape::Unsupported;
         }
         if instr.mnemonic() == Mnemonic::Call {
-            if !is_supported_call(instr.code()) {
+            if !is_supported_call(&instr) {
                 return CallShape::Unsupported;
             }
             shape = CallShape::TrailingCall;
@@ -194,6 +230,14 @@ fn relocate_with_trailing_call(
     new_ip: u64,
     bitness: u32,
 ) -> Result<Vec<u8>> {
+    if goes_by_the_word_it_pushes(call) {
+        bail!(
+            "cannot relocate the call at 0x{:x}: its target is the stack pointer or stands in \
+             the word below it, which the moved call would have written over before it \
+             reads it",
+            call.ip()
+        );
+    }
     let jump_code = match call.code() {
         Code::Call_rel32_64 => Code::Jmp_rel32_64,
         Code::Call_rm64 => Code::Jmp_rm64,
@@ -468,6 +512,58 @@ mod tests {
         assert_eq!(classify_window(&bytes, 64), CallShape::TrailingCall);
         let err = relocate_displaced(&bytes, ORIG, NEW, 64, CallPolicy::Reject).unwrap_err();
         assert!(err.to_string().contains("contains a call"), "{err}");
+    }
+
+    /// A call whose target is the stack pointer, or stands in the word that the call
+    /// itself pushes, cannot be turned into a push and a jump: the push comes first then,
+    /// and `call rsp` jumped eight bytes below where the program meant, `call [rsp - 8]`
+    /// to its own return address.
+    #[test]
+    fn a_call_through_the_word_it_pushes_is_not_moved() {
+        let refused: [(&[u8], u32); 9] = [
+            (&[0xFF, 0xD4], 64),                               // call rsp
+            (&[0xFF, 0x54, 0x24, 0xF8], 64),                   // call [rsp-8]
+            (&[0xFF, 0x54, 0x24, 0xFF], 64),                   // call [rsp-1]
+            (&[0xFF, 0x54, 0x24, 0xF1], 64),                   // call [rsp-15]
+            (&[0xFF, 0x94, 0x24, 0xF8, 0xFF, 0xFF, 0xFF], 64), // call [rsp-8], long form
+            (&[0xFF, 0xD4], 32),                               // call esp
+            (&[0xFF, 0x54, 0x24, 0xFC], 32),                   // call [esp-4]
+            (&[0xFF, 0x54, 0x24, 0xF9], 32),                   // call [esp-7]
+            (&[0x67, 0xFF, 0x54, 0x24, 0xF8], 64),             // call [esp-8]
+        ];
+        for (bytes, bitness) in refused {
+            assert_eq!(
+                classify_window(bytes, bitness),
+                CallShape::Unsupported,
+                "{bytes:02x?} ({bitness}-bit)"
+            );
+            let err = relocate_displaced(bytes, ORIG, NEW, bitness, CallPolicy::Transform)
+                .expect_err("the target would be read after the push");
+            assert!(
+                format!("{err:#}").contains("stack pointer"),
+                "{bytes:02x?}: {err:#}"
+            );
+        }
+        // A word at the stack pointer or above it, one that is wholly below the word that
+        // is pushed, and another register are moved as before.
+        let moved: [(&[u8], u32); 7] = [
+            (&[0xFF, 0x14, 0x24], 64),       // call [rsp]
+            (&[0xFF, 0x54, 0x24, 0x08], 64), // call [rsp+8]
+            (&[0xFF, 0x54, 0x24, 0xF0], 64), // call [rsp-16]
+            (&[0xFF, 0x14, 0x24], 32),       // call [esp]
+            (&[0xFF, 0x54, 0x24, 0xF8], 32), // call [esp-8]
+            (&[0xFF, 0xD5], 64),             // call rbp
+            (&[0xFF, 0x54, 0xC4, 0xF8], 64), // call [rsp+rax*8-8]
+        ];
+        for (bytes, bitness) in moved {
+            assert_eq!(
+                classify_window(bytes, bitness),
+                CallShape::TrailingCall,
+                "{bytes:02x?} ({bitness}-bit)"
+            );
+            relocate_displaced(bytes, ORIG, NEW, bitness, CallPolicy::Transform)
+                .unwrap_or_else(|e| panic!("{bytes:02x?} ({bitness}-bit): {e:#}"));
+        }
     }
 
     #[test]
