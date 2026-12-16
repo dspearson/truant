@@ -595,7 +595,7 @@ pub fn targets_from_other_code(
         if let Some(candidates) = table_candidates(&instr, recent, text) {
             for table in candidates {
                 let (entries, _) =
-                    read_table(table, text, scan.image, scan.text_sweep, &other_code);
+                    read_table(table, text, scan.image, Some(scan.text_sweep), &other_code);
                 targets.extend(entries);
             }
         }
@@ -700,18 +700,45 @@ fn table_jump(
         targets: Vec::new(),
         in_text: Vec::new(),
     };
+    let stated = stated_table(&insns[idx]);
     for table in candidates {
-        let (entries, read) = read_table(table, text, image, sweep, other_code);
-        if !entries.is_empty() {
-            let (base, entry_size) = table.layout();
-            if text.contains(base) {
-                let end = base.saturating_add(read as u64 * entry_size);
-                found.in_text.push((base, end));
-            }
-            found.targets.extend(entries);
+        let (entries, mut read) = read_table(table, text, image, Some(sweep), other_code);
+        if Some(table) == stated {
+            // The jump itself says where its table is, so the words there are data,
+            // whatever the sweep made of them and of what follows: it took the table for
+            // instructions, and where the code behind a table begins is where the last of
+            // those happened to end. A word that names a place in the code is part of
+            // the table then, an instruction start by the sweep or not. The first word is
+            // read by the jump whatever it holds.
+            read = read
+                .max(read_table(table, text, image, None, other_code).1)
+                .max(1);
+        } else if entries.is_empty() {
+            continue;
         }
+        let (base, entry_size) = table.layout();
+        if text.contains(base) {
+            let end = base.saturating_add(read as u64 * entry_size);
+            found.in_text.push((base, end));
+        }
+        found.targets.extend(entries);
     }
     Some(found)
+}
+
+/// The table that a jump names by itself: `jmp [index * 8 + table]`, an address and an
+/// index and no register that something before the jump would have had to set.
+fn stated_table(jmp: &Instruction) -> Option<Table> {
+    (jmp.mnemonic() == Mnemonic::Jmp
+        && jmp.op0_kind() == OpKind::Memory
+        && jmp.memory_base() == Register::None
+        && jmp.memory_index() != Register::None)
+        .then(|| {
+            Table::Absolute(
+                jmp.memory_displacement64(),
+                jmp.memory_index_scale() as usize,
+            )
+        })
 }
 
 /// The tables `jmp` may go through, judged by the instructions before it. `None` if `jmp`
@@ -823,12 +850,13 @@ fn collect_register_jump_candidates(
 
 /// Read a table: the entries that are valid instruction starts in the text, and how many
 /// entries were read. An entry for code in another section of the file (`other_code`) is
-/// read over; the first entry that is neither ends the table.
+/// read over; the first entry that is neither ends the table. Without a `sweep` to say
+/// where instructions start, every address in the text counts as one.
 fn read_table(
     table: Table,
     text: &TextRegion,
     image: &dyn ImageView,
-    sweep: &Sweep,
+    sweep: Option<&Sweep>,
     other_code: &Ranges,
 ) -> (Vec<u64>, usize) {
     let mut targets = Vec::new();
@@ -856,7 +884,7 @@ fn read_table(
             }
             Table::Absolute(..) => break,
         };
-        if text.contains(target) && sweep.is_instruction_start(target) {
+        if text.contains(target) && sweep.is_none_or(|sweep| sweep.is_instruction_start(target)) {
             targets.push(target);
         } else if !other_code.contains(target) {
             break;
@@ -2228,6 +2256,75 @@ mod tests {
         let jt = resolve_jump_tables(&swept, &region(&elsewhere), &outside, &[]);
         assert_eq!(jt.targets.len(), 2);
         assert!(jt.in_text.is_empty());
+    }
+
+    /// A table that the jump names by itself is data, also when the code it leads to
+    /// stands right behind it: the sweep took the table for instructions, the last of
+    /// them ran into the first case, and the first word of the table named no instruction
+    /// start that the sweep knew. The table was then no table, and a patch could be put
+    /// on its second word.
+    #[test]
+    fn a_table_that_the_jump_names_is_data_whatever_the_sweep_made_of_it() {
+        // jmp qword ptr [rax*8 + table]; padding; the table; the two cases behind it.
+        let table = TEXT_VA + 16;
+        let (case0, case1) = (table + 16, table + 21);
+        let mut code = vec![0xFF, 0x24, 0xC5];
+        code.extend_from_slice(&(table as u32).to_le_bytes());
+        code.extend_from_slice(&[0xCC; 9]);
+        code.extend_from_slice(&case0.to_le_bytes());
+        code.extend_from_slice(&case1.to_le_bytes());
+        code.extend_from_slice(&[0xB8, 1, 0, 0, 0]); // mov eax, 1
+        code.extend_from_slice(&[0xB8, 2, 0, 0, 0, 0xC3]); // mov eax, 2; ret
+        let image = FlatImage {
+            base: TEXT_VA,
+            bytes: code.clone(),
+        };
+        let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+        // What this is about: the first case is no instruction start for the sweep, and
+        // the second word of the table is one.
+        assert!(!swept.is_instruction_start(case0));
+        assert!(swept.is_instruction_start(table + 8));
+        let jt = resolve_jump_tables(&swept, &region(&code), &image, &[]);
+        assert_eq!(jt.in_text, vec![(table, table + 16)]);
+        // Where the jump goes is not known for that: it is one that is not resolved.
+        assert_eq!(jt.unresolved, vec![TEXT_VA]);
+
+        // The first word is the jump's whatever it holds, here nothing that names code.
+        let mut odd = code.clone();
+        odd[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        let image = FlatImage {
+            base: TEXT_VA,
+            bytes: odd.clone(),
+        };
+        let swept = sweep(&odd, TEXT_VA, 64, &no_seeds());
+        let jt = resolve_jump_tables(&swept, &region(&odd), &image, &[]);
+        assert_eq!(jt.in_text, vec![(table, table + 8)]);
+    }
+
+    /// Which jumps say by themselves where their table is.
+    #[test]
+    fn a_jump_names_its_table_with_an_address_and_an_index_alone() {
+        let one = |bytes: &[u8], bitness: u32| {
+            iced_x86::Decoder::with_ip(bitness, bytes, TEXT_VA, iced_x86::DecoderOptions::NONE)
+                .decode()
+        };
+        let stated = |bytes: &[u8], bitness: u32| stated_table(&one(bytes, bitness));
+        // jmp [rax*8 + 0x1010], and jmp [eax*4 + 0x1010] in 32-bit code
+        assert_eq!(
+            stated(&[0xFF, 0x24, 0xC5, 0x10, 0x10, 0, 0], 64),
+            Some(Table::Absolute(0x1010, 8))
+        );
+        assert_eq!(
+            stated(&[0xFF, 0x24, 0x85, 0x10, 0x10, 0, 0], 32),
+            Some(Table::Absolute(0x1010, 4))
+        );
+        // With a register for the base, the table is where that register says.
+        assert_eq!(stated(&[0xFF, 0x64, 0xC3, 0x10], 64), None); // jmp [rbx + rax*8 + 0x10]
+        // No index: one pointer and no table.
+        assert_eq!(stated(&[0xFF, 0x24, 0x25, 0x10, 0x10, 0, 0], 64), None); // jmp [0x1010]
+        assert_eq!(stated(&[0xFF, 0xE0], 64), None); // jmp rax
+        // A call through a table is no jump through one.
+        assert_eq!(stated(&[0xFF, 0x14, 0xC5, 0x10, 0x10, 0, 0], 64), None);
     }
 
     /// The window of a block is made of whole instructions until five bytes are covered, so
