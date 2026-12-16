@@ -6,8 +6,9 @@
 //! * symbols,
 //! * function starts and exception **landing pads** from `.eh_frame` and the LSDA
 //!   (`.gcc_except_table`) that the unwinder resumes execution at,
-//! * code pointers stored in data: relocation addends (PIE and shared objects) and, for
-//!   non-PIE executables, plain pointer-sized words in non-executable segments.
+//! * code pointers stored in data: relocation addends (PIE and shared objects), the words
+//!   that the packed relative relocations name ([`packed_relocations`]), and, for non-PIE
+//!   executables, plain pointer-sized words in non-executable segments.
 //!
 //! Every reader is bounds checked and treats malformed data as "no information": a
 //! missing target only means a block is not instrumented, never a crash.
@@ -26,6 +27,11 @@ const R_X86_64_64: u32 = 1;
 const R_X86_64_GLOB_DAT: u32 = 6;
 const R_X86_64_RELATIVE: u32 = 8;
 const R_X86_64_IRELATIVE: u32 = 37;
+
+/// The size in bytes and the address of the table of packed relative relocations, in the
+/// dynamic section.
+const DT_RELRSZ: u64 = 35;
+const DT_RELR: u64 = 36;
 
 /// One loadable segment's file-backed part.
 #[derive(Debug, Clone, Copy)]
@@ -292,16 +298,82 @@ fn described_sequences(
 /// real address into every one of them. Such an instruction has to stay where it is: its
 /// copy in a trampoline would keep the address the file was linked for, and the loader
 /// would write the real one over the patch that stands in its place.
-pub fn relocated_by_the_loader(elf: &Elf, text_va: u64, text_end: u64) -> Vec<(u64, u64)> {
+pub fn relocated_by_the_loader(
+    elf: &Elf,
+    data: &[u8],
+    text_va: u64,
+    text_end: u64,
+) -> Vec<(u64, u64)> {
     /// The widest field a relocation of the two machines has.
     const FIELD: u64 = 8;
-    elf.dynrelas
+    let mut fields: Vec<u64> = elf
+        .dynrelas
         .iter()
         .chain(elf.dynrels.iter())
         .chain(elf.pltrelocs.iter())
-        .map(|reloc| (reloc.r_offset, reloc.r_offset.saturating_add(FIELD)))
+        .map(|reloc| reloc.r_offset)
+        .collect();
+    // A linker that packs relative relocations packs those of the code with the others.
+    let image = ElfImage::new(elf, data);
+    if let Some(table) = packed_relocations(elf, &image) {
+        unpack_relocations(table, |word| fields.push(word));
+    }
+    fields
+        .into_iter()
+        .map(|field| (field, field.saturating_add(FIELD)))
         .filter(|&(start, end)| start < text_end && text_va < end)
         .collect()
+}
+
+/// The table of packed relative relocations of `elf` (`DT_RELR`), if it has one.
+///
+/// A position-independent file has a relocation for every pointer in its data, and most
+/// of them are relative: the loader adds the address at which it loaded the file. A
+/// linker can pack those into a table of their own (`-z pack-relative-relocs`), which is
+/// a fraction of the size: the C library is linked so, and so is most of Android and of
+/// ChromeOS. `Elf::dynrelas` does not have them. The table says which words are
+/// relocated, and what the loader adds to is in the word itself
+/// ([`unpack_relocations`]).
+fn packed_relocations<'a>(elf: &Elf, image: &'a ElfImage) -> Option<&'a [u8]> {
+    let dynamic = elf.dynamic.as_ref()?;
+    let value = |tag: u64| {
+        let entry = dynamic.dyns.iter().find(|entry| entry.d_tag == tag)?;
+        Some(entry.d_val)
+    };
+    let table = image.slice_from(value(DT_RELR)?)?;
+    let size = usize::try_from(value(DT_RELRSZ)?).ok()?;
+    Some(&table[..size.min(table.len())])
+}
+
+/// Calls `relocated` with the address of every word that `table` names, a table of packed
+/// relative relocations of a 64-bit file.
+///
+/// The table is a row of 64-bit entries. An even entry is the address of a word. An odd
+/// entry stands for the 63 words behind the last one that was spoken of: bit `n` of it,
+/// from 1, says that the `n`th of them is relocated; and the odd entry behind it goes on
+/// with the 63 words after those. An odd entry with no address in front of it says
+/// nothing, and neither does a word behind the end of the address space.
+fn unpack_relocations(table: &[u8], mut relocated: impl FnMut(u64)) {
+    const WORD: u64 = 8;
+    // Where the words begin that the next odd entry stands for.
+    let mut behind: Option<u64> = None;
+    for entry in table.as_chunks::<8>().0 {
+        let entry = u64::from_le_bytes(*entry);
+        if entry & 1 == 0 {
+            relocated(entry);
+            behind = entry.checked_add(WORD);
+            continue;
+        }
+        let Some(first) = behind else {
+            continue;
+        };
+        for n in (1..64u64).filter(|n| entry >> n & 1 == 1) {
+            if let Some(word) = first.checked_add((n - 1) * WORD) {
+                relocated(word);
+            }
+        }
+        behind = first.checked_add(63 * WORD);
+    }
 }
 
 /// The cancellable system call of a C library that the file contains, as `[start, end)`,
@@ -524,6 +596,20 @@ fn collect_in(
         {
             hints.stats.reloc_pointers += 1;
         }
+    }
+    // And by the relative relocations that the linker has packed: what the loader adds to
+    // is the word in the file.
+    if let Some(table) = packed_relocations(elf, image) {
+        unpack_relocations(table, |word| {
+            let target = image
+                .read(word, 8)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")));
+            if let Some(target) = target
+                && add_seed(&mut hints, target)
+            {
+                hints.stats.reloc_pointers += 1;
+            }
+        });
     }
 
     // Non-PIE executables keep absolute code pointers directly in their data.
@@ -1552,6 +1638,153 @@ mod tests {
             parse_eh_frame(&sec, sec_va, &image, &mut out);
             assert_eq!(out.functions.len(), 1, "sec_va={sec_va:#x}");
         }
+    }
+
+    /// The words that a table of packed relative relocations with these entries names.
+    fn unpacked(entries: &[u64]) -> Vec<u64> {
+        let table: Vec<u8> = entries
+            .iter()
+            .flat_map(|entry| entry.to_le_bytes())
+            .collect();
+        let mut words = Vec::new();
+        unpack_relocations(&table, |word| words.push(word));
+        words
+    }
+
+    #[test]
+    fn packed_relative_relocations_are_unpacked() {
+        // An even entry is the address of one word.
+        assert_eq!(unpacked(&[0x3d90]), [0x3d90]);
+        // An odd entry behind it stands for the 63 words that follow: bit 1 for the first
+        // of them, bit 63 for the last.
+        assert_eq!(unpacked(&[0x3d90, 0b0111]), [0x3d90, 0x3d98, 0x3da0]);
+        assert_eq!(unpacked(&[0x3d90, 1 | 1 << 63]), [0x3d90, 0x3d90 + 63 * 8]);
+        // The next odd entry goes on behind those 63 words, and an address begins anew.
+        assert_eq!(
+            unpacked(&[0x1000, 0b11, 0b111, 0x8000, 0b101]),
+            [
+                0x1000,
+                0x1008,
+                0x1008 + 63 * 8,
+                0x1008 + 64 * 8,
+                0x8000,
+                0x8010
+            ]
+        );
+        // What a linker wrote for a program with five pointers, and what `readelf` says
+        // of it.
+        assert_eq!(
+            unpacked(&[0x3d90, 0x0f, 0x2_0001]),
+            [0x3d90, 0x3d98, 0x3da0, 0x3da8, 0x4010]
+        );
+    }
+
+    #[test]
+    fn a_damaged_table_of_packed_relocations_names_what_it_can() {
+        // An odd entry with no address in front of it stands for nothing.
+        assert_eq!(unpacked(&[0b111]), [] as [u64; 0]);
+        assert_eq!(unpacked(&[0b111, 0x2000, 0b11]), [0x2000, 0x2008]);
+        // Half an entry at the end is none.
+        let mut words = Vec::new();
+        let table = [0x2000u64.to_le_bytes().as_slice(), &[3, 0, 0, 0]].concat();
+        unpack_relocations(&table, |word| words.push(word));
+        assert_eq!(words, [0x2000]);
+        // No word lies behind the end of the address space.
+        let last = u64::MAX - 7;
+        assert_eq!(unpacked(&[last, u64::MAX, u64::MAX]), [last]);
+        assert_eq!(
+            unpacked(&[last - 16, u64::MAX, u64::MAX]),
+            [last - 16, last - 8, last]
+        );
+    }
+
+    /// A position-independent file of one segment at address zero, which has `dynamic`
+    /// for its dynamic section and `table` at [`PACKED_AT`]. The file is 0x400 bytes.
+    fn file_with_dynamic(dynamic: &[(u64, u64)], table: &[u64]) -> Vec<u8> {
+        const DYNAMIC_AT: u64 = 0x100;
+        let mut file = vec![0u8; 0x400];
+        let mut put = |at: usize, bytes: &[u8]| file[at..at + bytes.len()].copy_from_slice(bytes);
+        // The header: a 64-bit little-endian shared object for x86-64 with two segments.
+        put(0, &[0x7F, b'E', b'L', b'F', 2, 1, 1]);
+        put(16, &3u16.to_le_bytes());
+        put(18, &62u16.to_le_bytes());
+        put(20, &1u32.to_le_bytes());
+        put(32, &64u64.to_le_bytes()); // where the segments are described
+        put(52, &64u16.to_le_bytes());
+        put(54, &56u16.to_le_bytes());
+        put(56, &2u16.to_le_bytes());
+        put(58, &64u16.to_le_bytes());
+        // The whole file as one segment that is read and run, and its dynamic section.
+        let segment = |kind: u32, flags: u32, at: u64, size: u64| {
+            let mut entry = Vec::new();
+            entry.extend_from_slice(&kind.to_le_bytes());
+            entry.extend_from_slice(&flags.to_le_bytes());
+            for value in [at, at, at, size, size, 0x1000] {
+                entry.extend_from_slice(&value.to_le_bytes());
+            }
+            entry
+        };
+        put(64, &segment(1, 5, 0, 0x400));
+        let size = (dynamic.len() as u64 + 1) * 16;
+        put(64 + 56, &segment(2, 6, DYNAMIC_AT, size));
+        for (i, (tag, value)) in dynamic.iter().enumerate() {
+            put(DYNAMIC_AT as usize + i * 16, &tag.to_le_bytes());
+            put(DYNAMIC_AT as usize + i * 16 + 8, &value.to_le_bytes());
+        }
+        for (i, entry) in table.iter().enumerate() {
+            put(PACKED_AT as usize + i * 8, &entry.to_le_bytes());
+        }
+        file
+    }
+
+    const PACKED_AT: u64 = 0x200;
+
+    #[test]
+    fn the_table_of_packed_relocations_is_found_through_the_dynamic_section() {
+        let found = |dynamic: &[(u64, u64)]| {
+            let file = file_with_dynamic(dynamic, &[0x300, 0b11]);
+            let elf = Elf::parse(&file).expect("an ELF file");
+            let image = ElfImage::new(&elf, &file);
+            packed_relocations(&elf, &image).map(<[u8]>::to_vec)
+        };
+        let table = [0x300u64.to_le_bytes(), 0b11u64.to_le_bytes()].concat();
+        assert_eq!(
+            found(&[(DT_RELR, PACKED_AT), (DT_RELRSZ, 16)]),
+            Some(table.clone())
+        );
+        // A file without one, and one that says half of it.
+        assert_eq!(found(&[]), None);
+        assert_eq!(found(&[(DT_RELR, PACKED_AT)]), None);
+        assert_eq!(found(&[(DT_RELRSZ, 16)]), None);
+        // A table that is not in the file, and one that is said to go on behind its end.
+        assert_eq!(found(&[(DT_RELR, 0x5000), (DT_RELRSZ, 16)]), None);
+        let to_the_end = found(&[(DT_RELR, PACKED_AT), (DT_RELRSZ, u64::MAX)]);
+        assert_eq!(to_the_end.map(|table| table.len()), Some(0x200));
+    }
+
+    /// A packed relocation in the code is a place that the loader writes to, like any
+    /// other relocation there.
+    #[test]
+    fn a_packed_relocation_in_the_code_is_one_that_the_loader_applies() {
+        // The words at 0x300 and 0x310 and the one at 0x3f8, which reaches into the code
+        // from in front of it only if it is eight bytes wide.
+        let file = file_with_dynamic(
+            &[(DT_RELR, PACKED_AT), (DT_RELRSZ, 24)],
+            &[0x300, 0b101, 0x37c],
+        );
+        let elf = Elf::parse(&file).expect("an ELF file");
+        assert_eq!(
+            relocated_by_the_loader(&elf, &file, 0x300, 0x380),
+            [(0x300, 0x308), (0x310, 0x318), (0x37c, 0x384)]
+        );
+        assert_eq!(
+            relocated_by_the_loader(&elf, &file, 0x308, 0x310),
+            [] as [(u64, u64); 0]
+        );
+        assert_eq!(
+            relocated_by_the_loader(&elf, &file, 0x380, 0x400),
+            [(0x37c, 0x384)]
+        );
     }
 
     #[test]

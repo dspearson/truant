@@ -399,7 +399,7 @@ pub fn find_basic_blocks(
         );
     }
     // An instruction that the loader puts an address into stays where it is as well.
-    let relocated = elf_targets::relocated_by_the_loader(&elf, region.va, region.end());
+    let relocated = elf_targets::relocated_by_the_loader(&elf, data, region.va, region.end());
     excluded.extend(relocated.iter().copied());
     if !relocated.is_empty() {
         tracing::info!(

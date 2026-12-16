@@ -770,6 +770,16 @@ Things to know:
   at run time and has a call on the way to the jump. And the start of the cold part of a
   function (`.cold`) counts as a place that anything may enter: a jump whose way back leads
   through one stays unresolved.
+- A place in the code that the data of an ELF file points at is kept whole (x86-64): no patch
+  lies across it. A file at a fixed address has such pointers as they are; a
+  position-independent file has a relocation for each, and both of its tables are read: the
+  one with an entry for every pointer (`.rela.dyn`), and the packed one that only says which
+  words the loader adds to (`.relr.dyn`, which `-z pack-relative-relocs` makes; the C library
+  is linked so, and so is most of Android and of ChromeOS). The packed table was not read at
+  first. A program that calls its handlers through a table of pointers, linked that way,
+  crashed after the rewrite: a handler began two bytes into a patch. A packed relocation in the
+  code itself keeps its instruction where it is, like every relocation there (see "An
+  instruction that the loader relocates" above).
 - A block that is shorter than the five bytes of a patch gets none and reports no coverage of
   its own (x86 and x86-64; on AArch64 a patch is one instruction). That is between a twentieth
   and a tenth of the blocks of the programs this was measured on: 8% in git, cargo and the
@@ -1229,7 +1239,7 @@ behind a pipe from being started.
 | `feature_parity` | Code generator parity across x86_64/AArch64, ELF/Mach-O |
 | `hook_e2e`, `hook_unit` | Live hook verification (pre/post/replace/return/conditional/toggle/chained/library), modes, symbol resolution |
 | `corpus_e2e` | 24 binary shapes x 7 hook types (~170 combos), multiple optimisation levels, rewrites of system binaries |
-| `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, hooks combined with coverage and persistent mode, a choice of blocks of which a hook leaves none |
+| `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, a table of code pointers whose relocations are packed (`DT_RELR`), hooks combined with coverage and persistent mode, a choice of blocks of which a hook leaves none |
 | `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, and what is said about code that is not instrumented |
 | `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output with the permissions the umask leaves, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry or their only spare entry in front of the loadable segments, with a full program header table (full for the header's count, for the 64 KiB that Linux starts and for the page that Linux up to 6.16 starts, with programs made by hand to show what the kernel here does), with a table that ends its segment, or without a spare dynamic entry, a program and a library that look up their own build ID (with several note entries, and with the one that most libraries have: two segments share an entry then, and the table says what it did), rewriting an already rewritten binary, command-line behaviour |
 | `appended_data_e2e` | A program that reads data appended to its own file (from the end of the file and behind its image) finds it after the rewrite: ELF natively, PE under Wine |

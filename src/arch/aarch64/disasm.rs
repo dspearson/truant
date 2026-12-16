@@ -465,8 +465,12 @@ impl Disassembler for AArch64Disassembler {
                                 .into_iter()
                                 .collect();
                         let cancellable = crate::elf_targets::cancellable_syscalls(&elf);
-                        let relocated =
-                            crate::elf_targets::relocated_by_the_loader(&elf, text_va, text_end);
+                        let relocated = crate::elf_targets::relocated_by_the_loader(
+                            &elf,
+                            binary_data,
+                            text_va,
+                            text_end,
+                        );
                         (other_code, restartable, probes, cancellable, relocated)
                     })
                     .unwrap_or_default(),

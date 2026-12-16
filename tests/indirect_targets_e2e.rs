@@ -8,6 +8,11 @@
 //! with and without PIE, and with `endbr64` markers switched off, since those markers
 //! happen to protect many case labels on CET-enabled toolchains.
 //!
+//! A pointer to code in the data of a position-independent file is one of those ways: the
+//! file has a relocation for it. Linkers pack the relative ones into a table of their own
+//! (`-z pack-relative-relocs`, `DT_RELR`), which was not read: a place that only such a
+//! pointer named could lie inside a patch.
+//!
 //! On AArch64 a patch is one instruction, so a label cannot end up inside one. What can go
 //! wrong there is different: every case label is a block of its own, a single instruction
 //! long, that the jump table enters directly, and with branch protection it starts with a
@@ -214,4 +219,118 @@ fn a_filter_finds_the_exported_functions_of_a_stripped_library() {
         .expect("an exported function is named by .dynsym")
         .blocks_instrumented;
     assert!(alpha > 0 && alpha < all, "{alpha} of {all} blocks");
+}
+
+/// Two stretches of code that are reached through a table of pointers and through
+/// nothing else. The second begins two bytes into a basic block: a patch at the start of
+/// the block lies across it.
+#[cfg(target_arch = "x86_64")]
+const POINTERS_SRC: &str = r#"
+#include <stdio.h>
+
+long handler(long which, long x);
+
+__asm__(
+    "    .text\n"
+    "    .globl handler\n"
+    "    .type handler, @function\n"
+    "handler:\n"                    /* handler(which, x): the stretch `which`, with x */
+    "    lea  handlers(%rip), %rdx\n"
+    "    mov  %esi, %eax\n"
+    "    call *(%rdx,%rdi,8)\n"
+    "    ret\n"
+    "    .size handler, .-handler\n"
+    "\n"
+    "    .type stretches, @function\n"
+    "stretches:\n"
+    "    xor  %eax, %eax\n"         /* a basic block starts here, two bytes long ... */
+    ".Lplus_one:\n"
+    "    add  $1, %eax\n"           /* ... and only the table names this, no symbol */
+    "    ret\n"
+    "    .size stretches, .-stretches\n"
+    "\n"
+    "    .section .data.rel.ro,\"aw\",@progbits\n"
+    "    .balign 8\n"
+    "handlers:\n"
+    "    .quad stretches\n"
+    "    .quad .Lplus_one\n"
+    "    .text\n");
+
+int main(void) {
+    printf("%ld %ld\n", handler(0, 41), handler(1, 41));
+    return 0;
+}
+"#;
+
+/// Where `file` has its table of packed relative relocations and how long that is, if it
+/// has one (`DT_RELR` and `DT_RELRSZ`).
+#[cfg(target_arch = "x86_64")]
+fn packed_relocations(file: &std::path::Path) -> Option<(u64, u64)> {
+    let image = std::fs::read(file).expect("read the program");
+    let elf = goblin::elf::Elf::parse(&image).expect("an ELF file");
+    let dynamic = elf.dynamic.as_ref()?;
+    let value = |tag: u64| {
+        dynamic
+            .dyns
+            .iter()
+            .find(|d| d.d_tag == tag)
+            .map(|d| d.d_val)
+    };
+    Some((value(36)?, value(35)?))
+}
+
+/// The address of the symbol `name` of `file`.
+#[cfg(target_arch = "x86_64")]
+fn address_of(file: &std::path::Path, name: &str) -> u64 {
+    find_symbol_va(file, name).unwrap_or_else(|| panic!("no symbol {name}"))
+}
+
+/// A pointer to code that the file relocates when it is loaded names a place where code
+/// is entered, whichever of its relocation tables has it.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_code_pointer_in_the_packed_relocations_is_not_clobbered() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    for packed in [false, true] {
+        let dir = test_dir();
+        let flags: &[&str] = if packed {
+            &["-O1", "-pie", "-fPIE", "-Wl,-z,pack-relative-relocs"]
+        } else {
+            &["-O1", "-pie", "-fPIE"]
+        };
+        let original = compile_bin_flags(dir.path(), "pointers", POINTERS_SRC, flags);
+        // The fixture is what it says: with the option the pointers are in the packed
+        // table, and no other relocation names the second stretch.
+        if packed {
+            if packed_relocations(&original).is_none() {
+                eprintln!("SKIP: this linker does not pack relative relocations");
+                continue;
+            }
+            let image = std::fs::read(&original).unwrap();
+            let elf = goblin::elf::Elf::parse(&image).unwrap();
+            let plus_one = address_of(&original, "stretches") + 2;
+            assert!(
+                !elf.dynrelas
+                    .iter()
+                    .any(|reloc| reloc.r_addend == Some(plus_one as i64)),
+                "a relocation with an addend names the stretch"
+            );
+        } else {
+            assert_eq!(packed_relocations(&original), None);
+        }
+        let want = run_capture(&original, &[]);
+        assert_eq!(
+            (String::from_utf8_lossy(&want.stdout).as_ref(), want.code),
+            ("1 42\n", Some(0)),
+            "packed: {packed}, the original: {}",
+            want.describe()
+        );
+
+        let rewritten = dir.path().join("pointers.cov");
+        let result = rewrite_coverage(&original, &rewritten);
+        assert!(result.blocks_instrumented > 0, "packed: {packed}");
+        assert_same_behaviour(&original, &rewritten, &[]);
+    }
 }
