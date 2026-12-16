@@ -11,7 +11,10 @@
 //! A pointer to code in the data of a position-independent file is one of those ways: the
 //! file has a relocation for it. Linkers pack the relative ones into a table of their own
 //! (`-z pack-relative-relocs`, `DT_RELR`), which was not read: a place that only such a
-//! pointer named could lie inside a patch.
+//! pointer named could lie inside a patch. A file at a fixed address has the pointer as it
+//! is, in its data. That was read too, except where the data lay in the same segment as
+//! the code: a linker that does not keep the two apart (`-z noseparate-code`, which was
+//! what every linker did once) puts the read-only data there.
 //!
 //! On AArch64 a patch is one instruction, so a label cannot end up inside one. What can go
 //! wrong there is different: every case label is a block of its own, a single instruction
@@ -230,6 +233,14 @@ const POINTERS_SRC: &str = r#"
 
 long handler(long which, long x);
 
+/* Where the table is: in data that is written to when the program is loaded, or in data
+ * that is only read. */
+#ifdef IN_RODATA
+#define TABLE_SECTION "    .section .rodata\n"
+#else
+#define TABLE_SECTION "    .section .data.rel.ro,\"aw\",@progbits\n"
+#endif
+
 __asm__(
     "    .text\n"
     "    .globl handler\n"
@@ -249,7 +260,7 @@ __asm__(
     "    ret\n"
     "    .size stretches, .-stretches\n"
     "\n"
-    "    .section .data.rel.ro,\"aw\",@progbits\n"
+    TABLE_SECTION
     "    .balign 8\n"
     "handlers:\n"
     "    .quad stretches\n"
@@ -331,6 +342,76 @@ fn a_code_pointer_in_the_packed_relocations_is_not_clobbered() {
         let rewritten = dir.path().join("pointers.cov");
         let result = rewrite_coverage(&original, &rewritten);
         assert!(result.blocks_instrumented > 0, "packed: {packed}");
+        assert_same_behaviour(&original, &rewritten, &[]);
+    }
+}
+
+/// True if `section` of `file` lies in a segment that may be run.
+#[cfg(target_arch = "x86_64")]
+fn in_a_segment_of_code(file: &std::path::Path, section: &str) -> bool {
+    use goblin::elf::program_header::{PF_X, PT_LOAD};
+    let image = std::fs::read(file).expect("read the program");
+    let elf = goblin::elf::Elf::parse(&image).expect("an ELF file");
+    let at = elf
+        .section_headers
+        .iter()
+        .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(section))
+        .unwrap_or_else(|| panic!("no section {section}"))
+        .sh_addr;
+    elf.program_headers.iter().any(|ph| {
+        ph.p_type == PT_LOAD
+            && ph.p_flags & PF_X != 0
+            && (ph.p_vaddr..ph.p_vaddr + ph.p_memsz).contains(&at)
+    })
+}
+
+/// A file at a fixed address has its pointers to code as they are, in its data, and the
+/// data that is only read can lie in the segment of the code. A pointer there names a
+/// place where code is entered like one anywhere else.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_code_pointer_in_the_segment_of_the_code_is_not_clobbered() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    // The table in data that is written to, and in data that is only read: that apart
+    // from the code, and together with it.
+    let builds: [(&str, &[&str], Option<bool>); 3] = [
+        ("written to", &[], None),
+        (
+            "read, apart from the code",
+            &["-DIN_RODATA", "-Wl,-z,separate-code"],
+            Some(false),
+        ),
+        (
+            "read, with the code",
+            &["-DIN_RODATA", "-Wl,-z,noseparate-code"],
+            Some(true),
+        ),
+    ];
+    for (what, flags, with_the_code) in builds {
+        let dir = test_dir();
+        let flags = [&["-O1", "-no-pie", "-fno-pie"], flags].concat();
+        let original = compile_bin_flags(dir.path(), "pointers", POINTERS_SRC, &flags);
+        // The fixture is what it says.
+        if let Some(with_the_code) = with_the_code {
+            assert_eq!(
+                in_a_segment_of_code(&original, ".rodata"),
+                with_the_code,
+                "{what}"
+            );
+        }
+        let want = run_capture(&original, &[]);
+        assert_eq!(
+            (String::from_utf8_lossy(&want.stdout).as_ref(), want.code),
+            ("1 42\n", Some(0)),
+            "{what}, the original: {}",
+            want.describe()
+        );
+
+        let rewritten = dir.path().join("pointers.cov");
+        let result = rewrite_coverage(&original, &rewritten);
+        assert!(result.blocks_instrumented > 0, "{what}");
         assert_same_behaviour(&original, &rewritten, &[]);
     }
 }

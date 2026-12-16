@@ -8,7 +8,8 @@
 //!   (`.gcc_except_table`) that the unwinder resumes execution at,
 //! * code pointers stored in data: relocation addends (PIE and shared objects), the words
 //!   that the packed relative relocations name ([`packed_relocations`]), and, for non-PIE
-//!   executables, plain pointer-sized words in non-executable segments.
+//!   executables, the pointer-sized words of the loaded file that are no code
+//!   ([`words_of_data`]).
 //!
 //! Every reader is bounds checked and treats malformed data as "no information": a
 //! missing target only means a block is not instrumented, never a crash.
@@ -21,6 +22,7 @@ use goblin::elf::program_header::{PF_X, PT_LOAD};
 use goblin::elf::sym::{STT_FUNC, STT_GNU_IFUNC, STT_NOTYPE};
 
 use crate::elf::ElfContext;
+use crate::ranges::Ranges;
 use crate::x86_blocks::{ImageView, TextRegion};
 
 const R_X86_64_64: u32 = 1;
@@ -614,20 +616,42 @@ fn collect_in(
 
     // Non-PIE executables keep absolute code pointers directly in their data.
     if elf.header.e_type == ET_EXEC {
-        for load in image.loads.iter().filter(|l| l.flags & PF_X == 0) {
-            let Some(bytes) = section_bytes(data, load.offset, load.filesz) else {
-                continue;
-            };
-            for word in bytes.as_chunks::<8>().0 {
-                let v = u64::from_le_bytes(*word);
-                if add_seed(&mut hints, v) {
-                    hints.stats.data_pointers += 1;
-                }
+        let code = Ranges::new(executable_sections(elf));
+        words_of_data(&image.loads, data, &code, |word| {
+            if add_seed(&mut hints, word) {
+                hints.stats.data_pointers += 1;
             }
-        }
+        });
     }
 
     hints
+}
+
+/// Calls `found` with every 64-bit word of the data that `file` is loaded with: of each of
+/// the segments `loads`, the words that lie at a multiple of eight in memory and in none
+/// of the sections of `code`.
+///
+/// A pointer lies at a multiple of eight in memory, which need not be one from the start
+/// of its segment. And data is not only what lies in a segment that cannot be run: a
+/// linker that does not keep code and data apart (`-z noseparate-code`, and every linker
+/// before that was an option) puts the data that is only read into the segment of the
+/// code, in front of the code and behind it. There the sections say what is code.
+fn words_of_data(loads: &[Load], file: &[u8], code: &Ranges, mut found: impl FnMut(u64)) {
+    for load in loads {
+        let Some(bytes) = section_bytes(file, load.offset, load.filesz) else {
+            continue;
+        };
+        let skip = (load.vaddr.wrapping_neg() % 8) as usize;
+        let first = load.vaddr.wrapping_add(skip as u64);
+        let words = bytes.get(skip..).unwrap_or_default().as_chunks::<8>().0;
+        for (i, word) in words.iter().enumerate() {
+            let at = first.wrapping_add(i as u64 * 8);
+            if load.flags & PF_X != 0 && code.overlaps(at, at.saturating_add(8)) {
+                continue;
+            }
+            found(u64::from_le_bytes(*word));
+        }
+    }
 }
 
 /// The functions of `.eh_frame`: one address range for each FDE. A stripped file keeps
@@ -1638,6 +1662,60 @@ mod tests {
             parse_eh_frame(&sec, sec_va, &image, &mut out);
             assert_eq!(out.functions.len(), 1, "sec_va={sec_va:#x}");
         }
+    }
+
+    #[test]
+    fn the_words_of_the_data_are_read_wherever_the_data_lies() {
+        // A file of twelve words, each of which holds its own place in the file.
+        let file: Vec<u8> = (0..12u64).flat_map(|i| (i * 8).to_le_bytes()).collect();
+        let words = |loads: &[Load], code: &[(u64, u64)]| {
+            let mut found = Vec::new();
+            words_of_data(loads, &file, &Ranges::new(code.to_vec()), |word| {
+                found.push(word)
+            });
+            found
+        };
+        let load = |vaddr: u64, offset: u64, filesz: u64, flags: u32| Load {
+            vaddr,
+            offset,
+            filesz,
+            flags,
+        };
+        let (data, run) = (6, 5); // read and written; read and run
+
+        assert_eq!(
+            words(&[load(0x1000, 0x10, 0x18, data)], &[]),
+            [0x10, 0x18, 0x20]
+        );
+        // A segment that does not begin at a multiple of eight in memory: a pointer lies
+        // at one.
+        assert_eq!(words(&[load(0x1004, 0x14, 0x14, data)], &[]), [0x18, 0x20]);
+        assert_eq!(
+            words(&[load(0x1001, 0x11, 0x0f, data)], &[]),
+            [0x18],
+            "seven bytes, a word, nothing more"
+        );
+        // A segment that is run has data too, in front of its code and behind it. A word
+        // that reaches into the code is none.
+        let whole = [load(0x2000, 0, 0x60, run)];
+        assert_eq!(
+            words(&whole, &[(0x2010, 0x2030), (0x2044, 0x2050)]),
+            [0x00, 0x08, 0x30, 0x38, 0x50, 0x58]
+        );
+        assert_eq!(words(&whole, &[(0x2000, 0x2060)]), [] as [u64; 0]);
+        // What the sections call code counts in a segment that is run, and nowhere else.
+        assert_eq!(
+            words(&[load(0x2000, 0, 0x18, data)], &[(0x2000, 0x2060)]),
+            [0x00, 0x08, 0x10]
+        );
+        // A segment that the file does not have in full says nothing; the others do.
+        assert_eq!(
+            words(
+                &[load(0x3000, 0x58, 0x10, data), load(0x1000, 0, 8, data)],
+                &[]
+            ),
+            [0x00]
+        );
     }
 
     /// The words that a table of packed relative relocations with these entries names.
