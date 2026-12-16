@@ -353,7 +353,26 @@ pub fn find_basic_blocks(
             (entries, &swept.boundaries, &of_the_whole_sweep)
         }
     };
-    let tainted = x86_blocks::tainted_ranges(&tables.unresolved, &hints.function_starts, &region);
+    // A function with a jump of unknown targets, and every part of it that has a start of
+    // its own: a range between two starts is a function for certain when something refers
+    // to its start which is no jump.
+    let mut referenced = hints.referenced.clone();
+    referenced.extend(x86_blocks::code_pointer_targets(
+        &swept.instructions,
+        &region,
+        absolute_addresses,
+    ));
+    referenced.extend(from_other_code.names.iter().copied());
+    let tainted = x86_blocks::tainted_ranges(
+        &tables.unresolved,
+        &hints.function_starts,
+        &region,
+        &x86_blocks::Parts {
+            sweep: &swept,
+            referenced: Some(&referenced),
+            named: &hints.parts_by_name,
+        },
+    );
     let entered_from_other_code = from_other_code
         .names
         .iter()

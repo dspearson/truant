@@ -1736,34 +1736,136 @@ fn read_table(
     (targets, read)
 }
 
-/// The functions containing an unresolved indirect jump, as `[start, end)` ranges.
+/// What is known of the ranges between the function starts of a text besides the starts,
+/// for [`tainted_ranges`].
+pub struct Parts<'a> {
+    /// The sweep of the text, for the jumps and calls from one range to another.
+    pub sweep: &'a Sweep,
+    /// The starts that something refers to which is no jump: the entry point, what the
+    /// data of the file points at, what the code takes the address of, what the file
+    /// exports, what code in other sections names. (What is called is found in the
+    /// sweep.) A range with such a start is a function of its own. `None` where the file
+    /// does not say: then only a jump into the interior of a range joins two ranges.
+    pub referenced: Option<&'a BTreeSet<u64>>,
+    /// Pairs of starts that the names of the file say are parts of one function (`f` and
+    /// `f.cold`).
+    pub named: &'a [(u64, u64)],
+}
+
+/// The functions containing an unresolved indirect jump, as `[start, end)` ranges, each
+/// with every part of it that has a start of its own.
 ///
-/// `function_starts` are the known function entry points. A function runs from the
-/// greatest start at or below the jump to the next start.
+/// `function_starts` are the known function entry points, and a range runs from one start
+/// to the next (the first from the start of the text). A range need not be a function.
+/// Compilers split a function into the part that runs and the part that seldom does
+/// (`f` and `f.cold` with GCC and LLVM), and each part has its own symbol and its own
+/// entry in the unwind tables. A jump table of the function names places in both, so
+/// when the targets of its jump are not known, the rule that follows from that (a patch
+/// of one instruction, see [`EmitInput::tainted`]) has to hold in both.
+///
+/// Two ranges are parts of one function
+///
+/// * when one jumps into the interior of the other (a call does not count): compilers
+///   jump into the middle of another function only between the parts of one;
+/// * when their names say so (`parts.named`);
+/// * when one jumps to the start of the other and nothing refers to that start as to a
+///   function: it is not called and not among `parts.referenced`.
+///
+/// And a range that nothing refers to and nothing jumps to or from in those ways is
+/// either never run or a part that is reached through a jump table alone. Whose part, is
+/// not known: it counts with every function whose jump has unknown targets.
 pub fn tainted_ranges(
     unresolved: &[u64],
     function_starts: &BTreeSet<u64>,
     text: &TextRegion,
+    parts: &Parts<'_>,
 ) -> Vec<(u64, u64)> {
-    let mut ranges: Vec<(u64, u64)> = unresolved
-        .iter()
-        .map(|&j| {
-            let start = function_starts
-                .range(..=j)
-                .next_back()
-                .copied()
-                .unwrap_or(text.va);
-            let end = function_starts
-                .range(j + 1..)
-                .next()
-                .copied()
-                .unwrap_or_else(|| text.end());
-            (start, end)
-        })
+    if unresolved.is_empty() {
+        return Vec::new();
+    }
+    let mut starts: Vec<u64> = function_starts
+        .range(text.va..text.end())
+        .copied()
         .collect();
-    ranges.sort_unstable();
-    ranges.dedup();
-    ranges
+    // What lies in front of the first start is a range of its own, and no part of anything.
+    let headless = starts.first() != Some(&text.va);
+    if headless {
+        starts.insert(0, text.va);
+    }
+    let range_of = |va: u64| {
+        text.contains(va)
+            .then(|| starts.partition_point(|&start| start <= va) - 1)
+    };
+    let end_of = |range: usize| starts.get(range + 1).copied().unwrap_or(text.end());
+
+    // The ranges that are parts of one function have one of them for their head.
+    let mut head: Vec<usize> = (0..starts.len()).collect();
+    fn head_of(head: &mut [usize], mut range: usize) -> usize {
+        while head[range] != range {
+            head[range] = head[head[range]];
+            range = head[range];
+        }
+        range
+    }
+    fn join(head: &mut [usize], one: usize, other: usize) {
+        let (one, other) = (head_of(head, one), head_of(head, other));
+        head[one] = other;
+    }
+    // The ranges that a jump or a name joins with another.
+    let mut linked = vec![false; starts.len()];
+    let mut called = vec![false; starts.len()];
+    // The jumps from one range to the start of another: (the range jumped to, from).
+    let mut to_a_start: Vec<(usize, usize)> = Vec::new();
+    for instr in &parts.sweep.instructions {
+        let Some(target) = direct_target(instr) else {
+            continue;
+        };
+        let (Some(from), Some(to)) = (range_of(instr.ip()), range_of(target)) else {
+            continue;
+        };
+        let at_the_start = target == starts[to];
+        if instr.flow_control() == FlowControl::Call {
+            called[to] |= at_the_start;
+        } else if from != to && at_the_start {
+            to_a_start.push((to, from));
+        } else if from != to {
+            linked[from] = true;
+            linked[to] = true;
+            join(&mut head, from, to);
+        }
+    }
+    for &(one, other) in parts.named {
+        if let (Some(one), Some(other)) = (range_of(one), range_of(other)) {
+            linked[one] = true;
+            linked[other] = true;
+            join(&mut head, one, other);
+        }
+    }
+    let mut alone = vec![false; starts.len()];
+    if let Some(referenced) = parts.referenced {
+        let a_function = |range: usize| {
+            called[range] || referenced.contains(&starts[range]) || (headless && range == 0)
+        };
+        for (to, from) in to_a_start {
+            if !a_function(to) {
+                linked[to] = true;
+                join(&mut head, to, from);
+            }
+        }
+        for range in 0..starts.len() {
+            alone[range] = !a_function(range) && !linked[range];
+        }
+    }
+
+    let with_the_jump: BTreeSet<usize> = unresolved
+        .iter()
+        .filter_map(|&jump| range_of(jump))
+        .map(|range| head_of(&mut head, range))
+        .collect();
+    (0..starts.len())
+        .filter(|&range| alone[range] || with_the_jump.contains(&head_of(&mut head, range)))
+        .map(|range| (starts[range], end_of(range)))
+        .collect()
 }
 
 /// True if the instruction behind `instr` runs once `instr` has: not behind a jump that
@@ -4430,7 +4532,12 @@ mod tests {
         };
         let reached = reached_from(&scan, &seeds, &certain, &no_seeds(), other);
         // No function start is known: a jump of unknown targets taints the whole text.
-        let tainted = tainted_ranges(&reached.tables.unresolved, &no_seeds(), &r);
+        let parts = Parts {
+            sweep: &swept,
+            referenced: None,
+            named: &[],
+        };
+        let tainted = tainted_ranges(&reached.tables.unresolved, &no_seeds(), &r, &parts);
         let input = EmitInput {
             text: &r,
             code,
@@ -5261,8 +5368,149 @@ mod tests {
             file_offset: 0,
             size: 0x300,
         };
-        let got = tainted_ranges(&[0x1150, 0x1160, 0x1250], &starts, &text);
+        let nothing = sweep(&[], 0x1000, 64, &no_seeds());
+        let parts = Parts {
+            sweep: &nothing,
+            referenced: None,
+            named: &[],
+        };
+        let got = tainted_ranges(&[0x1150, 0x1160, 0x1250], &starts, &text, &parts);
         assert_eq!(got, vec![(0x1100, 0x1200), (0x1200, 0x1300)]);
+        // What lies in front of the first start is a range too.
+        let later: BTreeSet<u64> = [0x1100].into_iter().collect();
+        assert_eq!(
+            tainted_ranges(&[0x1010], &later, &text, &parts),
+            vec![(0x1000, 0x1100)]
+        );
+        assert_eq!(tainted_ranges(&[], &starts, &text, &parts), vec![]);
+        // It is no part of anything, where the file says what is referred to and that
+        // is not: there is no start that could be.
+        let referred_to: BTreeSet<u64> = [0x1100].into_iter().collect();
+        let parts = Parts {
+            referenced: Some(&referred_to),
+            ..parts
+        };
+        assert_eq!(
+            tainted_ranges(&[0x1150], &later, &text, &parts),
+            vec![(0x1100, 0x1300)]
+        );
+    }
+
+    /// Four ranges of 0x20 bytes each, with a jump of unknown targets at the start of the
+    /// first and `pieces` of code at their places; the ranges that are tainted, by their
+    /// number. `referenced` and `named` are numbers of ranges too.
+    fn parts_tainted(
+        pieces: &[(usize, &[u8])],
+        referenced: Option<&[u64]>,
+        named: &[(u64, u64)],
+    ) -> Vec<u64> {
+        let mut code = vec![0xCCu8; 0x80];
+        code[..2].copy_from_slice(&[0xFF, 0xE0]); // jmp rax
+        for (at, bytes) in pieces {
+            code[*at..*at + bytes.len()].copy_from_slice(bytes);
+        }
+        let start_of = |range: u64| TEXT_VA + range * 0x20;
+        let starts: BTreeSet<u64> = (0..4).map(start_of).collect();
+        let swept = sweep(&code, TEXT_VA, 64, &starts);
+        let referenced: Option<BTreeSet<u64>> =
+            referenced.map(|ranges| ranges.iter().map(|&range| start_of(range)).collect());
+        let named: Vec<(u64, u64)> = named
+            .iter()
+            .map(|&(part, whole)| (start_of(part), start_of(whole)))
+            .collect();
+        let parts = Parts {
+            sweep: &swept,
+            referenced: referenced.as_ref(),
+            named: &named,
+        };
+        tainted_ranges(&[TEXT_VA], &starts, &region(&code), &parts)
+            .into_iter()
+            .map(|(start, end)| {
+                assert_eq!(end, start + 0x20);
+                (start - TEXT_VA) / 0x20
+            })
+            .collect()
+    }
+
+    /// `opcode` and a 32-bit distance: an instruction at `at` that goes to `to`.
+    fn goes(opcode: &[u8], at: usize, to: usize) -> Vec<u8> {
+        let distance = to as i32 - (at + opcode.len() + 4) as i32;
+        [opcode, &distance.to_le_bytes()].concat()
+    }
+
+    const JMP: [u8; 1] = [0xE9];
+    const JNE: [u8; 2] = [0x0F, 0x85];
+    const CALL: [u8; 1] = [0xE8];
+
+    /// A jump from one range into the interior of another makes the two parts of one
+    /// function, whichever way it goes, and so on from part to part. A call does not.
+    #[test]
+    fn a_jump_into_the_interior_of_a_range_joins_two_ranges() {
+        let everything: [u64; 4] = [0, 1, 2, 3];
+        let tainted = |pieces: &[(usize, &[u8])]| parts_tainted(pieces, Some(&everything), &[]);
+        assert_eq!(tainted(&[]), [0]);
+        // The second range jumps back into the first; the first jumps into the second.
+        assert_eq!(tainted(&[(0x24, &goes(&JMP, 0x24, 0x08))]), [0, 1]);
+        assert_eq!(tainted(&[(0x04, &goes(&JNE, 0x04, 0x28))]), [0, 1]);
+        // From part to part.
+        assert_eq!(
+            tainted(&[
+                (0x24, &goes(&JMP, 0x24, 0x08)),
+                (0x64, &goes(&JNE, 0x64, 0x2c))
+            ]),
+            [0, 1, 3]
+        );
+        // Ranges that are joined with each other and not with the one that has the jump.
+        assert_eq!(tainted(&[(0x44, &goes(&JMP, 0x44, 0x68))]), [0]);
+        // A call into the interior, and a jump to the start of a function.
+        assert_eq!(tainted(&[(0x24, &goes(&CALL, 0x24, 0x08))]), [0]);
+        assert_eq!(tainted(&[(0x04, &goes(&JNE, 0x04, 0x20))]), [0]);
+    }
+
+    /// A range that nothing refers to as to a function is a part of the range that jumps
+    /// to its start. Where the file does not say what is referred to, a jump to a start
+    /// says nothing.
+    #[test]
+    fn a_jump_to_a_start_that_nothing_refers_to_joins_two_ranges() {
+        let to_the_second: [(usize, &[u8]); 1] = [(0x04, &goes(&JNE, 0x04, 0x20))];
+        // (The two last ranges are functions throughout.)
+        assert_eq!(parts_tainted(&to_the_second, Some(&[0, 2, 3]), &[]), [0, 1]);
+        assert_eq!(parts_tainted(&to_the_second, Some(&[0, 1, 2, 3]), &[]), [0]);
+        assert_eq!(parts_tainted(&to_the_second, None, &[]), [0]);
+        // Called from the third range, the second is a function.
+        let called = [to_the_second[0], (0x44, &goes(&CALL, 0x44, 0x20))];
+        assert_eq!(parts_tainted(&called, Some(&[0, 2, 3]), &[]), [0]);
+        // The jump may come from the part as well: the first is no function then.
+        let from_the_second: [(usize, &[u8]); 1] = [(0x24, &goes(&JMP, 0x24, 0x00))];
+        assert_eq!(
+            parts_tainted(&from_the_second, Some(&[1, 2, 3]), &[]),
+            [0, 1]
+        );
+    }
+
+    /// The names of the file join two ranges, whatever refers to them.
+    #[test]
+    fn a_name_joins_two_ranges() {
+        let everything: [u64; 4] = [0, 1, 2, 3];
+        assert_eq!(parts_tainted(&[], Some(&everything), &[(2, 0)]), [0, 2]);
+        assert_eq!(parts_tainted(&[], None, &[(2, 0)]), [0, 2]);
+        assert_eq!(parts_tainted(&[], Some(&everything), &[(2, 3)]), [0]);
+    }
+
+    /// A range that nothing refers to, and that no jump and no name joins with another,
+    /// may be a part of any function: it counts with the one whose jump is not known.
+    #[test]
+    fn a_range_that_nothing_leads_to_counts_with_every_unknown_jump() {
+        assert_eq!(parts_tainted(&[], Some(&[0, 1, 2]), &[]), [0, 3]);
+        assert_eq!(parts_tainted(&[], Some(&[0]), &[]), [0, 1, 2, 3]);
+        // Not where the file does not say what is referred to.
+        assert_eq!(parts_tainted(&[], None, &[]), [0]);
+        // One that is called is a function, and one that is joined with another range
+        // belongs to that.
+        let called: [(usize, &[u8]); 1] = [(0x44, &goes(&CALL, 0x44, 0x60))];
+        assert_eq!(parts_tainted(&called, Some(&[0, 1, 2]), &[]), [0]);
+        let joined: [(usize, &[u8]); 1] = [(0x44, &goes(&JMP, 0x44, 0x68))];
+        assert_eq!(parts_tainted(&joined, Some(&[0, 1, 2]), &[]), [0]);
     }
 
     #[test]

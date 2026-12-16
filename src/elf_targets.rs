@@ -98,6 +98,16 @@ pub struct ElfHints {
     /// The ranges of the text that the file names as functions (see
     /// [`named_function_ranges`]).
     pub function_ranges: Vec<(u64, u64)>,
+    /// The places in the text that something refers to which is no code: the entry point,
+    /// what a relocation or a word of data points at, what the dynamic symbol table
+    /// exports, and the functions of a Go program. A function start among them is a
+    /// function of its own; one that is not, and that nothing calls, may be a part of
+    /// another function ([`crate::x86_blocks::tainted_ranges`]).
+    pub referenced: BTreeSet<u64>,
+    /// Pairs of function starts that are parts of one function by their names: the start
+    /// of `f.cold` (or `f.cold.1`), which is what GCC, LLVM and BOLT call the part of `f`
+    /// that seldom runs, and the start of an `f`.
+    pub parts_by_name: Vec<(u64, u64)>,
     pub stats: HintStats,
 }
 
@@ -529,9 +539,16 @@ fn collect_in(
     // Entry point.
     if add_seed(&mut hints, ctx.entry_point) {
         hints.certain.insert(ctx.entry_point);
+        hints.referenced.insert(ctx.entry_point);
     }
 
-    // Symbols.
+    // Symbols. What the dynamic table has is there for other files to refer to.
+    let exported = elf
+        .dynsyms
+        .iter()
+        .filter(|sym| sym.st_shndx != 0 && text.contains(sym.st_value));
+    hints.referenced.extend(exported.map(|sym| sym.st_value));
+    hints.parts_by_name = parts_by_name(elf, text);
     for sym in elf.syms.iter().chain(elf.dynsyms.iter()) {
         if sym.st_shndx == 0 || !text.contains(sym.st_value) {
             continue;
@@ -556,6 +573,9 @@ fn collect_in(
     for &(start, _end) in &go {
         hints.function_starts.insert(start);
         hints.certain.insert(start);
+        // (A function of that table is one: the runtime finds it there, whether the
+        // code of the file refers to it or not.)
+        hints.referenced.insert(start);
         if add_seed(&mut hints, start) {
             hints.stats.go_functions += 1;
         }
@@ -593,10 +613,11 @@ fn collect_in(
                 .map(|s| s.st_value.wrapping_add(addend)),
             _ => None,
         };
-        if let Some(t) = target
-            && add_seed(&mut hints, t)
-        {
-            hints.stats.reloc_pointers += 1;
+        if let Some(t) = target.filter(|&t| text.contains(t)) {
+            hints.referenced.insert(t);
+            if add_seed(&mut hints, t) {
+                hints.stats.reloc_pointers += 1;
+            }
         }
     }
     // And by the relative relocations that the linker has packed: what the loader adds to
@@ -606,10 +627,11 @@ fn collect_in(
             let target = image
                 .read(word, 8)
                 .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")));
-            if let Some(target) = target
-                && add_seed(&mut hints, target)
-            {
-                hints.stats.reloc_pointers += 1;
+            if let Some(target) = target.filter(|&target| text.contains(target)) {
+                hints.referenced.insert(target);
+                if add_seed(&mut hints, target) {
+                    hints.stats.reloc_pointers += 1;
+                }
             }
         });
     }
@@ -618,6 +640,9 @@ fn collect_in(
     if elf.header.e_type == ET_EXEC {
         let code = Ranges::new(executable_sections(elf));
         words_of_data(&image.loads, data, &code, |word| {
+            if text.contains(word) {
+                hints.referenced.insert(word);
+            }
             if add_seed(&mut hints, word) {
                 hints.stats.data_pointers += 1;
             }
@@ -625,6 +650,45 @@ fn collect_in(
     }
 
     hints
+}
+
+/// The parts of functions in `text` that the names of `elf` tell: `(start of the part,
+/// start of the function)` for every symbol `f.cold` or `f.cold.N` and every symbol `f`.
+/// (Two functions of a file can have one name, when they are local to two of its sources:
+/// the part is taken for a part of each, which costs a little and risks nothing.)
+fn parts_by_name(elf: &Elf, text: &TextRegion) -> Vec<(u64, u64)> {
+    let mut named: HashMap<&str, Vec<u64>> = HashMap::new();
+    for sym in elf.syms.iter() {
+        if sym.st_shndx != 0
+            && text.contains(sym.st_value)
+            && let Some(name) = elf.strtab.get_at(sym.st_name)
+        {
+            named.entry(name).or_default().push(sym.st_value);
+        }
+    }
+    let mut parts = Vec::new();
+    for (name, starts) in &named {
+        let Some(whole) = name_of_the_whole(name) else {
+            continue;
+        };
+        for function in named.get(whole).into_iter().flatten() {
+            parts.extend(starts.iter().map(|&part| (part, *function)));
+        }
+    }
+    parts.sort_unstable();
+    parts
+}
+
+/// The name of the function that the symbol `name` is a part of, if it is the name of a
+/// part: `f` for `f.cold` and for `f.cold.7`.
+fn name_of_the_whole(name: &str) -> Option<&str> {
+    let (whole, number) = match name.rsplit_once(".cold") {
+        Some((whole, "")) => (whole, ""),
+        Some((whole, rest)) => (whole, rest.strip_prefix('.')?),
+        None => return None,
+    };
+    let numbered = number.bytes().all(|byte| byte.is_ascii_digit());
+    (!whole.is_empty() && numbered).then_some(whole)
 }
 
 /// Calls `found` with every 64-bit word of the data that `file` is loaded with: of each of
@@ -1716,6 +1780,27 @@ mod tests {
             ),
             [0x00]
         );
+    }
+
+    #[test]
+    fn the_part_of_a_function_is_known_by_its_name() {
+        for (name, whole) in [
+            ("main.cold", Some("main")),
+            ("parse.cold.3", Some("parse")),
+            ("copy.isra.0.cold", Some("copy.isra.0")),
+            ("_ZN3foo3barEv.cold.12", Some("_ZN3foo3barEv")),
+            // Not the name of a part.
+            ("main", None),
+            ("cold", None),
+            (".cold", None),
+            ("main.colder", None),
+            ("main.cold.", Some("main")),
+            ("main.cold.x", None),
+            ("main.cold.1.2", None),
+            ("main.part.0", None),
+        ] {
+            assert_eq!(name_of_the_whole(name), whole, "{name}");
+        }
     }
 
     /// The words that a table of packed relative relocations with these entries names.

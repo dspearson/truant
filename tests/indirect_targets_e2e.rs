@@ -32,6 +32,8 @@ mod common;
 use common::*;
 
 const SWITCH_SRC: &str = include_str!("fixtures/jump_table_switch.c");
+#[cfg(target_arch = "x86_64")]
+const PARTS_SRC: &str = include_str!("fixtures/function_in_parts.c");
 const GOTO_SRC: &str = include_str!("fixtures/computed_goto.c");
 
 /// The two settings of the machine's control-flow protection: landing pads at indirect
@@ -413,5 +415,181 @@ fn a_code_pointer_in_the_segment_of_the_code_is_not_clobbered() {
         let result = rewrite_coverage(&original, &rewritten);
         assert!(result.blocks_instrumented > 0, "{what}");
         assert_same_behaviour(&original, &rewritten, &[]);
+    }
+}
+
+/// A function whose jump has targets that are not known is patched one instruction at a
+/// time, and so is every part of it that has a start of its own: the part is known by
+/// its name, by a jump from the function to its start, by a jump back into the function,
+/// or, where nothing says whose part it is, by nothing referring to it as a function.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_parts_of_a_function_with_an_unknown_jump_are_patched_alike() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    // What joins the parts, the flags for it, and whether the file keeps its names.
+    let builds: [(&str, &[&str], bool); 5] = [
+        (
+            "the name and a jump to the start",
+            &["-DJUMPS_TO_THE_START"],
+            true,
+        ),
+        ("the name alone", &["-DADDRESS_TAKEN"], true),
+        ("a jump to the start", &["-DJUMPS_TO_THE_START"], false),
+        ("a jump back", &["-DJUMPS_BACK"], false),
+        ("nothing", &[], false),
+    ];
+    for (what, flags, names) in builds {
+        for pie in ["-no-pie", "-pie"] {
+            let dir = test_dir();
+            let flags = [&["-O1", pie], flags].concat();
+            let linked = compile_bin_flags(dir.path(), "parts", PARTS_SRC, &flags);
+            let original = if names {
+                linked
+            } else {
+                let stripped = linked.with_extension("stripped");
+                let status = std::process::Command::new("strip")
+                    .arg("-o")
+                    .arg(&stripped)
+                    .arg(&linked)
+                    .status()
+                    .expect("strip");
+                assert!(status.success(), "strip");
+                stripped
+            };
+            // The file names its functions: the rule for one that names few, where what
+            // nothing leads to is left alone, is not the one that is asked here.
+            let image = std::fs::read(&original).unwrap();
+            let elf = goblin::elf::Elf::parse(&image).unwrap();
+            let text = elf
+                .section_headers
+                .iter()
+                .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".text"))
+                .expect("a .text section");
+            let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
+            let named = truant::elf_targets::named_function_ranges(&image, start, end);
+            assert!(
+                truant::elf_targets::between_functions(named, start, end).is_some(),
+                "{what} {pie}: the file names too little"
+            );
+
+            let rewritten = dir.path().join("parts.cov");
+            let result = rewrite_coverage(&original, &rewritten);
+            assert!(result.blocks_instrumented > 0, "{what} {pie}");
+            assert_same_behaviour(&original, &rewritten, &[]);
+        }
+    }
+}
+
+/// Five functions of two short instructions each, so that a patch at the start of one
+/// covers both: one that the file exports, one whose address the code takes, one that the
+/// data points at, one that is called, and one that nothing refers to.
+#[cfg(target_arch = "x86_64")]
+const REFERRED_TO_SRC: &str = r#"
+#include <stdio.h>
+
+long exported(void);
+long (*get_taken(void))(void);
+long call_it(void);
+extern long (*const in_data[])(void);
+
+#define FUNCTION(name, number)                  \
+    "    .type " name ", @function\n"           \
+    name ":\n"                                  \
+    "    .cfi_startproc\n"                      \
+    "    xor  %eax, %eax\n"                     \
+    "    add  $" number ", %eax\n"              \
+    "    ret\n"                                 \
+    "    .cfi_endproc\n"                        \
+    "    .size " name ", .-" name "\n"
+
+__asm__(
+    "    .text\n"
+    "    .globl exported\n"
+    FUNCTION("exported", "1")
+    FUNCTION("taken", "2")
+    FUNCTION("pointed_at", "3")
+    FUNCTION("called", "4")
+    FUNCTION("unused", "5")
+    "    .globl get_taken\n"
+    "    .type get_taken, @function\n"
+    "get_taken:\n"
+    "    .cfi_startproc\n"
+    "    lea  taken(%rip), %rax\n"
+    "    ret\n"
+    "    .cfi_endproc\n"
+    "    .size get_taken, .-get_taken\n"
+    "    .globl call_it\n"
+    "    .type call_it, @function\n"
+    "call_it:\n"
+    "    .cfi_startproc\n"
+    "    call called\n"
+    "    ret\n"
+    "    .cfi_endproc\n"
+    "    .size call_it, .-call_it\n"
+    "    .section .data.rel.ro,\"aw\",@progbits\n"
+    "    .balign 8\n"
+    "    .globl in_data\n"
+    "in_data:\n"
+    "    .quad pointed_at\n"
+    "    .text\n");
+
+/* (Nothing in the file uses `exported`: it is there for other files.) */
+int main(void) {
+    printf("%ld %ld %ld\n", get_taken()(), in_data[0](), call_it());
+    return 0;
+}
+"#;
+
+/// A range that something refers to as to a function is one, and is patched like one,
+/// whatever jumps of unknown targets the file has elsewhere: what the file exports, what
+/// the code takes the address of, what the data points at (in a file at a fixed address,
+/// through a relocation, and through a packed relocation), and what is called. A range
+/// that nothing refers to may be a part of any function, and is patched an instruction
+/// at a time.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_range_that_is_referred_to_as_a_function_is_patched_as_one() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let builds: [&[&str]; 3] = [
+        &["-no-pie", "-fno-pie"],
+        &["-pie", "-fPIE"],
+        &["-pie", "-fPIE", "-Wl,-z,pack-relative-relocs"],
+    ];
+    for flags in builds {
+        let dir = test_dir();
+        let flags = [&["-O1", "-rdynamic"], flags].concat();
+        let original = compile_bin_flags(dir.path(), "referred", REFERRED_TO_SRC, &flags);
+        let rewritten = dir.path().join("referred.cov");
+        rewrite_coverage(&original, &rewritten);
+        assert_same_behaviour(&original, &rewritten, &[]);
+
+        let before = std::fs::read(&original).unwrap();
+        let after = std::fs::read(&rewritten).unwrap();
+        let elf = goblin::elf::Elf::parse(&before).unwrap();
+        let in_file = |name: &str| {
+            let va = address_of(&original, name);
+            let segment = elf
+                .program_headers
+                .iter()
+                .find(|ph| (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&va))
+                .expect("the function is in a segment");
+            (va - segment.p_vaddr + segment.p_offset) as usize
+        };
+        for name in ["exported", "taken", "pointed_at", "called"] {
+            let at = in_file(name);
+            assert_eq!(before[at], 0x31, "{flags:?}: {name} begins with xor");
+            assert_eq!(
+                after[at], 0xE9,
+                "{flags:?}: {name} has no patch at its start"
+            );
+        }
+        // (The file has jumps of unknown targets: those of the code that the C library
+        // links into every program.)
+        let at = in_file("unused");
+        assert_eq!(before[at..at + 6], after[at..at + 6], "{flags:?}: unused");
     }
 }

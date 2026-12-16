@@ -308,7 +308,16 @@ pub fn find_basic_blocks_macho(
     ));
     let tables = x86_blocks::resolve_jump_tables(&swept, &hints.seeds, &region, &image, &[]);
     entries.extend(tables.targets.iter().copied());
-    let tainted = x86_blocks::tainted_ranges(&tables.unresolved, &hints.function_starts, &region);
+    let tainted = x86_blocks::tainted_ranges(
+        &tables.unresolved,
+        &hints.function_starts,
+        &region,
+        &x86_blocks::Parts {
+            sweep: &swept,
+            referenced: None,
+            named: &[],
+        },
+    );
 
     // A block ends at any entry or boundary.
     let mut leaders = entries.clone();

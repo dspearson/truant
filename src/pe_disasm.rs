@@ -434,7 +434,16 @@ pub fn find_basic_blocks_pe(
     if ctx.pdata_functions.is_empty() {
         function_starts.extend(direct_call_targets(&swept, &region));
     }
-    let tainted = x86_blocks::tainted_ranges(&tables.unresolved, &function_starts, &region);
+    let tainted = x86_blocks::tainted_ranges(
+        &tables.unresolved,
+        &function_starts,
+        &region,
+        &x86_blocks::Parts {
+            sweep: &swept,
+            referenced: None,
+            named: &[],
+        },
+    );
 
     // A block ends at any entry or boundary.
     let mut leaders = entries.clone();
