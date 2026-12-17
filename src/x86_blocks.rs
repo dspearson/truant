@@ -813,8 +813,8 @@ impl Table {
 /// A jump through a plain pointer (`jmp [rip+x]`, `jmp [reg+disp]`) is a tail call, not a
 /// switch, and is ignored.
 ///
-/// `entered` is where the file says the text is entered from elsewhere (the seeds of
-/// the sweep). `other_code` is where the file has code besides the text, as
+/// `entered` is where the text is entered from elsewhere: where the file says so (the
+/// seeds of the sweep), and what code in another section branches to, calls or names. `other_code` is where the file has code besides the text, as
 /// `[start, end)`. A function that was split (by BOLT, say) has the entries for its cold
 /// parts there, in between those for the text: such an entry does not end the table.
 pub fn resolve_jump_tables(
@@ -2387,7 +2387,11 @@ pub fn reached_from(
     let index_of = |va: u64| insns.binary_search_by_key(&va, |i| i.ip()).ok();
     let entered = |instr: &Instruction| direct_target(instr).filter(|&a| text.contains(a));
 
-    let flow = Flow::new(sweep, text, seeds);
+    // A place that the code of another section enters or names is come to with values
+    // that are not known, like one that the file says is entered: the walk back from a
+    // jump through a table ends there.
+    let ways_in: BTreeSet<u64> = seeds.union(&other.names).copied().collect();
+    let flow = Flow::new(sweep, text, &ways_in);
     flow.note_tables(Some((scan.image, other_code)));
     let mut reached = vec![false; insns.len()];
     let mut tables = JumpTables::default();

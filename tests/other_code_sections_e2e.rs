@@ -510,3 +510,61 @@ fn a_part_in_another_section_that_a_table_leads_to_belongs_to_the_function_of_th
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+const ENTERED_SRC: &str = include_str!("fixtures/dispatch_entered_from_elsewhere.c");
+
+/// A place that code in another section jumps to is come to with values that are not
+/// known: the other section may have put the address of another table into the register
+/// that the jump behind that place goes through. Such a jump is not resolved by the
+/// table that the instructions of the text name. So it is in a file that names its
+/// functions and in one that names too little of its text.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_jump_behind_a_place_that_another_section_enters_is_not_resolved_by_the_text_alone() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    let no_tables: &[&str] = &["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"];
+    for (tables, names_its_functions) in [(&[][..], true), (no_tables, false)] {
+        for pie in ["-no-pie", "-pie"] {
+            let what = format!("{pie}, names its functions: {names_its_functions}");
+            let dir = test_dir();
+            let flags = [&["-O1", pie], tables].concat();
+            let linked = compile_bin_flags(dir.path(), "entered", ENTERED_SRC, &flags);
+            // (Without its symbols, the file that has no unwind tables for most of its
+            // code names too little of it.)
+            let original = if names_its_functions {
+                assert_names_its_functions(&linked, &what);
+                linked
+            } else {
+                let stripped = without_names(&linked);
+                let image = std::fs::read(&stripped).unwrap();
+                let elf = goblin::elf::Elf::parse(&image).unwrap();
+                let text = elf
+                    .section_headers
+                    .iter()
+                    .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".text"))
+                    .expect("a .text section");
+                let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
+                let named = truant::elf_targets::named_function_ranges(&image, start, end);
+                assert!(
+                    truant::elf_targets::between_functions(named, start, end).is_none(),
+                    "{what}: the file names its functions"
+                );
+                stripped
+            };
+            let want = run_capture(&original, &[]);
+            assert!(
+                String::from_utf8_lossy(&want.stdout).ends_with("10 99 30 99\n")
+                    && want.code == Some(0),
+                "{what}, the original: {}",
+                want.describe()
+            );
+            let rewritten = dir.path().join("entered.cov");
+            let result = rewrite_coverage(&original, &rewritten);
+            assert!(result.blocks_instrumented > 0, "{what}");
+            assert_same_behaviour(&original, &rewritten, &[]);
+        }
+    }
+}

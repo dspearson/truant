@@ -358,9 +358,13 @@ pub fn find_basic_blocks(
                 &region,
                 absolute_addresses,
             ));
+            // (A place that code in another section enters or names is come to with
+            // values that are not known, like one that the file says is entered.)
+            let entered: BTreeSet<u64> =
+                hints.seeds.union(&from_other_code.names).copied().collect();
             of_the_whole_sweep = x86_blocks::resolve_jump_tables(
                 &swept,
-                &hints.seeds,
+                &entered,
                 &region,
                 &image,
                 &other_code_ranges,
