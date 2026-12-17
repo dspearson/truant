@@ -648,9 +648,11 @@ fn collect_in(
 }
 
 /// The parts of functions that the names of `elf` tell, in the sections `code` of it:
-/// `(start of the part, start of the function)` for every symbol `f.cold`, `f.cold.N` or
-/// `f.warm`, which is what GCC, LLVM and BOLT call the parts of `f` that seldom run, and
-/// every symbol `f`. The part and the function need not lie in one section.
+/// `(start of the part, start of the function)` for every symbol that is named as a part
+/// of `f` ([`name_of_the_whole`]: `f.cold`, `f.cold.N` and `f.warm`, which is what GCC,
+/// LLVM and BOLT call the parts that seldom run, and the parts that LLVM makes of
+/// basic-block sections) and every symbol `f`. The part and the function need not lie in
+/// one section.
 /// (Two functions of a file can have one name, when they are local to two of its sources:
 /// the part is taken for a part of each, which costs a little and risks nothing.)
 pub fn parts_by_name(elf: &Elf, code: &[TextRegion]) -> Vec<(u64, u64)> {
@@ -677,18 +679,25 @@ pub fn parts_by_name(elf: &Elf, code: &[TextRegion]) -> Vec<(u64, u64)> {
 }
 
 /// The name of the function that the symbol `name` is a part of, if it is the name of a
-/// part: `f` for `f.cold`, for `f.cold.7` and for `f.warm`.
+/// part: `f` for `f.cold`, for `f.cold.7` and for `f.warm`; and for `f.__part.7` and
+/// `f.eh`, which is what LLVM calls the parts of a function whose basic blocks it puts
+/// into sections of their own (`-fbasic-block-sections`).
 fn name_of_the_whole(name: &str) -> Option<&str> {
-    if let Some(whole) = name.strip_suffix(".warm") {
-        return (!whole.is_empty()).then_some(whole);
+    for suffix in [".warm", ".eh"] {
+        if let Some(whole) = name.strip_suffix(suffix) {
+            return (!whole.is_empty()).then_some(whole);
+        }
+    }
+    let numbered = |number: &str| number.bytes().all(|byte| byte.is_ascii_digit());
+    if let Some((whole, number)) = name.rsplit_once(".__part.") {
+        return (!whole.is_empty() && !number.is_empty() && numbered(number)).then_some(whole);
     }
     let (whole, number) = match name.rsplit_once(".cold") {
         Some((whole, "")) => (whole, ""),
         Some((whole, rest)) => (whole, rest.strip_prefix('.')?),
         None => return None,
     };
-    let numbered = number.bytes().all(|byte| byte.is_ascii_digit());
-    (!whole.is_empty() && numbered).then_some(whole)
+    (!whole.is_empty() && numbered(number)).then_some(whole)
 }
 
 /// Calls `found` with every 64-bit word of the data that `file` is loaded with: of each of
@@ -1790,6 +1799,9 @@ mod tests {
             ("copy.isra.0.cold", Some("copy.isra.0")),
             ("_ZN3foo3barEv.cold.12", Some("_ZN3foo3barEv")),
             ("walk.warm", Some("walk")),
+            ("walk.__part.3", Some("walk")),
+            ("_ZN3foo3barEv.__part.12", Some("_ZN3foo3barEv")),
+            ("walk.eh", Some("walk")),
             // Not the name of a part.
             ("main", None),
             ("cold", None),
@@ -1800,6 +1812,12 @@ mod tests {
             ("main.cold.1.2", None),
             ("main.part.0", None),
             (".warm", None),
+            (".eh", None),
+            (".__part.1", None),
+            ("walk.__part.", None),
+            ("walk.__part.x", None),
+            ("walk.__part.1.2", None),
+            ("walk.ehs", None),
             ("main.warm.1", None),
             ("main.warmer", None),
         ] {

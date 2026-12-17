@@ -777,13 +777,15 @@ Things to know:
   `f.cold` with GCC and LLVM; BOLT does it to whole programs), and each part has its own symbol
   and its own entry in the unwind tables: two functions, to whoever reads those. A jump table of
   the function names places in both. The parts are found by their names, where the file has
-  names; by a jump from one range into the interior of another, which compilers write only
-  between the parts of one function; and by a jump to the start of a range that nothing refers
-  to as to a function (nothing calls it, nothing in the data points at it, the code does not
-  take its address, the file does not export it). A jump through a table that was read is a
-  jump to every place the table names, for these rules: the second part of a function can be
-  reached through such a table alone, and have a jump of its own whose targets are not known
-  and lie in the first. A range that is no function, and that no function leads to in these
+  names (`f.cold`, `f.cold.N` and `f.warm`, and the `f.__part.N` and `f.eh` of a compiler that
+  lays out basic blocks one by one); by a jump from one range into the interior of another, which
+  compilers write only between the parts of one function; and by a jump to the start of a range
+  that nothing refers to as to a function (nothing calls it, nothing in the data points at it,
+  the code does not take its address, the file does not export it). A jump through a table that
+  was read is a jump to every place the table names, for these rules: the second part of a
+  function can be reached through such a table alone, and have a jump of its own whose targets
+  are not known and lie in the first. A range that is no function, and that no function leads
+  to in these
   ways, may be a part of any function, reached through a table alone: it is patched one
   instruction at a time whenever the file has a jump whose targets are not known. That two
   such ranges are joined with each other says nothing of whose parts they are (a function in
