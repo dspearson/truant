@@ -783,11 +783,13 @@ Things to know:
   take its address, the file does not export it). A jump through a table that was read is a
   jump to every place the table names, for these rules: the second part of a function can be
   reached through such a table alone, and have a jump of its own whose targets are not known
-  and lie in the first. A range that nothing refers to, and that no
-  jump and no name joins with another, may be a part of any function, reached through a table
-  alone: it is patched one instruction at a time whenever the text has a jump whose targets are
-  not known. That is so for ELF files on x86-64; in PE and Mach-O files only the jump into the
-  interior counts, and no table does.
+  and lie in the first. A range that is no function, and that no function leads to in these
+  ways, may be a part of any function, reached through a table alone: it is patched one
+  instruction at a time whenever the file has a jump whose targets are not known. That two
+  such ranges are joined with each other says nothing of whose parts they are (a function in
+  three parts has two that only its table leads to), and a range that jumps to the start of
+  another is not accounted for by that. That is so for ELF files on x86-64; in PE and Mach-O
+  files only the jump into the interior counts, and no table does.
   The parts need not lie in one section. Where BOLT, or a link with
   `-z keep-text-section-prefix`, has put the part that seldom runs into a section of its own,
   the ranges of that section are joined with those of `.text` by the same rules: its jumps, its
@@ -1280,7 +1282,7 @@ behind a pipe from being started.
 | `feature_parity` | Code generator parity across x86_64/AArch64, ELF/Mach-O |
 | `hook_e2e`, `hook_unit` | Live hook verification (pre/post/replace/return/conditional/toggle/chained/library), modes, symbol resolution |
 | `corpus_e2e` | 24 binary shapes x 7 hook types (~170 combos), multiple optimisation levels, rewrites of system binaries |
-| `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, a function in two parts of which one has a jump of unknown targets (and one whose second part only a jump table leads to), a table of code pointers whose relocations are packed (`DT_RELR`) or that lies in the segment of the code, hooks combined with coverage and persistent mode, a choice of blocks of which a hook leaves none |
+| `unwind_e2e`, `indirect_targets_e2e`, `patch_plan_e2e` | C++ exceptions and Rust panics through instrumented code, jump tables and computed gotos, a function in two parts of which one has a jump of unknown targets (one whose second part only a jump table leads to, and one in three parts), a table of code pointers whose relocations are packed (`DT_RELR`) or that lies in the segment of the code, hooks combined with coverage and persistent mode, a choice of blocks of which a hook leaves none |
 | `other_code_sections_e2e` | A function with a part in another code section (the layout of BOLT and of `-z keep-text-section-prefix`): the part that comes back into the text, the jump table that names both kinds of part, a table and a constant in `.text` that only the other section reads, a function whose jump through a table stands in the other section (reached by a jump, or through a table of the text alone), which jumps to a function there and which to a part (told by what the data points at, what the code calls and what it takes the address of, and by names), and what is said about code that is not instrumented |
 | `reach_e2e`, `output_safety_e2e`, `phdr_e2e`, `second_pass_e2e`, `cli_e2e` | Layouts the rewrite must refuse, validated and atomic output with the permissions the umask leaves, damaged dynamic sections and section headers that disagree with the segments, binaries without a `PT_NOTE`, with their note entry or their only spare entry in front of the loadable segments, with a full program header table (full for the header's count, for the 64 KiB that Linux starts and for the page that Linux up to 6.16 starts, with programs made by hand to show what the kernel here does), with a table that ends its segment, or without a spare dynamic entry, a program and a library that look up their own build ID (with several note entries, and with the one that most libraries have: two segments share an entry then, and the table says what it did), rewriting an already rewritten binary, command-line behaviour |
 | `appended_data_e2e` | A program that reads data appended to its own file (from the end of the file and behind its image) finds it after the rewrite: ELF natively, PE under Wine |

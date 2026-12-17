@@ -632,3 +632,49 @@ fn a_part_that_a_table_leads_to_belongs_to_the_function_of_the_jump() {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+const THREE_PARTS_SRC: &str = include_str!("fixtures/function_in_three_parts.c");
+
+/// Two parts of a function that are reached through its jump table alone and are joined
+/// with each other (one jumps to the start of the other, or into its middle) are parts
+/// of a function that is not known, both of them: that they are joined says nothing of
+/// whose parts they are. They are patched an instruction at a time whenever a jump has
+/// unknown targets.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn parts_that_are_joined_with_each_other_alone_are_parts_of_any_function() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    // How the second part goes on in the third, and what the program prints for it.
+    let builds: [(&[&str], &str); 2] = [(&[], "10 47 99\n"), (&["-DINTO_THE_MIDDLE"], "10 5 99\n")];
+    for (flags, printed) in builds {
+        for names in [true, false] {
+            for pie in ["-no-pie", "-pie"] {
+                let what = format!("{flags:?} {pie}, names: {names}");
+                let dir = test_dir();
+                let flags = [&["-O1", pie], flags].concat();
+                let linked = compile_bin_flags(dir.path(), "three", THREE_PARTS_SRC, &flags);
+                let original = if names {
+                    linked
+                } else {
+                    without_names(&linked)
+                };
+                assert_names_its_functions(&original, &what);
+                let want = run_capture(&original, &[]);
+                assert!(
+                    String::from_utf8_lossy(&want.stdout).ends_with(printed)
+                        && want.code == Some(0),
+                    "{what}, the original: {}",
+                    want.describe()
+                );
+
+                let rewritten = dir.path().join("three.cov");
+                let result = rewrite_coverage(&original, &rewritten);
+                assert!(result.blocks_instrumented > 0, "{what}");
+                assert_same_behaviour(&original, &rewritten, &[]);
+            }
+        }
+    }
+}

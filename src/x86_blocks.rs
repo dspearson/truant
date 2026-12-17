@@ -1873,10 +1873,14 @@ pub struct Parts<'a> {
 /// * when one jumps to the start of the other and nothing refers to that start as to a
 ///   function: it is not called and not among `parts.referenced`.
 ///
-/// And a range that nothing refers to and nothing jumps to or from in those ways is
-/// either never run or a part that is reached through a jump table alone. Whose part, is
-/// not known: it counts with every function whose jump has unknown targets. What lies in
-/// front of the first start of a section is a range like the others.
+/// And a range that is no function, and that no function leads to, is either never run or
+/// a part that is reached through a jump table alone. Whose part, is not known: it counts
+/// with every function whose jump has unknown targets. A function leads to the ranges it
+/// is joined with by a jump into an interior or by a name, and to the range whose start it
+/// jumps to; and those lead on in the same way. A range that jumps to the start of
+/// another is not led to by that, whatever the other is; and two ranges that are joined
+/// with each other and with no function are parts of one that is not known, both. What
+/// lies in front of the first start of a section is a range like the others.
 pub fn tainted_ranges(
     unresolved: &[u64],
     function_starts: &BTreeSet<u64>,
@@ -1921,8 +1925,9 @@ pub fn tainted_ranges(
         let (one, other) = (head_of(head, one), head_of(head, other));
         head[one] = other;
     }
-    // The ranges that a jump or a name joins with another.
-    let mut linked = vec![false; ranges.len()];
+    // What tells whose part a range is: (a range, one that is a part of whatever the
+    // first is a part of).
+    let mut leads: Vec<(usize, usize)> = Vec::new();
     let mut called = vec![false; ranges.len()];
     // The jumps from one range to the start of another: (the range jumped to, from).
     let mut to_a_start: Vec<(usize, usize)> = Vec::new();
@@ -1942,8 +1947,8 @@ pub fn tainted_ranges(
         } else if from != to && at_the_start {
             to_a_start.push((to, from));
         } else if from != to {
-            linked[from] = true;
-            linked[to] = true;
+            leads.push((from, to));
+            leads.push((to, from));
             join(&mut head, from, to);
         }
     }
@@ -1954,8 +1959,8 @@ pub fn tainted_ranges(
     }
     for &(one, other) in parts.named {
         if let (Some(one), Some(other)) = (range_of(one), range_of(other)) {
-            linked[one] = true;
-            linked[other] = true;
+            leads.push((one, other));
+            leads.push((other, one));
             join(&mut head, one, other);
         }
     }
@@ -1964,13 +1969,29 @@ pub fn tainted_ranges(
         let a_function = |range: usize| called[range] || referenced.contains(&ranges[range].0);
         for (to, from) in to_a_start {
             if !a_function(to) {
-                linked[to] = true;
+                leads.push((from, to));
                 join(&mut head, to, from);
             }
         }
-        for range in 0..ranges.len() {
-            alone[range] = !a_function(range) && !linked[range];
+        // The ranges that are accounted for: the functions, and what they lead to.
+        leads.sort_unstable();
+        let mut accounted: Vec<bool> = (0..ranges.len()).map(a_function).collect();
+        let mut work: Vec<usize> = (0..ranges.len())
+            .filter(|&range| accounted[range])
+            .collect();
+        while let Some(range) = work.pop() {
+            let first = leads.partition_point(|&(from, _)| from < range);
+            let led_to = leads[first..]
+                .iter()
+                .take_while(|&&(from, _)| from == range);
+            for &(_, to) in led_to {
+                if !accounted[to] {
+                    accounted[to] = true;
+                    work.push(to);
+                }
+            }
         }
+        alone = accounted.iter().map(|&accounted| !accounted).collect();
     }
 
     let with_the_jump: BTreeSet<usize> = unresolved
@@ -5832,6 +5853,43 @@ mod tests {
         assert_eq!(parts_tainted(&called, Some(&[0, 1, 2]), &[]), [0]);
         let joined: [(usize, &[u8]); 1] = [(0x44, &goes(&JMP, 0x44, 0x68))];
         assert_eq!(parts_tainted(&joined, Some(&[0, 1, 2]), &[]), [0]);
+    }
+
+    /// What accounts for a range is a function that leads to it. Two ranges that are
+    /// joined with each other and with no function are parts of one that is not known,
+    /// both of them.
+    #[test]
+    fn a_range_is_accounted_for_by_a_function_that_leads_to_it() {
+        // The third range jumps into the interior of the fourth, or the fourth into
+        // that of the third: either is a function, or neither.
+        let into: [(usize, &[u8]); 1] = [(0x44, &goes(&JMP, 0x44, 0x68))];
+        let back: [(usize, &[u8]); 1] = [(0x64, &goes(&JMP, 0x64, 0x48))];
+        for joined in [into, back] {
+            assert_eq!(parts_tainted(&joined, Some(&[0, 1, 2]), &[]), [0]);
+            assert_eq!(parts_tainted(&joined, Some(&[0, 1, 3]), &[]), [0]);
+            assert_eq!(parts_tainted(&joined, Some(&[0, 1]), &[]), [0, 2, 3]);
+        }
+        // So with a name.
+        assert_eq!(parts_tainted(&[], Some(&[0, 1, 2]), &[(3, 2)]), [0]);
+        assert_eq!(parts_tainted(&[], Some(&[0, 1, 3]), &[(3, 2)]), [0]);
+        assert_eq!(parts_tainted(&[], Some(&[0, 1]), &[(3, 2)]), [0, 2, 3]);
+
+        // The range that jumps to the start of another leads to it, if it is led to
+        // itself.
+        let to_the_start: [(usize, &[u8]); 1] = [(0x44, &goes(&JMP, 0x44, 0x60))];
+        assert_eq!(parts_tainted(&to_the_start, Some(&[0, 1, 2]), &[]), [0]);
+        assert_eq!(parts_tainted(&to_the_start, Some(&[0, 1]), &[]), [0, 2, 3]);
+        // It is not led to by the range it jumps to: the second range, a function, jumps
+        // to the start of the fourth as well, which says nothing of the third.
+        let two: [(usize, &[u8]); 2] = [to_the_start[0], (0x24, &goes(&JNE, 0x24, 0x60))];
+        assert_eq!(parts_tainted(&two, Some(&[0, 1]), &[]), [0, 2]);
+        // And so on from range to range: the second leads to the third, that to the
+        // fourth.
+        let chain: [(usize, &[u8]); 2] = [
+            (0x24, &goes(&JMP, 0x24, 0x40)),
+            (0x44, &goes(&JMP, 0x44, 0x60)),
+        ];
+        assert_eq!(parts_tainted(&chain, Some(&[0, 1]), &[]), [0]);
     }
 
     /// The ranges of the text that are tainted, by their number, in a file with a second
