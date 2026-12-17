@@ -678,3 +678,88 @@ fn parts_that_are_joined_with_each_other_alone_are_parts_of_any_function() {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+const CONSTANT_SRC: &str = include_str!("fixtures/constant_that_reads_as_code.c");
+
+/// What says that a range is a function, or whose part it is, is taken from code alone.
+/// A constant that lies behind a function and reads as a call of the start of a part, as
+/// a jump into its middle or as a jump to its start says nothing: the part is still one
+/// that only the jump table leads to, and is patched an instruction at a time. So it is
+/// when the constant lies in a code section of its own, and in a file that names too
+/// little of its text, where the code that is certain is what the known entries lead to.
+/// A call that is code makes a function of what it calls in each of them.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_constant_that_reads_as_a_call_makes_no_function_of_a_part() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    let no_tables: &[&str] = &["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"];
+    // The flags of a build, and whether the file names its functions.
+    let builds: [(&[&str], bool); 6] = [
+        (&["-DLOOKS_LIKE_A_CALL"], true),
+        (&["-DLOOKS_LIKE_A_JUMP"], true),
+        (&["-DLOOKS_LIKE_A_JUMP_TO_THE_START"], true),
+        (&["-DLOOKS_LIKE_A_CALL", "-DELSEWHERE"], true),
+        (&["-DLOOKS_LIKE_A_JUMP", "-DELSEWHERE"], true),
+        (&[&["-DLOOKS_LIKE_A_CALL"], no_tables].concat(), false),
+    ];
+    for (flags, names_its_functions) in builds {
+        for pie in ["-no-pie", "-pie"] {
+            let what = format!("{flags:?} {pie}");
+            let dir = test_dir();
+            let flags = [&["-O1", pie], flags].concat();
+            let linked = compile_bin_flags(dir.path(), "constant", CONSTANT_SRC, &flags);
+            let original = without_names(&linked);
+            if names_its_functions {
+                assert_names_its_functions(&original, &what);
+            } else {
+                let image = std::fs::read(&original).unwrap();
+                let elf = goblin::elf::Elf::parse(&image).unwrap();
+                let text = elf
+                    .section_headers
+                    .iter()
+                    .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".text"))
+                    .expect("a .text section");
+                let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
+                let named = truant::elf_targets::named_function_ranges(&image, start, end);
+                assert!(
+                    truant::elf_targets::between_functions(named, start, end).is_none(),
+                    "{what}: the file names its functions"
+                );
+            }
+            let want = run_capture(&original, &[]);
+            assert!(
+                String::from_utf8_lossy(&want.stdout).ends_with("10 99 7 7\n")
+                    && want.code == Some(0),
+                "{what}, the original: {}",
+                want.describe()
+            );
+
+            let rewritten = dir.path().join("constant.cov");
+            let result = rewrite_coverage(&original, &rewritten);
+            assert!(result.blocks_instrumented > 0, "{what}");
+            assert_same_behaviour(&original, &rewritten, &[]);
+
+            // `quiet` is called by code, and is patched like a function: over its two
+            // first instructions. (Not where it lies in the other section, which is
+            // not patched.)
+            if flags.contains(&"-DELSEWHERE") {
+                continue;
+            }
+            let before = std::fs::read(&original).unwrap();
+            let after = std::fs::read(&rewritten).unwrap();
+            let elf = goblin::elf::Elf::parse(&before).unwrap();
+            let va = address_of(&linked, "quiet");
+            let segment = elf
+                .program_headers
+                .iter()
+                .find(|ph| (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&va))
+                .expect("the function is in a segment");
+            let at = (va - segment.p_vaddr + segment.p_offset) as usize;
+            assert_eq!(before[at], 0x31, "{what}: quiet begins with xor");
+            assert_eq!(after[at], 0xE9, "{what}: quiet has no patch at its start");
+        }
+    }
+}

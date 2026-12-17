@@ -443,6 +443,7 @@ pub fn find_basic_blocks_pe(
             referenced: None,
             named: &[],
             cases: &[],
+            certain: None,
             elsewhere: &[],
             from_elsewhere: &x86_blocks::FromOtherCode::default(),
         },

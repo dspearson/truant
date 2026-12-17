@@ -297,6 +297,14 @@ pub fn find_basic_blocks(
     for other_hints in &hints_of_others {
         function_starts.extend(other_hints.function_starts.iter().copied());
     }
+    // Where code stands for certain in the other sections: in what the file names as a
+    // function there.
+    let named_elsewhere = Ranges::new(
+        hints_of_others
+            .iter()
+            .flat_map(|other_hints| other_hints.function_ranges.iter().copied())
+            .collect(),
+    );
     let mut from_other_code = x86_blocks::FromOtherCode::default();
     for (other, other_hints) in other_code.iter().zip(&hints_of_others) {
         let bytes = &data[other.region.file_offset..other.region.file_offset + other.region.size];
@@ -306,6 +314,7 @@ pub fn find_basic_blocks(
             other.region.va,
             &other_hints.seeds,
             &function_starts,
+            &|at| named_elsewhere.contains(at),
         ));
     }
     // A tracer writes a breakpoint over a tracing probe.
@@ -375,6 +384,19 @@ pub fn find_basic_blocks(
         ));
     }
     referenced.extend(from_other_code.takes.iter().copied());
+    // What says that a range is a function, or whose part it is, is taken from code that
+    // is certain: from what the file names as a function, and in a file that names few
+    // functions from what its known entries lead to.
+    let named_in_text = Ranges::new(hints.function_ranges.clone());
+    let certain = |at: u64| {
+        if !region.contains(at) {
+            named_elsewhere.contains(at)
+        } else if let Some(reached) = &reached {
+            reached.reaches(&swept, at)
+        } else {
+            named_in_text.contains(at)
+        }
+    };
     let tainted = x86_blocks::tainted_ranges(
         &tables.unresolved,
         &function_starts,
@@ -384,6 +406,7 @@ pub fn find_basic_blocks(
             referenced: Some(&referenced),
             named: &elf_targets::parts_by_name(&elf, &regions),
             cases: &tables.cases,
+            certain: Some(&certain),
             elsewhere: &other_code_ranges,
             from_elsewhere: &from_other_code,
         },

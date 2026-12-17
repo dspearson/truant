@@ -581,7 +581,8 @@ pub struct FromOtherCode {
     /// function start to the next.) They say which ranges of the file are parts of one
     /// function ([`tainted_ranges`]).
     pub jumps: Vec<(u64, u64)>,
-    /// What it calls, in the text and in the code of other sections.
+    /// What it calls, in the text and in the code of other sections, where the call
+    /// stands in code that is certain.
     pub calls: BTreeSet<u64>,
     /// The addresses of code that it takes, in the text and in other sections, as
     /// [`code_pointer_targets`] are those that the code of the text takes.
@@ -629,13 +630,17 @@ impl FromOtherCode {
 /// to start code (functions, landing pads), where decoding resumes after bytes that are
 /// no instruction. `function_starts` are the starts of the functions of the file: a jump
 /// that stays between two of them says nothing about the parts of functions, and is not
-/// kept. Nothing of the section is kept but the addresses.
+/// kept. `certain` says where code stands for certain in the section (what the file names
+/// as a function): the section is decoded from end to end, and a call that is read out of
+/// what may be data makes no function of what it names. Nothing of the section is kept
+/// but the addresses.
 pub fn targets_from_other_code(
     scan: &OtherCodeScan<'_>,
     code: &[u8],
     va: u64,
     seeds: &BTreeSet<u64>,
     function_starts: &BTreeSet<u64>,
+    certain: &dyn Fn(u64) -> bool,
 ) -> FromOtherCode {
     let text = scan.text;
     let other_code = Ranges::new(scan.other_code.to_vec());
@@ -689,7 +694,9 @@ pub fn targets_from_other_code(
         // Where it goes from one range of the code of the file to another.
         if branches && (text.contains(target) || other_code.contains(target)) {
             if instr.flow_control() == FlowControl::Call {
-                found.calls.insert(target);
+                if certain(instr.ip()) {
+                    found.calls.insert(target);
+                }
             } else if !range.contains(&target) {
                 found.jumps.push((instr.ip(), target));
             }
@@ -1838,6 +1845,14 @@ pub struct Parts<'a> {
     /// table names ([`JumpTables::cases`]). Each counts as a jump from the one to the
     /// other.
     pub cases: &'a [(u64, u64)],
+    /// Where code stands for certain: what the file names as a function, or, in a file
+    /// that names few, what its known entries lead to. The text is decoded from end to
+    /// end, and so is the code elsewhere, and what lies between the functions decodes as
+    /// instructions like everything does. A call that is read there makes no function of
+    /// what it names, and a jump that is read there does not tell whose part a range
+    /// is: only what comes from certain code lessens what is patched an instruction at a
+    /// time. `None`: everything counts.
+    pub certain: Option<&'a dyn Fn(u64) -> bool>,
     /// Where the file has code besides the text, as `[start, end)`.
     pub elsewhere: &'a [(u64, u64)],
     /// What the code there does ([`targets_from_other_code`]): its jumps from one range
@@ -1872,6 +1887,11 @@ pub struct Parts<'a> {
 /// * when their names say so (`parts.named`);
 /// * when one jumps to the start of the other and nothing refers to that start as to a
 ///   function: it is not called and not among `parts.referenced`.
+///
+/// A jump joins two ranges wherever it is read, in code or in what may be data: that
+/// only adds to what is tainted. What makes a function of a range (a call of its start)
+/// and what leads from one range to another (below) counts only where it is read in code
+/// that is certain (`parts.certain`).
 ///
 /// And a range that is no function, and that no function leads to, is either never run or
 /// a part that is reached through a jump table alone. Whose part, is not known: it counts
@@ -1929,8 +1949,10 @@ pub fn tainted_ranges(
     // first is a part of).
     let mut leads: Vec<(usize, usize)> = Vec::new();
     let mut called = vec![false; ranges.len()];
-    // The jumps from one range to the start of another: (the range jumped to, from).
-    let mut to_a_start: Vec<(usize, usize)> = Vec::new();
+    let certain = |at: u64| parts.certain.is_none_or(|certain| certain(at));
+    // The jumps from one range to the start of another: (the range jumped to, from,
+    // whether the jump stands in code that is certain).
+    let mut to_a_start: Vec<(usize, usize, bool)> = Vec::new();
     let of_the_text = parts.sweep.instructions.iter().filter_map(|instr| {
         let is_call = instr.flow_control() == FlowControl::Call;
         Some((instr.ip(), direct_target(instr)?, is_call))
@@ -1943,12 +1965,14 @@ pub fn tainted_ranges(
         };
         let at_the_start = target == ranges[to].0;
         if is_call {
-            called[to] |= at_the_start;
+            called[to] |= at_the_start && certain(at);
         } else if from != to && at_the_start {
-            to_a_start.push((to, from));
+            to_a_start.push((to, from, certain(at)));
         } else if from != to {
-            leads.push((from, to));
-            leads.push((to, from));
+            if certain(at) {
+                leads.push((from, to));
+                leads.push((to, from));
+            }
             join(&mut head, from, to);
         }
     }
@@ -1967,9 +1991,11 @@ pub fn tainted_ranges(
     let mut alone = vec![false; ranges.len()];
     if let Some(referenced) = parts.referenced {
         let a_function = |range: usize| called[range] || referenced.contains(&ranges[range].0);
-        for (to, from) in to_a_start {
+        for (to, from, in_certain_code) in to_a_start {
             if !a_function(to) {
-                leads.push((from, to));
+                if in_certain_code {
+                    leads.push((from, to));
+                }
                 join(&mut head, to, from);
             }
         }
@@ -2051,6 +2077,15 @@ pub struct Reached {
 }
 
 impl Reached {
+    /// True if an instruction of `sweep`, which is the sweep that this was made of,
+    /// starts at `va` and is reached.
+    pub fn reaches(&self, sweep: &Sweep, va: u64) -> bool {
+        let index = sweep
+            .instructions
+            .binary_search_by_key(&va, |instr| instr.ip());
+        index.is_ok_and(|index| self.instructions[index])
+    }
+
     /// Entries and boundaries together, as [`Sweep::leaders`].
     pub fn leaders(&self) -> BTreeSet<u64> {
         self.entries.union(&self.boundaries).copied().collect()
@@ -3032,7 +3067,8 @@ mod tests {
             absolute_addresses: false,
         };
         let seeds: BTreeSet<u64> = [resume].into_iter().collect();
-        let found = targets_from_other_code(&scan, &other, other_va, &seeds, &no_seeds());
+        let found =
+            targets_from_other_code(&scan, &other, other_va, &seeds, &no_seeds(), &|_| true);
         assert_eq!(in_text(&found.names), vec![3, 5, 8, 9, 11, 12, 13]);
         // What it branches to and calls is entered. What it takes the address of, and
         // what a table names that the instructions in front of a jump name, may be.
@@ -3053,7 +3089,8 @@ mod tests {
         assert_eq!(found.unresolved, vec![other_va + other.len() as u64 - 2]);
 
         // Without the known start, decoding stops at the bytes that are no instruction.
-        let found = targets_from_other_code(&scan, &other, other_va, &no_seeds(), &no_seeds());
+        let found =
+            targets_from_other_code(&scan, &other, other_va, &no_seeds(), &no_seeds(), &|_| true);
         assert_eq!(in_text(&found.names), vec![3, 5, 8, 9]);
         assert_eq!(in_text(&found.enters), vec![3, 5, 8]);
         assert_eq!(in_text(&found.may_enter), vec![9]);
@@ -3116,7 +3153,7 @@ mod tests {
             bitness: 64,
             absolute_addresses: absolute,
         };
-        targets_from_other_code(&scan, other, OTHER_VA, seeds, &no_seeds())
+        targets_from_other_code(&scan, other, OTHER_VA, seeds, &no_seeds(), &|_| true)
     }
 
     /// A jump of the code in another section is kept when it leaves the range it stands
@@ -3160,7 +3197,8 @@ mod tests {
             absolute_addresses: false,
         };
         let starts: BTreeSet<u64> = [OTHER_VA, second, third].into_iter().collect();
-        let found = targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &starts);
+        let found =
+            targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &starts, &|_| true);
         assert_eq!(
             found.jumps,
             vec![
@@ -3180,12 +3218,20 @@ mod tests {
 
         // Where the file names no function, the section is one range: only what leaves
         // the section is kept.
-        let found = targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &no_seeds());
+        let found =
+            targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &no_seeds(), &|_| true);
         assert_eq!(found.jumps, vec![(OTHER_VA + 0x0b, third + 8)]);
         // And a function start that lies in front of the section, or behind it, bounds no
         // range of it.
+        // A call that is read where code is not certain is not kept. A jump is.
+        let certain = |at: u64| at >= second;
+        let found =
+            targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &starts, &certain);
+        assert!(found.calls.is_empty(), "{:x?}", found.calls);
+        assert_eq!(found.jumps.len(), 3);
         let outside: BTreeSet<u64> = [TEXT_VA, third + 0x10].into_iter().collect();
-        let found = targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &outside);
+        let found =
+            targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &outside, &|_| true);
         assert_eq!(found.jumps, vec![(OTHER_VA + 0x0b, third + 8)]);
     }
 
@@ -4808,6 +4854,7 @@ mod tests {
             referenced: None,
             named: &[],
             cases: &[],
+            certain: None,
             elsewhere: &[],
             from_elsewhere: &FromOtherCode::default(),
         };
@@ -5654,6 +5701,7 @@ mod tests {
             referenced: None,
             named: &[],
             cases: &[],
+            certain: None,
             elsewhere: &[],
             from_elsewhere: &FromOtherCode::default(),
         };
@@ -5716,6 +5764,7 @@ mod tests {
             referenced: referenced.as_ref(),
             named: &named,
             cases: &[],
+            certain: None,
             elsewhere: &[],
             from_elsewhere: &FromOtherCode::default(),
         };
@@ -5807,6 +5856,7 @@ mod tests {
                 referenced: Some(&referenced),
                 named: &[],
                 cases: &cases,
+                certain: None,
                 elsewhere: &[],
                 from_elsewhere: &FromOtherCode::default(),
             };
@@ -5828,6 +5878,58 @@ mod tests {
         // that the table is a list of.
         assert_eq!(tainted(&[(0x10, 0x20)], &everything), [0]);
         assert_eq!(tainted(&[(0x10, 0x20)], &[0, 2, 3]), [0, 1]);
+    }
+
+    /// A call makes a function of what it calls, and a jump leads from one range to
+    /// another, only where they stand in code that is certain. A jump joins two ranges
+    /// wherever it is read.
+    #[test]
+    fn what_is_read_outside_certain_code_accounts_for_nothing() {
+        // Four ranges as in [`parts_tainted`], of which the third is no code for
+        // certain, with the jump of unknown targets at `unknown`.
+        let tainted = |pieces: &[(usize, &[u8])], referenced: &[u64], unknown: usize| {
+            let mut code = vec![0xCCu8; 0x80];
+            for (at, bytes) in pieces {
+                code[*at..*at + bytes.len()].copy_from_slice(bytes);
+            }
+            code[unknown..unknown + 2].copy_from_slice(&[0xFF, 0xE0]); // jmp rax
+            let start_of = |range: u64| TEXT_VA + range * 0x20;
+            let starts: BTreeSet<u64> = (0..4).map(start_of).collect();
+            let swept = sweep(&code, TEXT_VA, 64, &starts);
+            let referenced: BTreeSet<u64> = referenced.iter().map(|&r| start_of(r)).collect();
+            let certain = |at: u64| !(start_of(2)..start_of(3)).contains(&at);
+            let parts = Parts {
+                sweep: &swept,
+                referenced: Some(&referenced),
+                named: &[],
+                cases: &[],
+                certain: Some(&certain),
+                elsewhere: &[],
+                from_elsewhere: &FromOtherCode::default(),
+            };
+            tainted_ranges(&[TEXT_VA + unknown as u64], &starts, &region(&code), &parts)
+                .into_iter()
+                .map(|(start, _)| (start - TEXT_VA) / 0x20)
+                .collect::<Vec<u64>>()
+        };
+        let functions: [u64; 3] = [0, 1, 2];
+        // A call from the third range makes no function of the fourth. One from the
+        // second does.
+        let call = |from: usize| goes(&CALL, from, 0x60);
+        assert_eq!(tainted(&[(0x44, &call(0x44))], &functions, 0), [0, 3]);
+        assert_eq!(tainted(&[(0x24, &call(0x24))], &functions, 0), [0]);
+        // A jump from there into the fourth, or to its start, does not lead to it.
+        for to in [0x68, 0x60] {
+            let jump = |from: usize| goes(&JMP, from, to);
+            assert_eq!(tainted(&[(0x44, &jump(0x44))], &functions, 0), [0, 3]);
+            assert_eq!(tainted(&[(0x24, &jump(0x24))], &functions, 0), [0]);
+        }
+        // It joins the two all the same: a jump of unknown targets in the third range
+        // counts for the fourth.
+        let everything: [u64; 4] = [0, 1, 2, 3];
+        let joined = goes(&JMP, 0x48, 0x68);
+        assert_eq!(tainted(&[(0x48, &joined)], &everything, 0x40), [2, 3]);
+        assert_eq!(tainted(&[], &everything, 0x40), [2]);
     }
 
     /// The names of the file join two ranges, whatever refers to them.
@@ -5929,7 +6031,8 @@ mod tests {
             bitness: 64,
             absolute_addresses: false,
         };
-        let from_elsewhere = targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &starts);
+        let from_elsewhere =
+            targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &starts, &|_| true);
         let unresolved: Vec<u64> = swept
             .instructions
             .iter()
@@ -5942,6 +6045,7 @@ mod tests {
             referenced: Some(&referenced),
             named: &[],
             cases: &[],
+            certain: None,
             elsewhere: &elsewhere,
             from_elsewhere: &from_elsewhere,
         };
