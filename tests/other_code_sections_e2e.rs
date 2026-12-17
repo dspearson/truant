@@ -302,3 +302,166 @@ fn a_constant_that_another_section_reads_is_not_patched() {
         );
     }
 }
+
+/// A function whose jump through a table is in another code section and whose cases are
+/// in the text: the table is one that the rewrite does not find (its entries count from
+/// the function, not from the table), and one case lies two bytes into a basic block.
+#[cfg(target_arch = "x86_64")]
+const DISPATCH_ELSEWHERE: &str = r#"#include <stdio.h>
+
+long spread(long i);
+
+/* spread(i): -1 for a negative i; else through a table that is read in the other section:
+ * 10, 99. The dispatch is in `cold_parts`, the cases are in .text. */
+__asm__(
+    "    .text\n"
+    "    .globl spread\n"
+    "    .type spread, @function\n"
+    "spread:\n"
+    "    .cfi_startproc\n"
+    "    test %rdi, %rdi\n"
+    "    jns  .Lspread_dispatch\n"
+    "    mov  $-1, %eax\n"
+    "    ret\n"
+    "    xor  %edx, %edx\n"         /* a basic block starts here, two bytes long ... */
+    ".Lspread_1:\n"
+    "    add  $99, %eax\n"          /* ... and the table names this */
+    "    ret\n"
+    ".Lspread_0:\n"
+    "    mov  $10, %eax\n"
+    "    ret\n"
+    "    .cfi_endproc\n"
+    "    .size spread, .-spread\n"
+    "\n"
+    "    .section cold_parts,\"ax\",@progbits\n"
+    ".Lspread_dispatch:\n"
+    "    lea  spread_table(%rip), %rdx\n"
+    "    movslq (%rdx,%rdi,4), %rcx\n"
+    "    lea  spread(%rip), %rax\n"   /* the entries count from the function */
+    "    add  %rax, %rcx\n"
+    "    xor  %eax, %eax\n"
+    "    jmp  *%rcx\n"
+    "\n"
+    "    .section .rodata\n"
+    "    .balign 4\n"
+    "spread_table:\n"
+    "    .long .Lspread_0 - spread\n"
+    "    .long .Lspread_1 - spread\n"
+    "    .text\n");
+
+int main(void) {
+    printf("%ld %ld %ld\n", spread(-1), spread(0), spread(1));
+    return 0;
+}
+"#;
+
+/// A jump of unknown targets in another code section is a jump of the function that the
+/// code there is a part of: the part in the text is patched an instruction at a time.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_jump_of_unknown_targets_in_another_section_counts_for_the_part_in_the_text() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    for pie in ["-no-pie", "-pie"] {
+        let dir = test_dir();
+        let original = compile_bin_flags(dir.path(), "spread", DISPATCH_ELSEWHERE, &["-O1", pie]);
+        let want = run_capture(&original, &[]);
+        assert_eq!(
+            (String::from_utf8_lossy(&want.stdout).as_ref(), want.code),
+            ("4294967295 10 99\n", Some(0)),
+            "{pie}, the original: {}",
+            want.describe()
+        );
+        let rewritten = dir.path().join("spread.cov");
+        let result = rewrite_coverage(&original, &rewritten);
+        assert!(result.blocks_instrumented > 0, "{pie}");
+        assert_same_behaviour(&original, &rewritten, &[]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+const ELSEWHERE_SRC: &str = include_str!("fixtures/functions_elsewhere.c");
+
+/// A jump from the text to the start of a range in another code section joins the two
+/// when nothing says that the range is a function, and only then. What says so: the data
+/// points at it, the code of the text or of its own section takes its address or calls
+/// it. A jump into the middle of a function there joins the text with that function and
+/// with no other of the section. And a name joins a function with its part there.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_function_in_another_section_is_told_from_a_part() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    for pie in ["-no-pie", "-pie"] {
+        for names in [true, false] {
+            let what = format!("{pie}, names: {names}");
+            let dir = test_dir();
+            let linked = compile_bin_flags(dir.path(), "elsewhere", ELSEWHERE_SRC, &["-O1", pie]);
+            let original = if names {
+                linked.clone()
+            } else {
+                without_names(&linked)
+            };
+            let want = run_capture(&original, &[]);
+            let printed = String::from_utf8_lossy(&want.stdout).into_owned();
+            assert!(
+                printed.ends_with("11 21 31\n41 51 61\n81 8 1\n40 50 1\n91\n")
+                    && want.code == Some(0),
+                "{what}, the original: {}",
+                want.describe()
+            );
+
+            let rewritten = dir.path().join("elsewhere.cov");
+            let result = rewrite_coverage(&original, &rewritten);
+            assert!(result.blocks_instrumented > 0, "{what}");
+            assert_same_behaviour(&original, &rewritten, &[]);
+
+            let before = std::fs::read(&original).unwrap();
+            let after = std::fs::read(&rewritten).unwrap();
+            let elf = goblin::elf::Elf::parse(&before).unwrap();
+            assert_names_its_functions(&original, &what);
+            // Whether the function `name` has a patch at its start: over its two first
+            // instructions, which are five bytes together.
+            let patched_at_its_start = |name: &str| {
+                let va = find_symbol_va(&linked, name).unwrap_or_else(|| panic!("no {name}"));
+                let segment = elf
+                    .program_headers
+                    .iter()
+                    .find(|ph| (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&va))
+                    .expect("the function is in a segment");
+                let at = (va - segment.p_vaddr + segment.p_offset) as usize;
+                assert_eq!(before[at], 0x31, "{what}: {name} begins with xor");
+                assert!(
+                    after[at] == 0xE9 || before[at..at + 5] == after[at..at + 5],
+                    "{what}: {name}"
+                );
+                after[at] == 0xE9
+            };
+            for name in [
+                "to_pointed_at",
+                "to_taken_in_text",
+                "to_taken_elsewhere",
+                "to_called_in_text",
+                "to_called_elsewhere",
+                "to_the_interior",
+            ] {
+                assert!(
+                    patched_at_its_start(name),
+                    "{what}: {name} goes to a function"
+                );
+            }
+            assert!(
+                !patched_at_its_start("to_nothing_refers"),
+                "{what}: nothing says that what it jumps to is a function"
+            );
+            assert!(
+                !patched_at_its_start("to_a_chain"),
+                "{what}: joined with the jump of unknown targets through two functions"
+            );
+            // The part of `named` is told by its name alone.
+            assert_eq!(patched_at_its_start("named"), !names, "{what}: named");
+        }
+    }
+}

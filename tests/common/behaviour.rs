@@ -36,6 +36,41 @@ pub fn require_tools(tools: &[&str]) -> bool {
     true
 }
 
+/// A copy of the program `linked` without its symbol table (`strip`), beside it. The
+/// addresses stay what they are.
+pub fn without_names(linked: &Path) -> PathBuf {
+    let stripped = linked.with_extension("stripped");
+    let status = Command::new("strip")
+        .arg("-o")
+        .arg(&stripped)
+        .arg(linked)
+        .status()
+        .expect("strip");
+    assert!(status.success(), "strip");
+    stripped
+}
+
+/// Asserts that the ELF program `file` names its functions: that its symbols and its
+/// unwind tables cover enough of `.text` for what lies between them to be left alone. (A
+/// file that names few functions is analysed by another rule, where only what is reached
+/// counts as code.)
+#[cfg(target_os = "linux")]
+pub fn assert_names_its_functions(file: &Path, what: &str) {
+    let image = std::fs::read(file).expect("read the program");
+    let elf = goblin::elf::Elf::parse(&image).expect("an ELF file");
+    let text = elf
+        .section_headers
+        .iter()
+        .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".text"))
+        .expect("a .text section");
+    let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
+    let named = truant::elf_targets::named_function_ranges(&image, start, end);
+    assert!(
+        truant::elf_targets::between_functions(named, start, end).is_some(),
+        "{what}: the file names too little"
+    );
+}
+
 /// Compile a C++ fixture with the host C++ compiler. `flags` carries optimisation and
 /// PIE choices (`-O2`, `-no-pie`, ...). Panics when compilation fails.
 pub fn compile_cxx(dir: &Path, suffix: &str, src: &str, flags: &[&str]) -> PathBuf {

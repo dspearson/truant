@@ -493,21 +493,22 @@ pub fn code_pointer_targets(
 ) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     for instr in instructions {
-        pointers_taken(instr, text, absolute_addresses, &mut out);
+        pointers_taken(instr, |a| text.contains(a), absolute_addresses, &mut out);
     }
     out
 }
 
-/// The addresses in `text` that `instr` takes (see [`code_pointer_targets`]).
+/// The addresses that `instr` takes, of those that lie `within` what is asked about (see
+/// [`code_pointer_targets`]).
 fn pointers_taken(
     instr: &Instruction,
-    text: &TextRegion,
+    within: impl Fn(u64) -> bool,
     absolute_addresses: bool,
     out: &mut BTreeSet<u64>,
 ) {
     if instr.mnemonic() == Mnemonic::Lea && instr.is_ip_rel_memory_operand() {
         let a = instr.ip_rel_memory_address();
-        if text.contains(a) {
+        if within(a) {
             out.insert(a);
         }
     }
@@ -518,7 +519,7 @@ fn pointers_taken(
         match instr.op_kind(op) {
             OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => {
                 let v = instr.immediate(op);
-                if text.contains(v) {
+                if within(v) {
                     out.insert(v);
                 }
             }
@@ -527,7 +528,7 @@ fn pointers_taken(
                     && instr.memory_index() == Register::None =>
             {
                 let v = instr.memory_displacement64();
-                if text.contains(v) {
+                if within(v) {
                     out.insert(v);
                 }
             }
@@ -575,6 +576,21 @@ pub struct FromOtherCode {
     /// constant that lies in the code is a constant whoever reads it (see
     /// [`read_as_data`]).
     pub reads: Vec<(u64, u64)>,
+    /// Its direct jumps that leave the range they stand in, for the text or for code in
+    /// another section: where the jump stands and where it goes. (A range runs from one
+    /// function start to the next.) They say which ranges of the file are parts of one
+    /// function ([`tainted_ranges`]).
+    pub jumps: Vec<(u64, u64)>,
+    /// What it calls, in the text and in the code of other sections.
+    pub calls: BTreeSet<u64>,
+    /// The addresses of code that it takes, in the text and in other sections, as
+    /// [`code_pointer_targets`] are those that the code of the text takes.
+    pub takes: BTreeSet<u64>,
+    /// Its indirect jumps through a table, by where they stand. Their targets are not
+    /// known: the tables that are read for them are every table that is named in front
+    /// of the jump, which is enough to keep clear of what they name and does not say
+    /// that the jump goes nowhere else.
+    pub unresolved: Vec<u64>,
 }
 
 impl FromOtherCode {
@@ -585,6 +601,10 @@ impl FromOtherCode {
         self.taken_by_lea.extend(other.taken_by_lea);
         self.names.extend(other.names);
         self.reads.extend(other.reads);
+        self.jumps.extend(other.jumps);
+        self.calls.extend(other.calls);
+        self.takes.extend(other.takes);
+        self.unresolved.extend(other.unresolved);
     }
 }
 
@@ -607,17 +627,23 @@ impl FromOtherCode {
 ///
 /// `code` is the other section, mapped at `va`; `seeds` are addresses in it that are known
 /// to start code (functions, landing pads), where decoding resumes after bytes that are
-/// no instruction. Nothing of the section is kept but the addresses.
+/// no instruction. `function_starts` are the starts of the functions of the file: a jump
+/// that stays between two of them says nothing about the parts of functions, and is not
+/// kept. Nothing of the section is kept but the addresses.
 pub fn targets_from_other_code(
     scan: &OtherCodeScan<'_>,
     code: &[u8],
     va: u64,
     seeds: &BTreeSet<u64>,
+    function_starts: &BTreeSet<u64>,
 ) -> FromOtherCode {
     let text = scan.text;
     let other_code = Ranges::new(scan.other_code.to_vec());
     let end = va.saturating_add(code.len() as u64);
     let mut found = FromOtherCode::default();
+    // The range that the instruction at hand stands in: from one function start to the
+    // next, within the section.
+    let mut range = va..va;
     // The instructions before the current one, for the search for a jump table.
     let mut lookback: Vec<Instruction> = Vec::with_capacity(2 * JUMP_LOOKBACK);
     // The addresses that were put into a register and of which it is not known yet what
@@ -650,8 +676,23 @@ pub fn targets_from_other_code(
             FlowControl::XbeginXabortXend => instr.mnemonic() == Mnemonic::Xbegin,
             _ => false,
         };
-        if branches && text.contains(instr.near_branch_target()) {
-            found.enters.insert(instr.near_branch_target());
+        if !range.contains(&here) {
+            let start = function_starts.range(..=here).next_back();
+            let next = function_starts.range(here + 1..).next();
+            range =
+                start.map_or(va, |&start| start.max(va))..next.map_or(end, |&next| next.min(end));
+        }
+        let target = instr.near_branch_target();
+        if branches && text.contains(target) {
+            found.enters.insert(target);
+        }
+        // Where it goes from one range of the code of the file to another.
+        if branches && (text.contains(target) || other_code.contains(target)) {
+            if instr.flow_control() == FlowControl::Call {
+                found.calls.insert(target);
+            } else if !range.contains(&target) {
+                found.jumps.push((instr.ip(), target));
+            }
         }
         // What this instruction does with the addresses that the ones before it took: one
         // that memory is read through is that of a table.
@@ -666,7 +707,12 @@ pub fn targets_from_other_code(
             }
             false
         });
-        pointers_taken(&instr, text, scan.absolute_addresses, &mut found.names);
+        pointers_taken(
+            &instr,
+            |address| text.contains(address) || other_code.contains(address),
+            scan.absolute_addresses,
+            &mut found.takes,
+        );
         found.reads.extend(read_of_the_text(&instr, text));
         if let Some(taken) = address_taken(&instr, text, scan.absolute_addresses) {
             if instr.mnemonic() == Mnemonic::Lea {
@@ -681,6 +727,7 @@ pub fn targets_from_other_code(
         }
         let recent = &lookback[lookback.len().saturating_sub(JUMP_LOOKBACK)..];
         if let Some(candidates) = table_candidates(&instr, recent, text) {
+            found.unresolved.push(instr.ip());
             for table in candidates {
                 let (entries, _) = read_table(
                     table,
@@ -702,6 +749,8 @@ pub fn targets_from_other_code(
     found
         .may_enter
         .extend(held.into_iter().map(|(address, ..)| address));
+    let of_the_text = found.takes.iter().filter(|&&taken| text.contains(taken));
+    found.names.extend(of_the_text.copied());
     found.names.extend(found.enters.iter().copied());
     found.names.extend(found.may_enter.iter().copied());
     found
@@ -1736,32 +1785,44 @@ fn read_table(
     (targets, read)
 }
 
-/// What is known of the ranges between the function starts of a text besides the starts,
-/// for [`tainted_ranges`].
+/// What is known of the ranges between the function starts of a file's code besides the
+/// starts, for [`tainted_ranges`].
 pub struct Parts<'a> {
     /// The sweep of the text, for the jumps and calls from one range to another.
     pub sweep: &'a Sweep,
     /// The starts that something refers to which is no jump: the entry point, what the
     /// data of the file points at, what the code takes the address of, what the file
-    /// exports, what code in other sections names. (What is called is found in the
-    /// sweep.) A range with such a start is a function of its own. `None` where the file
-    /// does not say: then only a jump into the interior of a range joins two ranges.
+    /// exports. (What is called is found in the sweep and in `from_elsewhere`.) A range
+    /// with such a start is a function of its own. `None` where the file does not say:
+    /// then only a jump into the interior of a range joins two ranges.
     pub referenced: Option<&'a BTreeSet<u64>>,
     /// Pairs of starts that the names of the file say are parts of one function (`f` and
     /// `f.cold`).
     pub named: &'a [(u64, u64)],
+    /// Where the file has code besides the text, as `[start, end)`.
+    pub elsewhere: &'a [(u64, u64)],
+    /// What the code there does ([`targets_from_other_code`]): its jumps from one range
+    /// to another, what it calls, and its jumps of unknown targets.
+    pub from_elsewhere: &'a FromOtherCode,
 }
 
 /// The functions containing an unresolved indirect jump, as `[start, end)` ranges, each
 /// with every part of it that has a start of its own.
 ///
 /// `function_starts` are the known function entry points, and a range runs from one start
-/// to the next (the first from the start of the text). A range need not be a function.
-/// Compilers split a function into the part that runs and the part that seldom does
-/// (`f` and `f.cold` with GCC and LLVM), and each part has its own symbol and its own
-/// entry in the unwind tables. A jump table of the function names places in both, so
-/// when the targets of its jump are not known, the rule that follows from that (a patch
-/// of one instruction, see [`EmitInput::tainted`]) has to hold in both.
+/// to the next. A range need not be a function. Compilers split a function into the part
+/// that runs and the part that seldom does (`f` and `f.cold` with GCC and LLVM), and each
+/// part has its own symbol and its own entry in the unwind tables. A jump table of the
+/// function names places in both, so when the targets of its jump are not known, the
+/// rule that follows from that (a patch of one instruction, see [`EmitInput::tainted`])
+/// has to hold in both.
+///
+/// Nor need the parts lie in one section: BOLT, and a link with
+/// `-z keep-text-section-prefix`, put the part that seldom runs into a section of its own.
+/// So the ranges are those of all the code of the file, of `parts.elsewhere` as of the
+/// text, and so are the starts and the jumps. Of the jumps through a table that the code
+/// elsewhere has, none has known targets: no table is looked for there. What is returned
+/// are the ranges of the text alone, which is all that is patched.
 ///
 /// Two ranges are parts of one function
 ///
@@ -1773,33 +1834,41 @@ pub struct Parts<'a> {
 ///
 /// And a range that nothing refers to and nothing jumps to or from in those ways is
 /// either never run or a part that is reached through a jump table alone. Whose part, is
-/// not known: it counts with every function whose jump has unknown targets.
+/// not known: it counts with every function whose jump has unknown targets. What lies in
+/// front of the first start of a section is a range like the others.
 pub fn tainted_ranges(
     unresolved: &[u64],
     function_starts: &BTreeSet<u64>,
     text: &TextRegion,
     parts: &Parts<'_>,
 ) -> Vec<(u64, u64)> {
-    if unresolved.is_empty() {
+    let elsewhere = parts.from_elsewhere;
+    if unresolved.is_empty() && elsewhere.unresolved.is_empty() {
         return Vec::new();
     }
-    let mut starts: Vec<u64> = function_starts
-        .range(text.va..text.end())
-        .copied()
-        .collect();
-    // What lies in front of the first start is a range of its own, and no part of anything.
-    let headless = starts.first() != Some(&text.va);
-    if headless {
-        starts.insert(0, text.va);
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for &(va, end) in std::iter::once(&(text.va, text.end())).chain(parts.elsewhere) {
+        let mut start = va;
+        for &next in function_starts.range(va..end) {
+            if start < next {
+                ranges.push((start, next));
+            }
+            start = next;
+        }
+        if start < end {
+            ranges.push((start, end));
+        }
     }
+    ranges.sort_unstable();
     let range_of = |va: u64| {
-        text.contains(va)
-            .then(|| starts.partition_point(|&start| start <= va) - 1)
+        let range = ranges
+            .partition_point(|&(start, _)| start <= va)
+            .checked_sub(1)?;
+        (va < ranges[range].1).then_some(range)
     };
-    let end_of = |range: usize| starts.get(range + 1).copied().unwrap_or(text.end());
 
     // The ranges that are parts of one function have one of them for their head.
-    let mut head: Vec<usize> = (0..starts.len()).collect();
+    let mut head: Vec<usize> = (0..ranges.len()).collect();
     fn head_of(head: &mut [usize], mut range: usize) -> usize {
         while head[range] != range {
             head[range] = head[head[range]];
@@ -1812,19 +1881,21 @@ pub fn tainted_ranges(
         head[one] = other;
     }
     // The ranges that a jump or a name joins with another.
-    let mut linked = vec![false; starts.len()];
-    let mut called = vec![false; starts.len()];
+    let mut linked = vec![false; ranges.len()];
+    let mut called = vec![false; ranges.len()];
     // The jumps from one range to the start of another: (the range jumped to, from).
     let mut to_a_start: Vec<(usize, usize)> = Vec::new();
-    for instr in &parts.sweep.instructions {
-        let Some(target) = direct_target(instr) else {
+    let of_the_text = parts.sweep.instructions.iter().filter_map(|instr| {
+        let is_call = instr.flow_control() == FlowControl::Call;
+        Some((instr.ip(), direct_target(instr)?, is_call))
+    });
+    let from_elsewhere = elsewhere.jumps.iter().map(|&(at, to)| (at, to, false));
+    for (at, target, is_call) in of_the_text.chain(from_elsewhere) {
+        let (Some(from), Some(to)) = (range_of(at), range_of(target)) else {
             continue;
         };
-        let (Some(from), Some(to)) = (range_of(instr.ip()), range_of(target)) else {
-            continue;
-        };
-        let at_the_start = target == starts[to];
-        if instr.flow_control() == FlowControl::Call {
+        let at_the_start = target == ranges[to].0;
+        if is_call {
             called[to] |= at_the_start;
         } else if from != to && at_the_start {
             to_a_start.push((to, from));
@@ -1834,6 +1905,11 @@ pub fn tainted_ranges(
             join(&mut head, from, to);
         }
     }
+    for &callee in &elsewhere.calls {
+        if let Some(to) = range_of(callee) {
+            called[to] |= callee == ranges[to].0;
+        }
+    }
     for &(one, other) in parts.named {
         if let (Some(one), Some(other)) = (range_of(one), range_of(other)) {
             linked[one] = true;
@@ -1841,30 +1917,30 @@ pub fn tainted_ranges(
             join(&mut head, one, other);
         }
     }
-    let mut alone = vec![false; starts.len()];
+    let mut alone = vec![false; ranges.len()];
     if let Some(referenced) = parts.referenced {
-        let a_function = |range: usize| {
-            called[range] || referenced.contains(&starts[range]) || (headless && range == 0)
-        };
+        let a_function = |range: usize| called[range] || referenced.contains(&ranges[range].0);
         for (to, from) in to_a_start {
             if !a_function(to) {
                 linked[to] = true;
                 join(&mut head, to, from);
             }
         }
-        for range in 0..starts.len() {
+        for range in 0..ranges.len() {
             alone[range] = !a_function(range) && !linked[range];
         }
     }
 
     let with_the_jump: BTreeSet<usize> = unresolved
         .iter()
+        .chain(&elsewhere.unresolved)
         .filter_map(|&jump| range_of(jump))
         .map(|range| head_of(&mut head, range))
         .collect();
-    (0..starts.len())
+    (0..ranges.len())
+        .filter(|&range| text.contains(ranges[range].0))
         .filter(|&range| alone[range] || with_the_jump.contains(&head_of(&mut head, range)))
-        .map(|range| (starts[range], end_of(range)))
+        .map(|range| ranges[range])
         .collect()
 }
 
@@ -2355,7 +2431,12 @@ pub fn reached_from(
     for (at, instr) in insns.iter().enumerate() {
         if !reached[at] {
             kept_clear.extend(entered(instr));
-            pointers_taken(instr, text, scan.absolute_addresses, &mut kept_clear);
+            pointers_taken(
+                instr,
+                |a| text.contains(a),
+                scan.absolute_addresses,
+                &mut kept_clear,
+            );
             // What is not reached is kept clear of, and so is whatever it may jump to.
             let lookback = &insns[at.saturating_sub(JUMP_LOOKBACK)..at];
             if let Some(candidates) = table_candidates(instr, lookback, text) {
@@ -2378,7 +2459,12 @@ pub fn reached_from(
             entries.insert(instr.ip());
         }
         entries.extend(entered(instr));
-        pointers_taken(instr, text, scan.absolute_addresses, &mut entries);
+        pointers_taken(
+            instr,
+            |a| text.contains(a),
+            scan.absolute_addresses,
+            &mut entries,
+        );
         if ends_block(instr) && text.contains(instr.next_ip()) {
             boundaries.insert(instr.next_ip());
         }
@@ -2843,16 +2929,28 @@ mod tests {
             absolute_addresses: false,
         };
         let seeds: BTreeSet<u64> = [resume].into_iter().collect();
-        let found = targets_from_other_code(&scan, &other, other_va, &seeds);
+        let found = targets_from_other_code(&scan, &other, other_va, &seeds, &no_seeds());
         assert_eq!(in_text(&found.names), vec![3, 5, 8, 9, 11, 12, 13]);
         // What it branches to and calls is entered. What it takes the address of, and
         // what a table names that the instructions in front of a jump name, may be.
         assert_eq!(in_text(&found.enters), vec![3, 5, 8, 11]);
         assert_eq!(in_text(&found.may_enter), vec![9, 12, 13]);
         assert_eq!(in_text(&found.taken_by_lea), vec![9]);
+        // For the parts of functions: what it calls and what it takes the address of, its
+        // jumps out of the range they stand in (here the section is one range), and its
+        // jump through a table, of which nothing is known.
+        assert_eq!(in_text(&found.calls), vec![8]);
+        assert_eq!(in_text(&found.takes), vec![9]);
+        let jumps: Vec<(u64, u64)> = found
+            .jumps
+            .iter()
+            .map(|&(at, to)| (at - other_va, to - TEXT_VA))
+            .collect();
+        assert_eq!(jumps, vec![(0, 3), (5, 5), (resume - other_va, 11)]);
+        assert_eq!(found.unresolved, vec![other_va + other.len() as u64 - 2]);
 
         // Without the known start, decoding stops at the bytes that are no instruction.
-        let found = targets_from_other_code(&scan, &other, other_va, &no_seeds());
+        let found = targets_from_other_code(&scan, &other, other_va, &no_seeds(), &no_seeds());
         assert_eq!(in_text(&found.names), vec![3, 5, 8, 9]);
         assert_eq!(in_text(&found.enters), vec![3, 5, 8]);
         assert_eq!(in_text(&found.may_enter), vec![9]);
@@ -2915,7 +3013,77 @@ mod tests {
             bitness: 64,
             absolute_addresses: absolute,
         };
-        targets_from_other_code(&scan, other, OTHER_VA, seeds)
+        targets_from_other_code(&scan, other, OTHER_VA, seeds, &no_seeds())
+    }
+
+    /// A jump of the code in another section is kept when it leaves the range it stands
+    /// in: for the text, for another range of its section, for a third section. What it
+    /// calls and what it takes the address of is kept wherever in the code of the file
+    /// that lies.
+    #[test]
+    fn code_in_another_section_says_where_it_leaves_its_range() {
+        let text_code = [0x90u8, 0xC3];
+        let text = region(&text_code);
+        let swept = sweep(&text_code, TEXT_VA, 64, &no_seeds());
+        let nothing = FlatImage {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        // The section: two functions of 0x20 bytes. And a third section behind it.
+        let (second, third) = (OTHER_VA + 0x20, OTHER_VA + 0x100);
+        let mut other = vec![0x90u8; 0x40];
+        let mut put = |at: usize, opcode: &[u8], to: u64| {
+            let bytes = goes(opcode, OTHER_VA as usize + at, to as usize);
+            other[at..at + bytes.len()].copy_from_slice(&bytes);
+        };
+        put(0x00, &JNE, OTHER_VA + 0x10); // within the first function
+        put(0x06, &JMP, second + 4); // into the second
+        put(0x0b, &JMP, third + 8); // into the third section
+        put(0x10, &CALL, second); // calls
+        put(0x15, &CALL, third);
+        put(0x1a, &JMP, 0x9_0000); // to no code of the file
+        put(0x20, &JNE, OTHER_VA); // the second function: back to the start of the first
+        put(0x26, &JMP, second + 0x10); // and within itself
+        put(0x30, &[0x48, 0x8D, 0x05], third + 0x10); // lea rax, [rip+..]
+        put(0x37, &[0x48, 0x8D, 0x05], OTHER_VA + 0x3f);
+        let other_code = [(OTHER_VA, OTHER_VA + 0x40), (third, third + 0x40)];
+        let scan = OtherCodeScan {
+            text: &text,
+            text_sweep: &swept,
+            image: &nothing,
+            other_code: &other_code,
+            executable: &[],
+            bitness: 64,
+            absolute_addresses: false,
+        };
+        let starts: BTreeSet<u64> = [OTHER_VA, second, third].into_iter().collect();
+        let found = targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &starts);
+        assert_eq!(
+            found.jumps,
+            vec![
+                (OTHER_VA + 0x06, second + 4),
+                (OTHER_VA + 0x0b, third + 8),
+                (second, OTHER_VA)
+            ]
+        );
+        assert_eq!(found.calls, [second, third].into_iter().collect());
+        assert_eq!(
+            found.takes,
+            [OTHER_VA + 0x3f, third + 0x10].into_iter().collect()
+        );
+        // None of it is in the text.
+        assert!(found.names.is_empty(), "{:x?}", found.names);
+        assert!(found.unresolved.is_empty());
+
+        // Where the file names no function, the section is one range: only what leaves
+        // the section is kept.
+        let found = targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &no_seeds());
+        assert_eq!(found.jumps, vec![(OTHER_VA + 0x0b, third + 8)]);
+        // And a function start that lies in front of the section, or behind it, bounds no
+        // range of it.
+        let outside: BTreeSet<u64> = [TEXT_VA, third + 0x10].into_iter().collect();
+        let found = targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &outside);
+        assert_eq!(found.jumps, vec![(OTHER_VA + 0x0b, third + 8)]);
     }
 
     /// What code in another section reads out of the text is found like what the text's
@@ -4536,6 +4704,8 @@ mod tests {
             sweep: &swept,
             referenced: None,
             named: &[],
+            elsewhere: &[],
+            from_elsewhere: &FromOtherCode::default(),
         };
         let tainted = tainted_ranges(&reached.tables.unresolved, &no_seeds(), &r, &parts);
         let input = EmitInput {
@@ -4993,7 +5163,7 @@ mod tests {
             may_enter: if branches { nothing() } else { set.clone() },
             taken_by_lea: if branches { nothing() } else { set.clone() },
             names: set,
-            reads: Vec::new(),
+            ..FromOtherCode::default()
         }
     }
 
@@ -5373,6 +5543,8 @@ mod tests {
             sweep: &nothing,
             referenced: None,
             named: &[],
+            elsewhere: &[],
+            from_elsewhere: &FromOtherCode::default(),
         };
         let got = tainted_ranges(&[0x1150, 0x1160, 0x1250], &starts, &text, &parts);
         assert_eq!(got, vec![(0x1100, 0x1200), (0x1200, 0x1300)]);
@@ -5383,9 +5555,19 @@ mod tests {
             vec![(0x1000, 0x1100)]
         );
         assert_eq!(tainted_ranges(&[], &starts, &text, &parts), vec![]);
-        // It is no part of anything, where the file says what is referred to and that
-        // is not: there is no start that could be.
+        // It is a range like the others where the file says what is referred to: a
+        // function if something refers to where it starts, and else a part of one that
+        // is not known.
         let referred_to: BTreeSet<u64> = [0x1100].into_iter().collect();
+        let parts = Parts {
+            referenced: Some(&referred_to),
+            ..parts
+        };
+        assert_eq!(
+            tainted_ranges(&[0x1150], &later, &text, &parts),
+            vec![(0x1000, 0x1100), (0x1100, 0x1300)]
+        );
+        let referred_to: BTreeSet<u64> = [0x1000, 0x1100].into_iter().collect();
         let parts = Parts {
             referenced: Some(&referred_to),
             ..parts
@@ -5422,6 +5604,8 @@ mod tests {
             sweep: &swept,
             referenced: referenced.as_ref(),
             named: &named,
+            elsewhere: &[],
+            from_elsewhere: &FromOtherCode::default(),
         };
         tainted_ranges(&[TEXT_VA], &starts, &region(&code), &parts)
             .into_iter()
@@ -5511,6 +5695,265 @@ mod tests {
         assert_eq!(parts_tainted(&called, Some(&[0, 1, 2]), &[]), [0]);
         let joined: [(usize, &[u8]); 1] = [(0x44, &goes(&JMP, 0x44, 0x68))];
         assert_eq!(parts_tainted(&joined, Some(&[0, 1, 2]), &[]), [0]);
+    }
+
+    /// The ranges of the text that are tainted, by their number, in a file with a second
+    /// code section: the text is four ranges of 0x20 bytes with `pieces` at their places
+    /// and no jump of unknown targets unless a piece is one; the other section is 0x40
+    /// bytes at [`OTHER_VA`] with `other` at their places and function starts at
+    /// `other_starts` (distances from its start). `referenced` are addresses.
+    fn tainted_across(
+        pieces: &[(usize, &[u8])],
+        other: &[(usize, &[u8])],
+        other_starts: &[u64],
+        referenced: &[u64],
+    ) -> Vec<u64> {
+        let filled = |pieces: &[(usize, &[u8])], len: usize| {
+            let mut code = vec![0xCCu8; len];
+            for (at, bytes) in pieces {
+                code[*at..*at + bytes.len()].copy_from_slice(bytes);
+            }
+            code
+        };
+        let (code, other) = (filled(pieces, 0x80), filled(other, 0x40));
+        let text = region(&code);
+        let mut starts: BTreeSet<u64> = (0..4).map(|range| TEXT_VA + range * 0x20).collect();
+        let swept = sweep(&code, TEXT_VA, 64, &starts);
+        starts.extend(other_starts.iter().map(|at| OTHER_VA + at));
+        let nothing = FlatImage {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        let elsewhere = [(OTHER_VA, OTHER_VA + other.len() as u64)];
+        let scan = OtherCodeScan {
+            text: &text,
+            text_sweep: &swept,
+            image: &nothing,
+            other_code: &elsewhere,
+            executable: &[],
+            bitness: 64,
+            absolute_addresses: false,
+        };
+        let from_elsewhere = targets_from_other_code(&scan, &other, OTHER_VA, &no_seeds(), &starts);
+        let unresolved: Vec<u64> = swept
+            .instructions
+            .iter()
+            .filter(|instr| through_a_table(instr))
+            .map(|instr| instr.ip())
+            .collect();
+        let referenced: BTreeSet<u64> = referenced.iter().copied().collect();
+        let parts = Parts {
+            sweep: &swept,
+            referenced: Some(&referenced),
+            named: &[],
+            elsewhere: &elsewhere,
+            from_elsewhere: &from_elsewhere,
+        };
+        tainted_ranges(&unresolved, &starts, &text, &parts)
+            .into_iter()
+            .map(|(start, end)| {
+                assert_eq!(end, start + 0x20);
+                (start - TEXT_VA) / 0x20
+            })
+            .collect()
+    }
+
+    /// `opcode` and a 32-bit distance: an instruction at the address `at` that goes to
+    /// the address `to`.
+    fn goes_to(opcode: &[u8], at: u64, to: u64) -> Vec<u8> {
+        goes(opcode, at as usize, to as usize)
+    }
+
+    const JMP_RAX: [u8; 2] = [0xFF, 0xE0];
+    /// No range.
+    const NONE: [u64; 0] = [];
+
+    /// A function can have a part in another section. A jump of unknown targets there is
+    /// one of the function, and the part in the text is tainted for it.
+    #[test]
+    fn a_jump_of_unknown_targets_in_another_section_taints_the_part_in_the_text() {
+        // Every range of the text is a function, so that none counts for being alone.
+        let functions: Vec<u64> = (0..4).map(|range| TEXT_VA + range * 0x20).collect();
+        let jump_elsewhere: (usize, &[u8]) = (0x10, &JMP_RAX);
+        // The second range of the text jumps into the interior of the other section.
+        let into = goes_to(&JNE, TEXT_VA + 0x24, OTHER_VA + 0x08);
+        let from_the_text: (usize, &[u8]) = (0x24, &into);
+        assert_eq!(
+            tainted_across(&[from_the_text], &[jump_elsewhere], &[0], &functions),
+            [1]
+        );
+        // Not without the jump of unknown targets, and not without the way there.
+        assert_eq!(
+            tainted_across(&[from_the_text], &[], &[0], &functions),
+            NONE
+        );
+        assert_eq!(
+            tainted_across(&[], &[jump_elsewhere], &[0], &functions),
+            NONE
+        );
+        // The code there jumps into the interior of the third range of the text.
+        let back = goes_to(&JMP, OTHER_VA + 0x04, TEXT_VA + 0x48);
+        assert_eq!(
+            tainted_across(&[], &[(0x04, &back), jump_elsewhere], &[0], &functions),
+            [2]
+        );
+        // A call does not make two ranges one function, whichever way it goes.
+        let call = goes_to(&CALL, TEXT_VA + 0x24, OTHER_VA + 0x08);
+        let called = goes_to(&CALL, OTHER_VA + 0x04, TEXT_VA + 0x48);
+        assert_eq!(
+            tainted_across(
+                &[(0x24, &call)],
+                &[(0x04, &called), jump_elsewhere],
+                &[0],
+                &functions
+            ),
+            NONE
+        );
+        // The jump of unknown targets is in another function of the other section than
+        // the one that the text is joined with.
+        assert_eq!(
+            tainted_across(
+                &[from_the_text],
+                &[(0x30, &JMP_RAX)],
+                &[0, 0x20],
+                &functions
+            ),
+            NONE
+        );
+        assert_eq!(
+            tainted_across(&[from_the_text], &[(0x30, &JMP_RAX)], &[0], &functions),
+            [1]
+        );
+        // Unless the one jumps into the interior of the other.
+        let on = goes_to(&JMP, OTHER_VA + 0x18, OTHER_VA + 0x28);
+        assert_eq!(
+            tainted_across(
+                &[from_the_text],
+                &[(0x18, &on), (0x30, &JMP_RAX)],
+                &[0, 0x20],
+                &functions
+            ),
+            [1]
+        );
+    }
+
+    /// The parts of a function are joined through a part in another section: a jump of
+    /// unknown targets in one range of the text counts for a second range of the text
+    /// when both are joined with the same range elsewhere.
+    #[test]
+    fn two_ranges_of_the_text_are_joined_through_a_part_in_another_section() {
+        let functions: Vec<u64> = (0..4).map(|range| TEXT_VA + range * 0x20).collect();
+        let jump: (usize, &[u8]) = (0x00, &JMP_RAX);
+        let into = goes_to(&JNE, TEXT_VA + 0x04, OTHER_VA + 0x08);
+        let back = goes_to(&JMP, OTHER_VA + 0x10, TEXT_VA + 0x68);
+        assert_eq!(
+            tainted_across(&[jump, (0x04, &into)], &[(0x10, &back)], &[], &functions),
+            [0, 3]
+        );
+        // The two are not joined when the code elsewhere is two functions.
+        assert_eq!(
+            tainted_across(
+                &[jump, (0x04, &into)],
+                &[(0x10, &back)],
+                &[0, 0x10],
+                &functions
+            ),
+            [0]
+        );
+        assert_eq!(
+            tainted_across(&[jump], &[(0x10, &back)], &[], &functions),
+            [0]
+        );
+    }
+
+    /// A jump to the start of a range in another section, and one from there to the start
+    /// of a range of the text, join the two when nothing refers to that start as to a
+    /// function. What the code elsewhere calls is a function.
+    #[test]
+    fn a_jump_to_a_start_joins_across_sections_when_nothing_refers_to_the_start() {
+        let functions: Vec<u64> = (0..4).map(|range| TEXT_VA + range * 0x20).collect();
+        let jump_elsewhere: (usize, &[u8]) = (0x30, &JMP_RAX);
+        // The second range of the text jumps to the start of the second function of the
+        // other section, which has the jump.
+        let to_a_start = goes_to(&JNE, TEXT_VA + 0x24, OTHER_VA + 0x20);
+        let pieces: [(usize, &[u8]); 1] = [(0x24, &to_a_start)];
+        assert_eq!(
+            tainted_across(&pieces, &[jump_elsewhere], &[0, 0x20], &functions),
+            [1]
+        );
+        // Something refers to that start: it is a function, and the jump a call of it.
+        let with_it = [functions.as_slice(), &[OTHER_VA + 0x20]].concat();
+        assert_eq!(
+            tainted_across(&pieces, &[jump_elsewhere], &[0, 0x20], &with_it),
+            NONE
+        );
+        // So it is when the code elsewhere calls it.
+        let call = goes_to(&CALL, OTHER_VA + 0x04, OTHER_VA + 0x20);
+        assert_eq!(
+            tainted_across(
+                &pieces,
+                &[(0x04, &call), jump_elsewhere],
+                &[0, 0x20],
+                &functions
+            ),
+            NONE
+        );
+        // The start of the section is a start like the others, whether the file names a
+        // function there or not.
+        let to_the_section = goes_to(&JNE, TEXT_VA + 0x24, OTHER_VA);
+        let pieces: [(usize, &[u8]); 1] = [(0x24, &to_the_section)];
+        let (unnamed, named): (&[u64], &[u64]) = (&[], &[0]);
+        for starts in [unnamed, named] {
+            assert_eq!(
+                tainted_across(&pieces, &[(0x10, &JMP_RAX)], starts, &functions),
+                [1]
+            );
+        }
+        // From the code elsewhere to the start of a range of the text: the third range
+        // is a function when something refers to it, and when the code elsewhere calls it.
+        let to_the_text = goes_to(&JMP, OTHER_VA + 0x04, TEXT_VA + 0x40);
+        let others: Vec<u64> = [0, 1, 3]
+            .iter()
+            .map(|range| TEXT_VA + range * 0x20)
+            .collect();
+        assert_eq!(
+            tainted_across(
+                &[],
+                &[(0x04, &to_the_text), (0x10, &JMP_RAX)],
+                &[],
+                &functions
+            ),
+            NONE
+        );
+        assert_eq!(
+            tainted_across(&[], &[(0x04, &to_the_text), (0x10, &JMP_RAX)], &[], &others),
+            [2]
+        );
+        let calls_it = goes_to(&CALL, OTHER_VA + 0x18, TEXT_VA + 0x40);
+        assert_eq!(
+            tainted_across(
+                &[],
+                &[(0x04, &to_the_text), (0x10, &JMP_RAX), (0x18, &calls_it)],
+                &[],
+                &others
+            ),
+            NONE
+        );
+    }
+
+    /// A range of the text that nothing refers to and nothing joins with another counts
+    /// with a jump of unknown targets in another section as with one in the text.
+    #[test]
+    fn a_range_that_nothing_leads_to_counts_with_an_unknown_jump_elsewhere() {
+        let three: Vec<u64> = (0..3).map(|range| TEXT_VA + range * 0x20).collect();
+        assert_eq!(tainted_across(&[], &[(0x10, &JMP_RAX)], &[0], &three), [3]);
+        assert_eq!(tainted_across(&[], &[], &[0], &three), NONE);
+        // What the code elsewhere calls is a function.
+        let call = goes_to(&CALL, OTHER_VA + 0x04, TEXT_VA + 0x60);
+        assert_eq!(
+            tainted_across(&[], &[(0x04, &call), (0x10, &JMP_RAX)], &[0], &three),
+            NONE
+        );
     }
 
     #[test]

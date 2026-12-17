@@ -291,6 +291,12 @@ pub fn find_basic_blocks(
         bitness: 64,
         absolute_addresses,
     };
+    // (The functions of all the code of the file: a function can have its parts in two
+    // sections.)
+    let mut function_starts = hints.function_starts.clone();
+    for other_hints in &hints_of_others {
+        function_starts.extend(other_hints.function_starts.iter().copied());
+    }
     let mut from_other_code = x86_blocks::FromOtherCode::default();
     for (other, other_hints) in other_code.iter().zip(&hints_of_others) {
         let bytes = &data[other.region.file_offset..other.region.file_offset + other.region.size];
@@ -299,6 +305,7 @@ pub fn find_basic_blocks(
             bytes,
             other.region.va,
             &other_hints.seeds,
+            &function_starts,
         ));
     }
     // A tracer writes a breakpoint over a tracing probe.
@@ -354,23 +361,30 @@ pub fn find_basic_blocks(
         }
     };
     // A function with a jump of unknown targets, and every part of it that has a start of
-    // its own: a range between two starts is a function for certain when something refers
-    // to its start which is no jump.
+    // its own, in the text or in another section: a range between two starts is a function
+    // for certain when something refers to its start which is no jump.
     let mut referenced = hints.referenced.clone();
-    referenced.extend(x86_blocks::code_pointer_targets(
-        &swept.instructions,
-        &region,
-        absolute_addresses,
-    ));
-    referenced.extend(from_other_code.names.iter().copied());
+    for other_hints in &hints_of_others {
+        referenced.extend(other_hints.referenced.iter().copied());
+    }
+    for code_region in &regions {
+        referenced.extend(x86_blocks::code_pointer_targets(
+            &swept.instructions,
+            code_region,
+            absolute_addresses,
+        ));
+    }
+    referenced.extend(from_other_code.takes.iter().copied());
     let tainted = x86_blocks::tainted_ranges(
         &tables.unresolved,
-        &hints.function_starts,
+        &function_starts,
         &region,
         &x86_blocks::Parts {
             sweep: &swept,
             referenced: Some(&referenced),
-            named: &hints.parts_by_name,
+            named: &elf_targets::parts_by_name(&elf, &regions),
+            elsewhere: &other_code_ranges,
+            from_elsewhere: &from_other_code,
         },
     );
     let entered_from_other_code = from_other_code

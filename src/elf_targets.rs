@@ -104,10 +104,6 @@ pub struct ElfHints {
     /// function of its own; one that is not, and that nothing calls, may be a part of
     /// another function ([`crate::x86_blocks::tainted_ranges`]).
     pub referenced: BTreeSet<u64>,
-    /// Pairs of function starts that are parts of one function by their names: the start
-    /// of `f.cold` (or `f.cold.1`), which is what GCC, LLVM and BOLT call the part of `f`
-    /// that seldom runs, and the start of an `f`.
-    pub parts_by_name: Vec<(u64, u64)>,
     pub stats: HintStats,
 }
 
@@ -548,7 +544,6 @@ fn collect_in(
         .iter()
         .filter(|sym| sym.st_shndx != 0 && text.contains(sym.st_value));
     hints.referenced.extend(exported.map(|sym| sym.st_value));
-    hints.parts_by_name = parts_by_name(elf, text);
     for sym in elf.syms.iter().chain(elf.dynsyms.iter()) {
         if sym.st_shndx == 0 || !text.contains(sym.st_value) {
             continue;
@@ -652,15 +647,17 @@ fn collect_in(
     hints
 }
 
-/// The parts of functions in `text` that the names of `elf` tell: `(start of the part,
-/// start of the function)` for every symbol `f.cold` or `f.cold.N` and every symbol `f`.
+/// The parts of functions that the names of `elf` tell, in the sections `code` of it:
+/// `(start of the part, start of the function)` for every symbol `f.cold`, `f.cold.N` or
+/// `f.warm`, which is what GCC, LLVM and BOLT call the parts of `f` that seldom run, and
+/// every symbol `f`. The part and the function need not lie in one section.
 /// (Two functions of a file can have one name, when they are local to two of its sources:
 /// the part is taken for a part of each, which costs a little and risks nothing.)
-fn parts_by_name(elf: &Elf, text: &TextRegion) -> Vec<(u64, u64)> {
+pub fn parts_by_name(elf: &Elf, code: &[TextRegion]) -> Vec<(u64, u64)> {
     let mut named: HashMap<&str, Vec<u64>> = HashMap::new();
     for sym in elf.syms.iter() {
         if sym.st_shndx != 0
-            && text.contains(sym.st_value)
+            && code.iter().any(|region| region.contains(sym.st_value))
             && let Some(name) = elf.strtab.get_at(sym.st_name)
         {
             named.entry(name).or_default().push(sym.st_value);
@@ -680,8 +677,11 @@ fn parts_by_name(elf: &Elf, text: &TextRegion) -> Vec<(u64, u64)> {
 }
 
 /// The name of the function that the symbol `name` is a part of, if it is the name of a
-/// part: `f` for `f.cold` and for `f.cold.7`.
+/// part: `f` for `f.cold`, for `f.cold.7` and for `f.warm`.
 fn name_of_the_whole(name: &str) -> Option<&str> {
+    if let Some(whole) = name.strip_suffix(".warm") {
+        return (!whole.is_empty()).then_some(whole);
+    }
     let (whole, number) = match name.rsplit_once(".cold") {
         Some((whole, "")) => (whole, ""),
         Some((whole, rest)) => (whole, rest.strip_prefix('.')?),
@@ -1789,6 +1789,7 @@ mod tests {
             ("parse.cold.3", Some("parse")),
             ("copy.isra.0.cold", Some("copy.isra.0")),
             ("_ZN3foo3barEv.cold.12", Some("_ZN3foo3barEv")),
+            ("walk.warm", Some("walk")),
             // Not the name of a part.
             ("main", None),
             ("cold", None),
@@ -1798,6 +1799,9 @@ mod tests {
             ("main.cold.x", None),
             ("main.cold.1.2", None),
             ("main.part.0", None),
+            (".warm", None),
+            ("main.warm.1", None),
+            ("main.warmer", None),
         ] {
             assert_eq!(name_of_the_whole(name), whole, "{name}");
         }
