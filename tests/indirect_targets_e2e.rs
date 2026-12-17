@@ -593,3 +593,42 @@ fn a_range_that_is_referred_to_as_a_function_is_patched_as_one() {
         assert_eq!(before[at..at + 6], after[at..at + 6], "{flags:?}: unused");
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+const DISPATCH_SRC: &str = include_str!("fixtures/dispatch_in_a_part.c");
+
+/// The second part of a function can be reached through a jump table alone, one that the
+/// rewrite reads. Then the table is what says that the two are parts of one function: a
+/// jump of unknown targets in the second part is a jump of the first as well.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_part_that_a_table_leads_to_belongs_to_the_function_of_the_jump() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    for names in [true, false] {
+        for pie in ["-no-pie", "-pie"] {
+            let what = format!("{pie}, names: {names}");
+            let dir = test_dir();
+            let linked = compile_bin_flags(dir.path(), "route", DISPATCH_SRC, &["-O1", pie]);
+            let original = if names {
+                linked
+            } else {
+                without_names(&linked)
+            };
+            assert_names_its_functions(&original, &what);
+            let want = run_capture(&original, &[]);
+            assert!(
+                String::from_utf8_lossy(&want.stdout).ends_with("10 20 99\n")
+                    && want.code == Some(0),
+                "{what}, the original: {}",
+                want.describe()
+            );
+
+            let rewritten = dir.path().join("route.cov");
+            let result = rewrite_coverage(&original, &rewritten);
+            assert!(result.blocks_instrumented > 0, "{what}");
+            assert_same_behaviour(&original, &rewritten, &[]);
+        }
+    }
+}

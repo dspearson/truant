@@ -316,6 +316,7 @@ pub fn find_basic_blocks_macho(
             sweep: &swept,
             referenced: None,
             named: &[],
+            cases: &[],
             elsewhere: &[],
             from_elsewhere: &x86_blocks::FromOtherCode::default(),
         },

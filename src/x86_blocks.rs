@@ -729,7 +729,7 @@ pub fn targets_from_other_code(
         if let Some(candidates) = table_candidates(&instr, recent, text) {
             found.unresolved.push(instr.ip());
             for table in candidates {
-                let (entries, _) = read_table(
+                let read = read_table(
                     table,
                     text,
                     scan.image,
@@ -737,7 +737,7 @@ pub fn targets_from_other_code(
                     &other_code,
                     None,
                 );
-                found.may_enter.extend(entries);
+                found.may_enter.extend(read.targets);
             }
         }
 
@@ -765,6 +765,11 @@ pub struct JumpTables {
     /// The tables that lie in the text itself, as `[start, end)` of the entries that were
     /// read. The sweep took those bytes for instructions; they must never be patched.
     pub in_text: Vec<(u64, u64)>,
+    /// What the tables that were read say of where the jumps go: where a jump stands, and
+    /// a place that its table names, in the text or in the code of another section. A
+    /// switch does not leave its function, so the two are places in one function, in
+    /// whatever ranges they lie ([`tainted_ranges`]).
+    pub cases: Vec<(u64, u64)>,
 }
 
 /// How a candidate jump table is laid out.
@@ -828,7 +833,7 @@ pub fn resolve_jump_tables(
         flow.note_tables(first.take());
         for (idx, known) in &mut jumps {
             let before = matches!(known, Known::Tables(_));
-            let found = flow.look(*idx, known, image, other_code, &mut out.in_text);
+            let found = flow.look(*idx, known, image, other_code, &mut out);
             news |= before != matches!(known, Known::Tables(_));
             out.targets.extend(found.into_iter().flatten());
         }
@@ -843,6 +848,8 @@ pub fn resolve_jump_tables(
     }
     out.in_text.sort_unstable();
     out.in_text.dedup();
+    out.cases.sort_unstable();
+    out.cases.dedup();
     out
 }
 
@@ -865,6 +872,8 @@ fn through_a_table(jmp: &Instruction) -> bool {
 struct TableJump {
     /// The targets that were read. None: the targets of the jump are unknown.
     targets: Vec<u64>,
+    /// The entries that were read for code in another section of the file.
+    elsewhere: Vec<u64>,
     /// The tables that lie in the text, as in [`JumpTables::in_text`].
     in_text: Vec<(u64, u64)>,
 }
@@ -884,6 +893,7 @@ fn read_tables(
 ) -> TableJump {
     let mut found = TableJump {
         targets: Vec::new(),
+        elsewhere: Vec::new(),
         in_text: Vec::new(),
     };
     let stated = stated_table(jmp);
@@ -892,7 +902,12 @@ fn read_tables(
             .range(table.layout().0.saturating_add(1)..)
             .next()
             .copied();
-        let (entries, mut read) = read_table(table, text, image, Some(sweep), other_code, end);
+        let TableRead {
+            targets: entries,
+            elsewhere,
+            entries: mut read,
+        } = read_table(table, text, image, Some(sweep), other_code, end);
+        found.elsewhere.extend(elsewhere);
         if Some(table) == stated {
             // The jump itself says where its table is, so the words there are data,
             // whatever the sweep made of them and of what follows: it took the table for
@@ -901,7 +916,7 @@ fn read_tables(
             // the table then, an instruction start by the sweep or not. The first word is
             // read by the jump whatever it holds.
             read = read
-                .max(read_table(table, text, image, None, other_code, None).1)
+                .max(read_table(table, text, image, None, other_code, None).entries)
                 .max(1);
         } else if entries.is_empty() {
             continue;
@@ -1495,7 +1510,7 @@ impl<'a> Flow<'a> {
                 for table in table_candidates(jmp, lookback, self.text).unwrap_or_default() {
                     let read =
                         read_table(table, self.text, image, Some(self.sweep), other_code, None);
-                    if read.0.len() >= 2 {
+                    if read.targets.len() >= 2 {
                         self.starts.borrow_mut().insert(table.layout().0);
                     }
                 }
@@ -1513,14 +1528,15 @@ impl<'a> Flow<'a> {
 
     /// Look at the jump through a table at `idx`, for the first time or again now that
     /// more ways through tables are known. Returns where it goes if that is new. The
-    /// tables that lie in the text are added to `in_text`.
+    /// tables that lie in the text are added to `tables`, and so is what the tables name
+    /// ([`JumpTables::cases`]).
     fn look(
         &self,
         idx: usize,
         known: &mut Known,
         image: &dyn ImageView,
         other_code: &Ranges,
-        in_text: &mut Vec<(u64, u64)>,
+        tables: &mut JumpTables,
     ) -> Option<Vec<u64>> {
         if *known == Known::Unsteady {
             return None;
@@ -1552,7 +1568,11 @@ impl<'a> Flow<'a> {
                 None
             }
             _ => {
-                in_text.extend(found.in_text);
+                tables.in_text.extend(found.in_text);
+                // What the table names is a place in the function of the jump, whether
+                // the jump counts as one of known targets or not.
+                let named = found.targets.iter().chain(&found.elsewhere);
+                tables.cases.extend(named.map(|&case| (jmp.ip(), case)));
                 if found.targets.is_empty() {
                     return None;
                 }
@@ -1727,11 +1747,21 @@ fn collect_register_jump_candidates(
     }
 }
 
-/// Read a table: the entries that are valid instruction starts in the text, and how many
-/// entries were read. An entry for code in another section of the file (`other_code`) is
-/// read over; the first entry that is neither ends the table, and so does `end`, where
-/// something else is known to begin. Without a `sweep` to say where instructions start,
-/// every address in the text counts as one.
+/// What was read of a table ([`read_table`]).
+struct TableRead {
+    /// The entries that are valid instruction starts in the text.
+    targets: Vec<u64>,
+    /// The entries for code in another section of the file.
+    elsewhere: Vec<u64>,
+    /// How many entries were read.
+    entries: usize,
+}
+
+/// Read a table: the entries that are valid instruction starts in the text, those for
+/// code in another section of the file (`other_code`), and how many entries were read.
+/// The first entry that is neither ends the table, and so does `end`, where something
+/// else is known to begin. Without a `sweep` to say where instructions start, every
+/// address in the text counts as one.
 fn read_table(
     table: Table,
     text: &TextRegion,
@@ -1739,9 +1769,12 @@ fn read_table(
     sweep: Option<&Sweep>,
     other_code: &Ranges,
     end: Option<u64>,
-) -> (Vec<u64>, usize) {
-    let mut targets = Vec::new();
-    let mut read = 0;
+) -> TableRead {
+    let mut read = TableRead {
+        targets: Vec::new(),
+        elsewhere: Vec::new(),
+        entries: 0,
+    };
     let (start, size) = table.layout();
     for n in 0..MAX_TABLE_ENTRIES {
         if end.is_some_and(|end| start.saturating_add(size * n as u64) >= end) {
@@ -1776,13 +1809,15 @@ fn read_table(
             Table::Relative(..) | Table::Absolute(..) => break,
         };
         if text.contains(target) && sweep.is_none_or(|sweep| sweep.is_instruction_start(target)) {
-            targets.push(target);
-        } else if !other_code.contains(target) {
+            read.targets.push(target);
+        } else if other_code.contains(target) {
+            read.elsewhere.push(target);
+        } else {
             break;
         }
-        read = n + 1;
+        read.entries = n + 1;
     }
-    (targets, read)
+    read
 }
 
 /// What is known of the ranges between the function starts of a file's code besides the
@@ -1799,6 +1834,10 @@ pub struct Parts<'a> {
     /// Pairs of starts that the names of the file say are parts of one function (`f` and
     /// `f.cold`).
     pub named: &'a [(u64, u64)],
+    /// What the jump tables that were read say: where a jump stands and a place that its
+    /// table names ([`JumpTables::cases`]). Each counts as a jump from the one to the
+    /// other.
+    pub cases: &'a [(u64, u64)],
     /// Where the file has code besides the text, as `[start, end)`.
     pub elsewhere: &'a [(u64, u64)],
     /// What the code there does ([`targets_from_other_code`]): its jumps from one range
@@ -1827,7 +1866,9 @@ pub struct Parts<'a> {
 /// Two ranges are parts of one function
 ///
 /// * when one jumps into the interior of the other (a call does not count): compilers
-///   jump into the middle of another function only between the parts of one;
+///   jump into the middle of another function only between the parts of one. A jump
+///   through a table that was read is a jump to each place the table names
+///   (`parts.cases`), here and below;
 /// * when their names say so (`parts.named`);
 /// * when one jumps to the start of the other and nothing refers to that start as to a
 ///   function: it is not called and not among `parts.referenced`.
@@ -1890,7 +1931,8 @@ pub fn tainted_ranges(
         Some((instr.ip(), direct_target(instr)?, is_call))
     });
     let from_elsewhere = elsewhere.jumps.iter().map(|&(at, to)| (at, to, false));
-    for (at, target, is_call) in of_the_text.chain(from_elsewhere) {
+    let through_tables = parts.cases.iter().map(|&(at, to)| (at, to, false));
+    for (at, target, is_call) in of_the_text.chain(from_elsewhere).chain(through_tables) {
         let (Some(from), Some(to)) = (range_of(at), range_of(target)) else {
             continue;
         };
@@ -2355,7 +2397,7 @@ pub fn reached_from(
                 }
                 if through_a_table(instr) {
                     let known = table_jumps.entry(at).or_insert(Known::Nothing);
-                    let found = flow.look(at, known, scan.image, other_code, &mut tables.in_text);
+                    let found = flow.look(at, known, scan.image, other_code, &mut tables);
                     for target in found.into_iter().flatten() {
                         goes_to(target);
                         tables.targets.insert(target);
@@ -2388,7 +2430,7 @@ pub fn reached_from(
             if *known != Known::Nothing {
                 continue;
             }
-            let found = flow.look(at, known, scan.image, other_code, &mut tables.in_text);
+            let found = flow.look(at, known, scan.image, other_code, &mut tables);
             for target in found.into_iter().flatten() {
                 tables.targets.insert(target);
                 match index_of(target) {
@@ -2474,7 +2516,7 @@ pub fn reached_from(
     // tables now it has none for certain.
     for (&at, known) in &mut table_jumps {
         if matches!(known, Known::Tables(_)) {
-            flow.look(at, known, scan.image, other_code, &mut tables.in_text);
+            flow.look(at, known, scan.image, other_code, &mut tables);
         }
         if !matches!(known, Known::Tables(_)) {
             tables.unresolved.push(insns[at].ip());
@@ -2482,6 +2524,8 @@ pub fn reached_from(
     }
     tables.in_text.sort_unstable();
     tables.in_text.dedup();
+    tables.cases.sort_unstable();
+    tables.cases.dedup();
 
     Reached {
         instructions: reached,
@@ -2868,6 +2912,8 @@ mod tests {
             cut_short.targets.iter().copied().collect::<Vec<_>>(),
             vec![case(0)]
         );
+        let jump = TEXT_VA + 14;
+        assert_eq!(cut_short.cases, vec![(jump, case(0))]);
 
         let whole = resolve_jump_tables(&swept, &no_seeds(), &region(&code), &image, &[cold]);
         assert!(whole.unresolved.is_empty(), "{:?}", whole.unresolved);
@@ -2875,6 +2921,42 @@ mod tests {
             whole.targets.iter().copied().collect::<Vec<_>>(),
             vec![case(0), case(2), case(3)]
         );
+        // What the table names are places in the function of the jump, those in the
+        // other section as well.
+        assert_eq!(
+            whole.cases,
+            vec![
+                (jump, case(0)),
+                (jump, case(2)),
+                (jump, case(3)),
+                (jump, cold.0 + 0x10),
+                (jump, cold.0 + 0x40)
+            ]
+        );
+    }
+
+    /// A table that names places in another code section alone leaves the targets of its
+    /// jump unknown: none of them is in the text. Where the jump goes is said all the
+    /// same, for the parts of its function.
+    #[test]
+    fn a_table_for_another_section_alone_says_where_its_jump_goes() {
+        let table_va = 0x2000u64;
+        let cold = (0x8000u64, 0x9000u64);
+        let code = pic_switch(table_va, 1);
+        let mut data = Vec::new();
+        for target in [cold.0 + 0x10, cold.0 + 0x40, 0x7000] {
+            data.extend_from_slice(&((target as i64 - table_va as i64) as i32).to_le_bytes());
+        }
+        let image = FlatImage {
+            base: table_va,
+            bytes: data,
+        };
+        let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+        let jt = resolve_jump_tables(&swept, &no_seeds(), &region(&code), &image, &[cold]);
+        let jump = TEXT_VA + 14;
+        assert_eq!(jt.unresolved, vec![jump]);
+        assert!(jt.targets.is_empty(), "{:x?}", jt.targets);
+        assert_eq!(jt.cases, vec![(jump, cold.0 + 0x10), (jump, cold.0 + 0x40)]);
     }
 
     /// Code in another section enters the text by a jump, a conditional jump and a call,
@@ -4704,6 +4786,7 @@ mod tests {
             sweep: &swept,
             referenced: None,
             named: &[],
+            cases: &[],
             elsewhere: &[],
             from_elsewhere: &FromOtherCode::default(),
         };
@@ -4928,12 +5011,18 @@ mod tests {
         assert_eq!(result.unreached, 1, "the third case");
         assert_eq!(reached.tables.targets.len(), 2);
         assert!(reached.tables.unresolved.is_empty());
+        let jump = TEXT_VA + 14;
+        assert_eq!(
+            reached.tables.cases,
+            vec![(jump, TEXT_VA + case(0)), (jump, TEXT_VA + case(1))]
+        );
 
         // A jump that nothing leads to leads nowhere itself. What its table names is
         // kept clear of all the same.
         let (result, reached) = emit_reached_in(&code, &[], &image);
         assert!(result.blocks.is_empty(), "{:?}", placed(&result));
         assert!(reached.tables.targets.is_empty());
+        assert!(reached.tables.cases.is_empty());
         assert!(reached.kept_clear.contains(&(TEXT_VA + case(1))));
     }
 
@@ -5543,6 +5632,7 @@ mod tests {
             sweep: &nothing,
             referenced: None,
             named: &[],
+            cases: &[],
             elsewhere: &[],
             from_elsewhere: &FromOtherCode::default(),
         };
@@ -5604,6 +5694,7 @@ mod tests {
             sweep: &swept,
             referenced: referenced.as_ref(),
             named: &named,
+            cases: &[],
             elsewhere: &[],
             from_elsewhere: &FromOtherCode::default(),
         };
@@ -5670,6 +5761,52 @@ mod tests {
             parts_tainted(&from_the_second, Some(&[1, 2, 3]), &[]),
             [0, 1]
         );
+    }
+
+    /// A jump through a table that was read is a jump to each place the table names: into
+    /// the interior of another range, or to its start.
+    #[test]
+    fn the_case_of_a_table_joins_two_ranges_like_a_jump() {
+        // [`parts_tainted`] with what the tables say: a jump at `at` of the text that goes
+        // to `to` through its table.
+        let tainted = |cases: &[(u64, u64)], referenced: &[u64]| {
+            let mut code = vec![0xCCu8; 0x80];
+            code[..2].copy_from_slice(&[0xFF, 0xE0]); // jmp rax
+            let start_of = |range: u64| TEXT_VA + range * 0x20;
+            let starts: BTreeSet<u64> = (0..4).map(start_of).collect();
+            let swept = sweep(&code, TEXT_VA, 64, &starts);
+            let referenced: BTreeSet<u64> =
+                referenced.iter().map(|&range| start_of(range)).collect();
+            let cases: Vec<(u64, u64)> = cases
+                .iter()
+                .map(|&(at, to)| (TEXT_VA + at, TEXT_VA + to))
+                .collect();
+            let parts = Parts {
+                sweep: &swept,
+                referenced: Some(&referenced),
+                named: &[],
+                cases: &cases,
+                elsewhere: &[],
+                from_elsewhere: &FromOtherCode::default(),
+            };
+            tainted_ranges(&[TEXT_VA], &starts, &region(&code), &parts)
+                .into_iter()
+                .map(|(start, _)| (start - TEXT_VA) / 0x20)
+                .collect::<Vec<u64>>()
+        };
+        let everything: [u64; 4] = [0, 1, 2, 3];
+        assert_eq!(tainted(&[], &everything), [0]);
+        // From the range with the unknown jump into the interior of the second, and from
+        // the third into the interior of the first.
+        assert_eq!(tainted(&[(0x10, 0x28)], &everything), [0, 1]);
+        assert_eq!(tainted(&[(0x50, 0x08)], &everything), [0, 2]);
+        // A case within the range of its jump, and one between two other ranges.
+        assert_eq!(tainted(&[(0x10, 0x18)], &everything), [0]);
+        assert_eq!(tainted(&[(0x50, 0x68)], &everything), [0]);
+        // To the start of a range: a part if nothing refers to it, and else a function
+        // that the table is a list of.
+        assert_eq!(tainted(&[(0x10, 0x20)], &everything), [0]);
+        assert_eq!(tainted(&[(0x10, 0x20)], &[0, 2, 3]), [0, 1]);
     }
 
     /// The names of the file join two ranges, whatever refers to them.
@@ -5746,6 +5883,7 @@ mod tests {
             sweep: &swept,
             referenced: Some(&referenced),
             named: &[],
+            cases: &[],
             elsewhere: &elsewhere,
             from_elsewhere: &from_elsewhere,
         };

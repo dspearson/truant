@@ -465,3 +465,48 @@ fn a_function_in_another_section_is_told_from_a_part() {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+const DISPATCH_SRC: &str = include_str!("fixtures/dispatch_in_a_part.c");
+
+/// The part of a function in another code section can be reached through a jump table of
+/// the text alone, one that the rewrite reads: an entry of the table for the other
+/// section says that the code there is a part of the function of the jump. A jump of
+/// unknown targets there is a jump of that function.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_part_in_another_section_that_a_table_leads_to_belongs_to_the_function_of_the_jump() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    for names in [true, false] {
+        for pie in ["-no-pie", "-pie"] {
+            let what = format!("{pie}, names: {names}");
+            let dir = test_dir();
+            let flags = ["-O1", pie, "-DELSEWHERE"];
+            let linked = compile_bin_flags(dir.path(), "route", DISPATCH_SRC, &flags);
+            let sections = code_sections(&linked);
+            assert!(
+                sections.iter().any(|name| name == "cold_parts"),
+                "{what}: {sections:?}"
+            );
+            let original = if names {
+                linked
+            } else {
+                without_names(&linked)
+            };
+            let want = run_capture(&original, &[]);
+            assert!(
+                String::from_utf8_lossy(&want.stdout).ends_with("10 20 99\n")
+                    && want.code == Some(0),
+                "{what}, the original: {}",
+                want.describe()
+            );
+
+            let rewritten = dir.path().join("route.cov");
+            let result = rewrite_coverage(&original, &rewritten);
+            assert!(result.blocks_instrumented > 0, "{what}");
+            assert_same_behaviour(&original, &rewritten, &[]);
+        }
+    }
+}

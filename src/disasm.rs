@@ -383,6 +383,7 @@ pub fn find_basic_blocks(
             sweep: &swept,
             referenced: Some(&referenced),
             named: &elf_targets::parts_by_name(&elf, &regions),
+            cases: &tables.cases,
             elsewhere: &other_code_ranges,
             from_elsewhere: &from_other_code,
         },
