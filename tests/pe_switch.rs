@@ -521,3 +521,79 @@ fn pe64_jump_that_is_made_from_two_rva_tables_has_no_table() {
         got.describe()
     );
 }
+
+/// A table of RVAs in the text is data wherever its entry is loaded. The switch of the
+/// fixture has two tables behind the function and one `add` and one `jmp` for both: the
+/// load of the second stands behind the jump, and its table in front of the other one's.
+/// (What was kept clear of began at the table whose load stands in front of the jump, and
+/// a patch was written over the first entry of the other.)
+#[test]
+fn pe64_rva_table_in_the_text_is_not_patched_wherever_it_is_read() {
+    if !common::mingw_available() {
+        eprintln!("SKIP: x86_64-w64-mingw32-gcc is not installed");
+        return;
+    }
+    let td = common::test_dir();
+    let input = build(td.path(), "pe_rva_table_read_elsewhere.c", 64);
+    let (ctx, data, result) = find_blocks(&input);
+    // `mov $30, %eax; ret; mov $40, %eax; ret`: the two cases of the second table. Their
+    // RVAs, one behind the other, are that table.
+    let cases = [0xB8u8, 30, 0, 0, 0, 0xC3, 0xB8, 40, 0, 0, 0, 0xC3];
+    let hits: Vec<usize> = data
+        .windows(cases.len())
+        .enumerate()
+        .filter(|(_, w)| *w == cases)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(hits.len(), 1, "the cases should occur once: {hits:?}");
+    let first_case = ctx.text.va + (hits[0] as u64 - ctx.text.offset);
+    let rva = |va: u64| ((va - ctx.image_base) as u32).to_le_bytes();
+    let entries = [rva(first_case), rva(first_case + 6)].concat();
+    let tables: Vec<usize> = data
+        .windows(entries.len())
+        .enumerate()
+        .filter(|(_, w)| *w == entries)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(tables.len(), 1, "the table should occur once: {tables:?}");
+    let table = ctx.text.va + (tables[0] as u64 - ctx.text.offset);
+    assert_eq!(
+        data[tables[0]], 0xB8,
+        "the table no longer begins with what decodes as one instruction of five bytes"
+    );
+    if let Some(b) = result
+        .blocks
+        .iter()
+        .find(|b| b.va < table + 16 && table < b.va + b.displaced_len as u64)
+    {
+        panic!(
+            "the patch window at {:#x}..{:#x} overwrites the tables at {table:#x}",
+            b.va,
+            b.va + b.displaced_len as u64
+        );
+    }
+
+    if !common::require_wine_pe(false) {
+        return;
+    }
+    let output = td.path().join("elsewhere_cov.exe");
+    let rewritten = common::rewrite_coverage(&input, &output);
+    assert!(rewritten.blocks_instrumented > 0);
+    let want = common::run_wine_capture(&input, &[]);
+    let got = common::run_wine_capture(&output, &[]);
+    assert!(
+        String::from_utf8_lossy(&want.stdout)
+            .trim_end()
+            .ends_with("10 20 30 40")
+            && want.code == Some(0),
+        "the original: {}",
+        want.describe()
+    );
+    assert_eq!(
+        (want.code, &want.stdout),
+        (got.code, &got.stdout),
+        "\n--- original: {}\n--- rewritten: {}",
+        want.describe(),
+        got.describe()
+    );
+}

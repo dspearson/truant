@@ -260,19 +260,8 @@ fn rva_tables_near(
                 && load.op0_register().full_register() == jump_register;
             match load.memory_index_scale() {
                 4 if loads_entry => {
-                    let mut entries = 0u64;
-                    while entries < MAX_TABLE_ENTRIES {
-                        let Some(raw) = image.read(table.wrapping_add(4 * entries), 4) else {
-                            break;
-                        };
-                        let rva = u32::from_le_bytes(raw.try_into().expect("4 bytes"));
-                        let target = ctx.image_base.wrapping_add(u64::from(rva));
-                        if !text.contains(target) || !sweep.is_instruction_start(target) {
-                            break;
-                        }
-                        out.targets.insert(target);
-                        entries += 1;
-                    }
+                    out.targets
+                        .extend(rva_table_targets(ctx, sweep, text, image, table));
                     if embedded {
                         out.in_text.insert(table);
                         out.embedded.insert(jump);
@@ -288,6 +277,70 @@ fn rva_tables_near(
         }
     }
     out
+}
+
+/// The places that the table of RVAs at `table` names: its entries, as long as each is the
+/// RVA of an instruction in the text.
+fn rva_table_targets(
+    ctx: &PeContext,
+    sweep: &Sweep,
+    text: &TextRegion,
+    image: &dyn ImageView,
+    table: u64,
+) -> Vec<u64> {
+    let mut targets = Vec::new();
+    while (targets.len() as u64) < MAX_TABLE_ENTRIES {
+        let at = table.wrapping_add(4 * targets.len() as u64);
+        let Some(raw) = image.read(at, 4) else {
+            break;
+        };
+        let rva = u32::from_le_bytes(raw.try_into().expect("4 bytes"));
+        let target = ctx.image_base.wrapping_add(u64::from(rva));
+        if !text.contains(target) || !sweep.is_instruction_start(target) {
+            break;
+        }
+        targets.push(target);
+    }
+    targets
+}
+
+/// The tables of RVAs in the text that the code reads anywhere at all.
+///
+/// [`rva_tables_near`] finds the table whose entry is loaded in the instructions in front
+/// of a jump. A compiler that merges the ends of two switches leaves one `add` and one
+/// `jmp` for both, and the second load stands somewhere else: behind the jump, or far in
+/// front of it. The table that it reads is data all the same, and a patch written over it
+/// sends the program wherever the bytes of the patch say.
+///
+/// So every instruction counts that reads memory with an index at a displacement which,
+/// counted from the image base, is a place in the text where the RVA of an instruction
+/// stands. What its base register holds is not asked. (A displacement of that size is as
+/// often the offset of an array in a large object. What stands at that place in the text
+/// then is code, and four bytes of code are seldom the RVA of an instruction. Where
+/// they are, a stretch of code is kept clear of for nothing.)
+fn rva_tables_read_in_the_text(
+    ctx: &PeContext,
+    sweep: &Sweep,
+    text: &TextRegion,
+    image: &dyn ImageView,
+    out: &mut RvaTables,
+) {
+    for load in &sweep.instructions {
+        let indexed = (0..load.op_count()).any(|op| load.op_kind(op) == OpKind::Memory)
+            && load.memory_index() != Register::None;
+        if !indexed {
+            continue;
+        }
+        let table = ctx.image_base.wrapping_add(load.memory_displacement64());
+        if !text.contains(table) {
+            continue;
+        }
+        let targets = rva_table_targets(ctx, sweep, text, image, table);
+        if !targets.is_empty() {
+            out.in_text.insert(table);
+            out.targets.extend(targets);
+        }
+    }
 }
 
 /// The first address at or after `resume` from which the sweep's instructions are the real
@@ -433,7 +486,10 @@ pub fn find_basic_blocks_pe(
             .chain(&tables.based)
             .copied()
             .collect();
-        rva_tables_near(ctx, &swept, &region, &image, &jumps)
+        let mut found = rva_tables_near(ctx, &swept, &region, &image, &jumps);
+        // A table in the text is data wherever its entry is loaded.
+        rva_tables_read_in_the_text(ctx, &swept, &region, &image, &mut found);
+        found
     } else {
         RvaTables::default()
     };
@@ -1425,6 +1481,179 @@ mod tests {
         // Decoding around embedded data is not reliable, so the function stays tainted.
         assert!(facts.is_tainted(function), "{:?}", facts.tainted);
         assert!(starts(&result).contains(&next_function));
+    }
+
+    /// Two switches whose ends a compiler has merged, with their tables in the text behind
+    /// the function: one `add` and one `jmp` for both, and the second load behind the
+    /// jump. Returns (code, offset of the function, of the four cases, of the second
+    /// table, of the first table, of the function behind them).
+    ///
+    /// The function lies where the first case of the second table is at RVA 0x10B8: that
+    /// table then begins with `B8` and four more bytes, which decode as one instruction
+    /// of five bytes. A patch can be put there even in a function whose jump has no known
+    /// targets.
+    fn merged_rva_switches_in_text() -> (Vec<u8>, u64, [u64; 4], u64, u64, u64) {
+        let rva =
+            |offset: usize| ((TEXT_VA_64 - IMAGE_BASE_64) as u32 + offset as u32).to_le_bytes();
+        let function = 0x93;
+        let mut code = vec![0xC3];
+        code.resize(function, 0xCC);
+        code.extend_from_slice(&lea_rip(
+            [0x4C, 0x8D, 0x05], // lea r8, [rip + __ImageBase]
+            TEXT_VA_64 + function as u64,
+            IMAGE_BASE_64,
+        ));
+        code.extend_from_slice(&[0x85, 0xC9, 0x75, 0x26]); // test ecx, ecx; jne second
+        code.extend_from_slice(&[0x45, 0x8B, 0x8C, 0x80]); // mov r9d, [r8 + rax*4 + first]
+        let first_disp = code.len();
+        code.extend_from_slice(&[0; 4]);
+        let tail = code.len();
+        code.extend_from_slice(&[0x4D, 0x01, 0xC1, 0x41, 0xFF, 0xE1]); // tail: add r9, r8; jmp r9
+        let mut cases = [0u64; 4];
+        for (n, value) in [10u8, 20, 30, 40].into_iter().enumerate() {
+            cases[n] = code.len() as u64;
+            code.extend_from_slice(&[0xB8, value, 0, 0, 0, 0xC3]); // mov eax, value; ret
+        }
+        assert_eq!(
+            cases[2], 0xB8,
+            "where the first case of the second table lies"
+        );
+        assert_eq!(code.len(), function + 0x31, "where `jne second` goes");
+        code.extend_from_slice(&[0x45, 0x8B, 0x8C, 0x80]); // second: mov r9d, [r8 + rax*4 + second]
+        let second_disp = code.len();
+        code.extend_from_slice(&[0; 4]);
+        let back = tail as i64 - (code.len() as i64 + 2);
+        code.extend_from_slice(&[0xEB, back as i8 as u8]); // jmp tail
+        let second_table = code.len();
+        code.extend_from_slice(&rva_entries(&cases[2..]));
+        let first_table = code.len();
+        code.extend_from_slice(&rva_entries(&cases[..2]));
+        code[first_disp..first_disp + 4].copy_from_slice(&rva(first_table));
+        code[second_disp..second_disp + 4].copy_from_slice(&rva(second_table));
+        code.extend_from_slice(&[0xCC, 0xCC]);
+        let next_function = code.len() as u64;
+        code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0xC3]);
+        (
+            code,
+            function as u64,
+            cases,
+            second_table as u64,
+            first_table as u64,
+            next_function,
+        )
+    }
+
+    /// The table that is read by the load behind the jump lies in front of the other one.
+    /// Only the table whose load stands in front of the jump was found, and what was kept
+    /// clear of began there: a patch was written over the first entry of the other.
+    #[test]
+    fn a_table_in_the_text_is_never_patched_wherever_its_entry_is_loaded() {
+        let (code, function, cases, second_table, first_table, next_function) =
+            merged_rva_switches_in_text();
+        assert!(second_table < first_table);
+        let starts_of = [
+            TEXT_VA_64,
+            TEXT_VA_64 + function,
+            TEXT_VA_64 + next_function,
+        ];
+        let (ctx, data) = synthetic64(&code, &[], &starts_of);
+
+        let result = find_basic_blocks_pe(&ctx, &data, &None).expect("block detection");
+        let facts = result.facts.as_ref().expect("facts");
+        let (tables, behind) = (TEXT_VA_64 + second_table, TEXT_VA_64 + next_function);
+        for b in &result.blocks {
+            let end = b.va + b.displaced_len as u64;
+            assert!(
+                end <= tables || b.va >= behind,
+                "the window at {:#x}..{end:#x} overwrites the tables at {tables:#x}..{behind:#x}",
+                b.va
+            );
+        }
+        // What both tables name is known, and where the jump goes is not.
+        for off in cases {
+            assert!(
+                facts.entries.contains(&(TEXT_VA_64 + off)),
+                "case at +{off:#x}"
+            );
+        }
+        assert!(
+            facts.is_tainted(TEXT_VA_64 + function),
+            "{:?}",
+            facts.tainted
+        );
+        assert!(starts(&result).contains(&behind));
+    }
+
+    /// What a read with an index names outside the text is not for this rule, whatever
+    /// stands there: a table of RVAs in `.rdata` is the table of the jump that is made
+    /// from it, and without such a jump its words are numbers. A place in the code that
+    /// one of them happens to name is no entry point for that, and the block around it is
+    /// patched whole.
+    #[test]
+    fn a_read_that_names_rvas_outside_the_text_makes_no_entry_points() {
+        // mov eax, [rcx + rdx*4 + table]; ret
+        let mut code = vec![0x8B, 0x84, 0x91];
+        code.extend_from_slice(&((RDATA_VA_64 - IMAGE_BASE_64) as u32).to_le_bytes());
+        code.push(0xC3);
+        code.resize(0x10, 0xCC);
+        let second = TEXT_VA_64 + code.len() as u64;
+        // push rbp; mov rbp, rsp; sub rsp, 0x20; ret
+        code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0xC3]);
+        // The RVA of the `sub`, four bytes into the second function.
+        let mut rdata = rva_entries(&[0x14]);
+        rdata.extend_from_slice(&[0xFF; 8]);
+        let (ctx, data) = synthetic64(&code, &rdata, &[TEXT_VA_64, second]);
+        let result = find_basic_blocks_pe(&ctx, &data, &None).expect("block detection");
+        let facts = result.facts.as_ref().expect("facts");
+        assert!(
+            !facts.entries.contains(&(second + 4)),
+            "{:x?}",
+            facts.entries
+        );
+        let block = result.blocks.iter().find(|b| b.va == second);
+        assert_eq!(block.map(|b| b.displaced_len), Some(8));
+    }
+
+    /// A read with an index whose displacement only happens to name a place in the text is
+    /// what most such reads are: an array in a large object. Where no RVA of an
+    /// instruction stands at that place, nothing is kept clear of. Nor is anything for a
+    /// read without an index, whatever stands there: that is no table.
+    #[test]
+    fn a_displacement_that_names_code_is_no_table_of_rvas() {
+        let function = [0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0xC3];
+        for (what, read) in [
+            // mov eax, [rcx + rdx*4 + 0x1010]: the second function is at that RVA, and its
+            // first four bytes are no RVA of anything.
+            (
+                "an index, and code at the place",
+                &[0x8B, 0x84, 0x91, 0x10, 0x10, 0, 0][..],
+            ),
+            // mov eax, [rcx + 0x1020]: the third function is at that RVA, and its first
+            // four bytes are the RVA of the second.
+            (
+                "no index, and an RVA at the place",
+                &[0x8B, 0x81, 0x20, 0x10, 0, 0],
+            ),
+        ] {
+            let mut code = read.to_vec();
+            code.push(0xC3);
+            code.resize(0x10, 0xCC);
+            let second = TEXT_VA_64 + code.len() as u64;
+            code.extend_from_slice(&function);
+            code.resize(0x20, 0xCC);
+            let third = TEXT_VA_64 + code.len() as u64;
+            // adc [rax], dl; add [rax], al; nop; ret: `10 10 00 00` is RVA 0x1010.
+            code.extend_from_slice(&rva_entries(&[0x10]));
+            code.extend_from_slice(&[0x90, 0xC3]);
+            let (ctx, data) = synthetic64(&code, &[], &[TEXT_VA_64, second, third]);
+            let result = find_basic_blocks_pe(&ctx, &data, &None).expect("block detection");
+            for start in [TEXT_VA_64, second, third] {
+                assert!(
+                    starts(&result).contains(&start),
+                    "{what}: no patch at {start:#x}"
+                );
+            }
+        }
     }
 
     #[test]

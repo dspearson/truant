@@ -775,7 +775,12 @@ Things to know:
   jump. A case of the other lay two bytes into a block, and the rewritten program died of
   a page fault under Wine.) A table of that kind in the text itself, where that compiler
   puts it, is kept clear of up to the function that follows; what it names are places where
-  blocks begin, and its jump has targets that are not known.
+  blocks begin, and its jump has targets that are not known. Such a table is known by
+  whatever reads it: an instruction that reads with an index at a displacement which,
+  counted from where the image is loaded, is a place in the text where the RVA of an
+  instruction stands. (Only a load in the instructions in front of a jump used to count.
+  Where two switches share a jump, the load of the second stands elsewhere; a patch was
+  written over the first entry of its table, and the rewritten program did not end.)
   Two things are taken on trust there. Every call is taken to come back, and the one that
   reports an error and ends the program does not: the way back through it leads to values
   that never get to the jump. So where the address of a table does reach a jump, whatever
@@ -1326,7 +1331,7 @@ behind a pipe from being started.
 | `strip_e2e` | Rewritten programs and shared libraries after `strip` and `objcopy`: they run, and report the coverage they reported before |
 | `heap_san_inline_e2e` | The inline heap sanitiser of static binaries |
 | `pe_e2e` | PE32/PE64 structural validation, headers, entry points, hooks, heap/sidecar sanitiser, auto-strip, DLL .reloc |
-| `pe_blocks`, `pe_switch`, `pe_coff_symbols`, `pe_hostile`, `pe_options` | PE block discovery, jump tables (RVA tables, two of them that share one jump, tables inside `.text`, a jump behind a place whose address the code takes), COFF symbols, hostile headers, a .NET assembly, programs for firmware, options that are refused |
+| `pe_blocks`, `pe_switch`, `pe_coff_symbols`, `pe_hostile`, `pe_options` | PE block discovery, jump tables (RVA tables, two of them that share one jump, tables inside `.text` wherever they are read, a jump behind a place whose address the code takes), COFF symbols, hostile headers, a .NET assembly, programs for firmware, options that are refused |
 | `pe_shm`, `pe_dll`, `pe_hooks`, `pe_import_hooks`, `pe_hook_layout`, `pe_hook_stack_pointer`, `pe_replace_callee_pops`, `pe_sanitiser`, `sanitiser_windows` | Mostly under Wine: coverage reaching the fuzzer's shared memory, DLL entry code, hooks (imports, the stack pointer a handler sees, `ret N`), the heap sanitiser DLL |
 | `pe_aslr`, `pe_relocations`, `pe_unwind` | Base relocations of a rewritten image (the new table, a load at another base under Wine, what is said when they are taken away), function table and unwind information for the coverage trampolines |
 | `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads), symbol resolution, vector state, the C header |
