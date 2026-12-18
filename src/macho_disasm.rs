@@ -343,7 +343,22 @@ pub fn find_basic_blocks_macho(
     crate::v8_builtins::report(&builtins);
     // Nor is what the code reads as data out of its own text code, whatever it decodes
     // as. (What a builtin reads is in the builtins.)
-    let read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &builtins);
+    let mut read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &builtins);
+    // And what the code reads through an address of the text that it took: a table that
+    // hand-written code keeps beside the routine which uses it, and that the file does
+    // not list as data in code. Where such a table ends is not known: nothing is patched
+    // from there to the end of its function.
+    let through =
+        x86_blocks::read_through_an_address(&swept.instructions, &region, absolute_addresses);
+    read_as_data.extend(through.iter().map(|&place| {
+        let next_function = hints.function_starts.range(place + 1..).next();
+        (
+            place,
+            next_function.map_or(region.end(), |&next| next.min(region.end())),
+        )
+    }));
+    read_as_data.sort_unstable();
+    read_as_data.dedup();
     excluded.extend(read_as_data.iter().copied());
     crate::disasm::report_read_as_data(&read_as_data);
 

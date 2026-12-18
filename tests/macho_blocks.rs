@@ -335,6 +335,39 @@ fn absolute_addresses_in_the_code_count_only_when_the_image_is_not_position_inde
     assert!(block_vas(&result).contains(&(t + 0x12)));
 }
 
+/// A table of constants in the text that the file does not list as data in code (what
+/// hand-written code is assembled to): the function reads it through its address, and
+/// nothing is patched from there to the next function.
+#[test]
+fn what_the_code_reads_through_an_address_is_never_patched() {
+    // lea rdx, [rip + 5]; mov rax, [rdx + rdi*8]; ret; the table: bytes that decode as
+    // `mov eax, 0xa000000` and more, the last of which ends where the table does (the
+    // function behind it is decoded as it is).
+    let function = [0x48, 0x8D, 0x15, 5, 0, 0, 0, 0x48, 0x8B, 0x04, 0xFA, RET];
+    let table = [
+        0xB8, 0, 0, 0, 0x0A, 0, 0, 0, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x90,
+    ];
+    let second = [0xB9, 2, 0, 0, 0, RET]; // mov ecx, 2 ; ret
+    let text = code(&[&function, &table, &second]);
+    let b = exe(&text);
+    let t = b.text_va();
+    let (at_table, at_second) = (
+        t + function.len() as u64,
+        t + (function.len() + table.len()) as u64,
+    );
+    let built = b.symbol("_main", t).symbol("_second", at_second).build();
+    let (_, result) = analyse(&built);
+    for block in &result.blocks {
+        let end = block.va + block.displaced_len as u64;
+        assert!(
+            end <= at_table || block.va >= at_second,
+            "the window at {:#x}..{end:#x} overwrites the table at {at_table:#x}",
+            block.va
+        );
+    }
+    assert_eq!(block_vas(&result), vec![t, at_second]);
+}
+
 #[test]
 fn data_in_the_text_is_never_patched() {
     // LC_DATA_IN_CODE marks 0x20 bytes at +0x40 as data. A symbol inside it (a table label)

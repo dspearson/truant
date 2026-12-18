@@ -303,6 +303,101 @@ pub fn read_as_data(
     read
 }
 
+/// The places of the text that its code reads or writes through an address it took, in
+/// ascending order: `lea rdx, [rip + table]` and, in the instructions that follow, `mov
+/// eax, [rdx + rax*4]`. In code that is not position independent the address may be a
+/// number (`mov edx, table`), or stand in the read itself (`mov eax, [rax*4 + table]`).
+///
+/// An address of the text that code takes is that of a function as a rule. Where it is
+/// used to address memory right away it is that of data: a jump table that hand-written
+/// code keeps beside the routine which jumps through it, a table of constants, or code
+/// that the program reads, to copy it or to check it. [`read_as_data`] knows the reads
+/// that name their place by themselves, and how many bytes they read. Of what is read
+/// through a register only where it begins is known: whoever asks keeps clear of it up
+/// to the end of the function that it lies in.
+pub fn read_through_an_address(
+    instructions: &[Instruction],
+    text: &TextRegion,
+    absolute_addresses: bool,
+) -> BTreeSet<u64> {
+    let mut places = BTreeSet::new();
+    let mut info = InstructionInfoFactory::new();
+    for (at, instr) in instructions.iter().enumerate() {
+        let place = match address_taken(instr, text, absolute_addresses) {
+            Some(Taken {
+                address,
+                into: Some(register),
+            }) => first_read_through(instructions, at, register, address, &mut info),
+            _ => None,
+        };
+        // A read that names its table in its displacement, with an index that counts
+        // the entries and nothing else. (With a base register as well, the displacement
+        // is as often a distance into a very large object: the heap of a Go program is
+        // one of several megabytes, and its fields are read at displacements that are
+        // addresses of the text. What is read at an address alone is for
+        // [`read_as_data`], which knows how much is read.)
+        let stated = (absolute_addresses
+            && !matches!(instr.mnemonic(), Mnemonic::Lea | Mnemonic::Nop)
+            && (0..instr.op_count()).any(|n| instr.op_kind(n) == OpKind::Memory)
+            && instr.memory_base() == Register::None
+            && instr.memory_index() != Register::None
+            && !matches!(instr.memory_segment(), Register::FS | Register::GS))
+        .then(|| instr.memory_displacement64());
+        places.extend(
+            place
+                .into_iter()
+                .chain(stated)
+                .filter(|&at| text.contains(at)),
+        );
+    }
+    places
+}
+
+/// Where the first of the instructions that follow instruction `at` in a row reads or
+/// writes memory through `register`, which holds `address`: at the address and the
+/// displacement of the access, from where an index counts. `None` if the register is
+/// given another value first, or the row ends at a jump or a call
+/// ([`addresses_memory_next`]).
+fn first_read_through(
+    insns: &[Instruction],
+    at: usize,
+    register: Register,
+    address: u64,
+    info: &mut InstructionInfoFactory,
+) -> Option<u64> {
+    for pair in insns[at..].windows(2).take(USE_AHEAD) {
+        let (before, instr) = (&pair[0], &pair[1]);
+        if instr.ip() != before.next_ip() {
+            return None;
+        }
+        match use_of_an_address(instr, register) {
+            // A long `nop` names a register and reads nothing.
+            Some(true) if is_nop(instr) => {}
+            Some(true) if instr.memory_base().full_register() == register => {
+                return Some(address.wrapping_add(instr.memory_displacement64()));
+            }
+            Some(true) => return Some(address),
+            Some(false) => return None,
+            // Given another value by an instruction that is no `mov` (`imul rdx, [rsp],
+            // 0x48`, `xor edx, edx`): what is read through the register behind it is read
+            // through something else.
+            None if overwrites(info, instr, register) => return None,
+            None => {}
+        }
+    }
+    None
+}
+
+/// True if `instr` gives `register` (a full register), or a part of it, a value without
+/// reading it for that: `imul rdx, [rsp], 0x48`, `xor edx, edx`, `setne dl`. (An `add`
+/// reads what it writes: the address is still what the value is made from.)
+fn overwrites(info: &mut InstructionInfoFactory, instr: &Instruction, register: Register) -> bool {
+    info.info(instr)
+        .used_registers()
+        .iter()
+        .any(|used| used.register().full_register() == register && used.access() == OpAccess::Write)
+}
+
 /// The bytes of `text` that `instr` reads or writes as data, as `[start, end)`: what it
 /// addresses relative to itself or by a plain address (see [`read_as_data`]).
 fn read_of_the_text(instr: &Instruction, text: &TextRegion) -> Option<(u64, u64)> {
@@ -3906,6 +4001,119 @@ mod tests {
         let jt = resolved_in(&code, &image);
         assert_eq!(jt.unresolved, vec![jump]);
         assert!(jt.based.is_empty() && jt.targets.is_empty());
+    }
+
+    /// What the code reads through an address of the text that it took: where, and what
+    /// is none.
+    #[test]
+    fn the_places_that_are_read_through_an_address_of_the_text() {
+        // `lea rdx, [rip + X]` at the start of the text, where X is the text's byte 0x40.
+        let lea = |to: u64| {
+            let mut bytes = vec![0x48, 0x8D, 0x15];
+            bytes.extend_from_slice(&((TEXT_VA + to) as i32 - (TEXT_VA as i32 + 7)).to_le_bytes());
+            bytes
+        };
+        let places = |code: &[u8], absolute: bool| -> Vec<u64> {
+            let mut code = code.to_vec();
+            code.resize(0x60, 0x90);
+            let swept = sweep(&code, TEXT_VA, 64, &no_seeds());
+            read_through_an_address(&swept.instructions, &region(&code), absolute)
+                .into_iter()
+                .map(|place| place - TEXT_VA)
+                .collect()
+        };
+        let then = |rest: &[u8]| [&lea(0x40)[..], rest].concat();
+        // mov eax, [rdx + rax*4]; ret
+        assert_eq!(places(&then(&[0x8B, 0x04, 0x82, RET]), false), [0x40]);
+        // mov rax, [rdx + 8]; ret: from the displacement on
+        assert_eq!(places(&then(&[0x48, 0x8B, 0x42, 0x08, RET]), false), [0x48]);
+        // mov eax, [rax + rdx]; ret: the address is the index
+        assert_eq!(places(&then(&[0x8B, 0x04, 0x10, RET]), false), [0x40]);
+        // nop word [rax + rax]; mov eax, [rdx]; ret: other instructions in between
+        let between = [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0x8B, 0x02, RET];
+        assert_eq!(places(&then(&between), false), [0x40]);
+
+        // The address is handed on, called, or put aside: that of a function.
+        // mov [rdi], rdx; ret
+        assert!(places(&then(&[0x48, 0x89, 0x17, RET]), false).is_empty());
+        // call rdx; mov eax, [rdx]; ret
+        assert!(places(&then(&[0xFF, 0xD2, 0x8B, 0x02, RET]), false).is_empty());
+        // mov rdx, rsi; mov eax, [rdx]; ret
+        assert!(places(&then(&[0x48, 0x89, 0xF2, 0x8B, 0x02, RET]), false).is_empty());
+        // nop dword [rdx]; ret: a long `nop` reads nothing
+        assert!(places(&then(&[0x0F, 0x1F, 0x02, RET]), false).is_empty());
+        // The address of something that is not in the text.
+        let elsewhere = [&lea(0x4000)[..], &[0x8B, 0x04, 0x82, RET]].concat();
+        assert!(places(&elsewhere, false).is_empty());
+
+        // A number is an address only in a file that is loaded where it says.
+        // mov edx, TEXT_VA + 0x40; mov eax, [rdx + rax*4]; ret
+        let mut number = vec![0xBA];
+        number.extend_from_slice(&((TEXT_VA + 0x40) as u32).to_le_bytes());
+        number.extend_from_slice(&[0x8B, 0x04, 0x82, RET]);
+        assert_eq!(places(&number, true), [0x40]);
+        assert!(places(&number, false).is_empty());
+        // mov eax, [rax*4 + TEXT_VA + 0x40]; ret
+        let mut stated = vec![0x8B, 0x04, 0x85];
+        stated.extend_from_slice(&((TEXT_VA + 0x40) as u32).to_le_bytes());
+        stated.push(RET);
+        assert_eq!(places(&stated, true), [0x40]);
+        assert!(places(&stated, false).is_empty());
+        // What is none: a register that points at a large object, with a displacement
+        // that happens to be an address of the text (the heap of a Go program is read
+        // so), the stack, an address that is only computed, a long `nop`, the thread's
+        // block, and what is read at an address alone or relative to the instruction
+        // (which [`read_as_data`] knows).
+        let at = |opcode: &[u8]| {
+            let mut bytes = opcode.to_vec();
+            bytes.extend_from_slice(&((TEXT_VA + 0x40) as u32).to_le_bytes());
+            bytes.push(RET);
+            bytes
+        };
+        // movzx eax, byte [rdi + TEXT_VA + 0x40]
+        assert!(places(&at(&[0x0F, 0xB6, 0x87]), true).is_empty());
+        // mov eax, [rdi + rax*4 + TEXT_VA + 0x40]: the same with an index
+        assert!(places(&at(&[0x8B, 0x84, 0x87]), true).is_empty());
+        // mov eax, [rsp + TEXT_VA + 0x40]
+        assert!(places(&at(&[0x8B, 0x84, 0x24]), true).is_empty());
+        // mov eax, [rax*4 + 0x70000000]; ret: a table that is not in the text
+        let elsewhere = [0x8B, 0x04, 0x85, 0, 0, 0, 0x70, RET];
+        assert!(places(&elsewhere, true).is_empty());
+        // mov eax, [rdx + 0x100000]; ret: far behind the address that was taken
+        let far = then(&[0x8B, 0x82, 0, 0, 0x10, 0, RET]);
+        assert!(places(&far, false).is_empty());
+        // lea eax, [rax*4 + TEXT_VA + 0x40]
+        assert!(places(&at(&[0x8D, 0x04, 0x85]), true).is_empty());
+        // nop dword [rax*4 + TEXT_VA + 0x40]
+        assert!(places(&at(&[0x0F, 0x1F, 0x04, 0x85]), true).is_empty());
+        // mov eax, fs:[rax*4 + TEXT_VA + 0x40]
+        assert!(places(&at(&[0x64, 0x8B, 0x04, 0x85]), true).is_empty());
+        // mov eax, [rip + 0x3a]: the text's byte 0x40
+        assert!(places(&[0x8B, 0x05, 0x3A, 0, 0, 0, RET], true).is_empty());
+        // mov eax, [TEXT_VA + 0x40]: a read at an address alone
+        assert!(places(&at(&[0x8B, 0x04, 0x25]), true).is_empty());
+
+        // The register is given another value by an instruction that is no `mov`, and
+        // what is read through it then is read through something else.
+        // imul rdx, [rsp], 0x48; mov eax, [rsi + rdx]; ret
+        let other = [0x48, 0x6B, 0x14, 0x24, 0x48, 0x8B, 0x04, 0x16, RET];
+        assert!(places(&then(&other), false).is_empty());
+        // xor edx, edx; mov eax, [rsi + rdx]; ret
+        assert!(places(&then(&[0x31, 0xD2, 0x8B, 0x04, 0x16, RET]), false).is_empty());
+        // add rdx, 8; mov eax, [rdx]; ret: still made from the address
+        assert_eq!(
+            places(&then(&[0x48, 0x83, 0xC2, 0x08, 0x8B, 0x02, RET]), false),
+            [0x40]
+        );
+
+        // The read has to follow in a row. Here a byte that is no instruction stands
+        // between (`06`), and the sweep goes on behind it at a known entry.
+        let mut broken = then(&[0x06, 0x8B, 0x02, RET]);
+        broken.resize(0x60, 0x90);
+        let swept = sweep(&broken, TEXT_VA, 64, &[TEXT_VA + 8].into());
+        assert!(swept.is_instruction_start(TEXT_VA + 8) && !swept.gaps.is_empty());
+        let found = read_through_an_address(&swept.instructions, &region(&broken), false);
+        assert!(found.is_empty(), "{found:x?}");
     }
 
     /// The `lea` before this jump names a table, and the jump is made from another one:

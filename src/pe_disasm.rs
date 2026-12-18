@@ -549,6 +549,13 @@ pub fn find_basic_blocks_pe(
         .iter()
         .copied()
         .chain(tables.in_text.iter().map(|&(start, _)| start))
+        // What the code reads through an address of the text that it took is a table
+        // like these, whatever it holds.
+        .chain(x86_blocks::read_through_an_address(
+            &swept.instructions,
+            &region,
+            true,
+        ))
         .collect();
     for &table in &tables_in_text {
         let next_function = function_starts
@@ -1654,6 +1661,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A table of constants in the text that the function reads through its address
+    /// (`lea rdx, [rip + table]; mov rax, [rdx + rcx*8]`): nothing is patched from there
+    /// to the next function, as for the jump tables that the compiler puts there.
+    #[test]
+    fn what_the_code_reads_through_an_address_is_never_patched() {
+        let mut code = vec![0x48, 0x8D, 0x15, 5, 0, 0, 0, 0x48, 0x8B, 0x04, 0xCA, 0xC3];
+        let table = TEXT_VA_64 + code.len() as u64;
+        // Bytes that decode as `mov eax, 0xa000000` and more, the last of which ends
+        // where the table does: the function behind it is decoded as it is.
+        code.extend_from_slice(&[0xB8, 0, 0, 0, 0x0A, 0, 0, 0]);
+        code.extend_from_slice(&[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x90]);
+        let second = TEXT_VA_64 + code.len() as u64;
+        code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0xC3]);
+        let (ctx, data) = synthetic64(&code, &[], &[TEXT_VA_64, second]);
+        let result = find_basic_blocks_pe(&ctx, &data, &None).expect("block detection");
+        for b in &result.blocks {
+            let end = b.va + b.displaced_len as u64;
+            assert!(
+                end <= table || b.va >= second,
+                "the window at {:#x}..{end:#x} overwrites the table at {table:#x}",
+                b.va
+            );
+        }
+        assert_eq!(starts(&result), vec![TEXT_VA_64, second]);
     }
 
     #[test]

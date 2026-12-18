@@ -600,8 +600,18 @@ Things to know:
   a hook or a persistent address whose patch would is refused. That is so for ELF, PE and
   Mach-O, and in an ELF file also for an instruction in another code section that reads from
   `.text` (a program made for the purpose read the bytes of a jump where its constant had
-  been). On AArch64 a constant that an instruction loads from the text was kept out of
-  patches already. On the system this was tried on, 23 of the 11,143 ELF files have code
+  been). So does an instruction that reads through a register which was given an address
+  of the text just before (`lea table(%rip), %rdx`, then `mov (%rdx,%rax,4), %eax`), and in
+  code at a fixed address one that has such an address in its operand with an index and
+  no other register (`mov table(,%rax,4), %eax`). Hand-written code keeps its jump tables and
+  its constants that way, inside the function that uses them, where an address that code
+  takes is otherwise that of a function. Of such a read only where it begins is known:
+  nothing is patched from there to the end of the function it lies in (in a PE or Mach-O
+  file, to the function that follows), and a hook there is refused. A function with its
+  jump table inside it had the first entry of the table patched over, and the rewritten
+  program died of a segmentation fault or did not end; one that read a constant from such
+  a table printed another number and ended with status 0. On AArch64 a constant that an
+  instruction loads from the text was kept out of patches already. On the system this was tried on, 23 of the 11,143 ELF files have code
   that reads its own text, and in 17 of them a patch lay over what is read: Chromium (165
   patches; the renderer of the rewritten browser crashed, and now it renders the page it is
   given as the original does), Qt's WebEngine and an Electron application, which have V8
@@ -1322,6 +1332,7 @@ behind a pipe from being started.
 | `v8_builtins_blocks` | Such a blob in a Mach-O file for x86-64 and for arm64 and in an ELF file for AArch64: no block and no patch in the builtins, the code around them instrumented as ever; code whose padding is not where the table says is no blob |
 | `valgrind_tool_e2e` | When Valgrind is installed: a program with interrupted system calls, a second thread, a read behind a block and lost blocks prints the same and gets the same report under a rewritten memcheck as under the installed one; the code between the fences is byte for byte what it was, and a hook into it is refused |
 | `aarch64_fenced_code` | Code between two pages of the word `0xFFFFFFFF` in an ELF file for AArch64, as a tool of Valgrind has it: not a word of it changes in a rewrite, with names on the routines and stripped; with a fence that is a word short of a page, with one fence alone and with fences far apart the same code is instrumented as ever |
+| `tables_in_text_e2e` | A jump table and a table of constants inside the function that reads them through an address it takes, in a program that is loaded anywhere and in one that is not: the same results after the rewrite, and a hook over the table is refused |
 | `constants_in_code_e2e` | A function that reads a constant out of one of its own instructions, as the builtins of V8 do, and one with a constant behind its `ret`: the same results after the rewrite, natively and as a Windows program under Wine; a hook over such a constant is refused |
 | `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused; the same program published as a single file with the runtime linked into it, and compiled ahead of time (when the packs for that are in the package cache), gives the same output after the rewrite; a small C program that knows a fault by its address, as those runtimes do, still finds it |
 | `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |

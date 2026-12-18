@@ -521,6 +521,18 @@ pub fn find_basic_blocks(
     let mut read_as_data = x86_blocks::read_as_data(&swept.instructions, &region, &replicated);
     // So does what the code of another section reads out of the text.
     read_as_data.extend(from_other_code.reads.iter().copied());
+    // And what the code reads through an address of the text that it took: a table that
+    // hand-written code keeps beside the routine which uses it. Where such a table ends
+    // is not known: nothing is patched from there to the end of its function.
+    let through =
+        x86_blocks::read_through_an_address(&swept.instructions, &region, absolute_addresses);
+    read_as_data.extend(through.iter().map(|&place| {
+        let next_function = function_starts.range(place + 1..).next();
+        (
+            place,
+            next_function.map_or(region.end(), |&next| next.min(region.end())),
+        )
+    }));
     read_as_data.sort_unstable();
     read_as_data.dedup();
     excluded.extend(read_as_data.iter().copied());
