@@ -889,6 +889,11 @@ Things to know:
   that would take in such an instruction is refused when the instruction runs once the first
   instruction of the patch does: the `ud2` at the end of a straight line of code is such a
   one, the padding behind a function that is shorter than the patch is not.
+  In AArch64 code the words that only trap are `brk`, `hlt` and `udf`, and a patch is one
+  instruction there (two for an `adrp` and the instruction that uses its page address). A
+  block that begins with such a word gets no patch, the word is not taken along behind an
+  `adrp`, and a hook or the entry of persistent mode on one is refused. What stands behind
+  such a word needs no rule there: it begins a block only where a branch or a name says so.
   A test program with five such traps, each with a byte or two behind it that its handler
   reads, printed nothing and ended with status 3 after a rewrite, and with a hook that does
   nothing on one of the five functions as well; it prints its five results and the five
@@ -1159,14 +1164,6 @@ What is known not to work, or has not been run where it would have to run:
   program, and none of them after the rewrite. The same goes for a sample that a profiler takes
   there. Exceptions and panics are not affected: they start at a call, and calls return into
   the original code. Look at a crash with the original program and the same input.
-- **On AArch64 an instruction that traps on purpose can be moved.** In x86 code no patch
-  carries off a `ud2`, `int3`, `hlt` or one of their kind that the program gets to through the
-  patch (see "Things to know" under [Coverage instrumentation](#coverage-instrumentation)). On
-  AArch64 `brk` and `hlt` are instructions like any other to the rewrite: one that begins a
-  block is moved by the patch for coverage, and one at the start of a hooked function by the
-  patch of the hook, and traps in the added code. A program that ends at its trap is not
-  affected, apart from the address (see the limit above). A program that goes on from a trap
-  is: one whose handler looks the address of the trap up in a table.
 - **In a PE file the places that only the unwinder leads to are not read.** Where a function
   goes on behind a `catch` or an `__except`, and the small routines that destroy an object
   while an exception passes, are named in the unwind data of the file (for C++ in the
@@ -1404,7 +1401,7 @@ behind a pipe from being started.
 | `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads), symbol resolution, vector state, the C header |
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
-| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
+| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections, the words that only trap |
 | `trap_e2e` | A program that traps on purpose in five functions (`ud2`, `int3`, `hlt`), keeps a byte or two behind each trap that its handler reads, and goes on behind them: in one function the code decodes out of step from the byte on, in another the byte decodes as a `nop`. The same results and the same five bytes after the rewrite, linked three ways; a hook whose patch would carry such a trap off is refused, and one on the function that calls them works |
 | `data_in_function_e2e` | A function with a byte of data in it that the code jumps over: the patch that the sweep, out of step behind that byte, plans in the middle of an instruction is withdrawn, and the program computes what it computed |
 | `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so; the original is put at the output as a new file (a second name of the input keeps the input) with the permissions of an output |

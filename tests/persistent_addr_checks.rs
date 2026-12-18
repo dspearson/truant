@@ -116,6 +116,63 @@ fn an_x86_64_persistent_address_outside_text_is_refused() {
     }
 }
 
+/// The entry of persistent mode replaces one word in AArch64 code. One that only traps
+/// would trap in the added code instead, at an address that whatever handles the trap
+/// knows nothing of: such an address is refused, in both formats.
+#[cfg(feature = "aarch64")]
+#[test]
+fn an_aarch64_persistent_address_at_a_trap_is_refused() {
+    use aarch64_common::{NOP, RET, Sym, TEXT_VA, build_elf, rewrite_error, words};
+
+    // brk #1, hlt #0, udf #1
+    for trap in [0xD420_0020u32, 0xD440_0000, 0x0000_0001] {
+        let text = words(&[NOP, RET, trap, RET]);
+        let elf = build_elf(
+            &text,
+            TEXT_VA,
+            &[
+                Sym::func("start", TEXT_VA, 8),
+                Sym::func("second", TEXT_VA + 8, 8),
+            ],
+        );
+        let err = rewrite_error(&elf, |c| c.persistent_addr = Some(TEXT_VA + 8));
+        assert!(
+            err.contains("--persistent-addr") && err.contains("only traps"),
+            "ELF, {trap:#x}: {err}"
+        );
+        // The word behind it is an instruction like any other.
+        aarch64_common::rewrite_bytes(&elf, |c| c.persistent_addr = Some(TEXT_VA + 12))
+            .expect("an address behind the trap");
+
+        let mut text = arm64_text();
+        text[0x20..0x24].copy_from_slice(&trap.to_le_bytes());
+        let exe = || MachoBuilder::exe_arm64().text_bytes(&text);
+        let err = persistent_at(exe(), |start| start + 0x20).expect_err("an address at a trap");
+        assert!(
+            err.contains("--persistent-addr") && err.contains("only traps"),
+            "Mach-O, {trap:#x}: {err}"
+        );
+        // The word in front of it is an instruction like any other.
+        persistent_at(exe(), |start| start + 0x1c).expect("an address in front of the trap");
+    }
+}
+
+/// The bytes of x86 code are not words of AArch64 code: `mov eax, 1` begins with four
+/// bytes that would be a `udf` there, and is a place for the entry like any other.
+#[test]
+fn x86_64_code_is_not_judged_by_the_words_of_another_machine() {
+    let mut text = vec![
+        0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+        0x85, 0xFF, // test edi, edi
+        0x74, 0x02, // je +2
+        0xFF, 0xC0, // inc eax
+        0xC3, // ret
+    ];
+    text.resize(0x40, 0x90);
+    let exe = MachoBuilder::exe_x86_64().text_bytes(&text);
+    persistent_at(exe, |text| text).expect("the start of a function");
+}
+
 /// An AArch64 ELF: the address has to be on a 4-byte boundary there as well.
 #[cfg(feature = "aarch64")]
 #[test]

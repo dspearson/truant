@@ -878,6 +878,14 @@ pub fn extract_displaced_bytes(
     Ok((slice[..total].to_vec(), total))
 }
 
+/// True for a word of AArch64 code that only traps: `brk` and `hlt`, with whatever number,
+/// and `udf`, the word that is undefined for good. What handles the trap is told the
+/// address at which it happened, and may look that address up: such a word means what it
+/// means only where it stands, and no patch carries it off.
+pub(crate) fn aarch64_only_traps(word: u32) -> bool {
+    matches!(word & 0xFFE0_001F, 0xD420_0000 | 0xD440_0000) || word >> 16 == 0
+}
+
 /// FNV-1a hash of a u64, folded to 16 bits via XOR.
 ///
 /// Used to generate block IDs for coverage instrumentation.
@@ -896,6 +904,37 @@ pub(crate) fn fnv_hash_u16(val: u64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_words_of_aarch64_code_that_only_trap() {
+        for (what, word) in [
+            ("brk #0", 0xD420_0000u32),
+            ("brk #1", 0xD420_0020),
+            ("brk #0xf000", 0xD43E_0000),
+            ("hlt #0", 0xD440_0000),
+            ("hlt #0xf000", 0xD45E_0000),
+            ("udf #0", 0),
+            ("udf #0xffff", 0x0000_FFFF),
+        ] {
+            assert!(aarch64_only_traps(word), "{what}");
+        }
+        // A system call comes back, and the others are instructions like any other, or
+        // words that are no instruction and that nobody puts into code on purpose.
+        for (what, word) in [
+            ("svc #0", 0xD400_0001u32),
+            ("hvc #0", 0xD400_0002),
+            ("smc #0", 0xD400_0003),
+            ("dcps1", 0xD4A0_0001),
+            ("tcancel #0", 0xD460_0000),
+            ("the word of a brk with another low bit", 0xD420_0001),
+            ("the word of a hlt with other low bits", 0xD440_0003),
+            ("a word of the reserved space that is not udf", 0x0001_0000),
+            ("nop", 0xD503_201F),
+            ("ret", 0xD65F_03C0),
+        ] {
+            assert!(!aarch64_only_traps(word), "{what}");
+        }
+    }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]

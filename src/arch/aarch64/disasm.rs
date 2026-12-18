@@ -789,7 +789,8 @@ impl Disassembler for AArch64Disassembler {
             // instruction after it (8 bytes): it computes a page address that the next
             // instruction consumes, so the two are relocated as a unit. The second word
             // has to be code of the same text: an ADRP at the end of a stretch of code is
-            // displaced alone, the data behind it stays where it is. It must not be a block
+            // displaced alone, the data behind it stays where it is, and so does a word
+            // that only traps (`aarch64_only_traps`). It must not be a block
             // start either (something branches to it independently), nor a place that
             // code in another section branches to, nor an instruction that has to stay
             // where it is: the one in front of a restartable sequence, and a tracing probe
@@ -809,6 +810,7 @@ impl Disassembler for AArch64Disassembler {
                     && !exclusive.overlaps(next_va, next_va.saturating_add(1))
                     && !probes.contains(&next_va)
                     && let Some(next) = word_at(next_va)
+                    && !crate::disasm::aarch64_only_traps(next)
                 {
                     // What is read through the page address the ADRP computed is a
                     // variable of the program: no nil pointer there.
@@ -822,11 +824,16 @@ impl Disassembler for AArch64Disassembler {
             // The patch goes to the start of the block; where faults have to stay in
             // place, to the first instruction further in that cannot fault. Everything in
             // a block before its last instruction runs on to the next one.
+            // A word that only traps stays where it is, for whatever handles the trap, and
+            // nothing behind it runs when the block does: the block gets no patch then.
             let mut patch_va = block_va;
             let displaced_len = loop {
+                if word_at(patch_va).is_some_and(crate::disasm::aarch64_only_traps) {
+                    break Err(SkipReason::TrapInWindow);
+                }
                 let (len, faults) = window(patch_va);
                 if !(faults_in_place && faults) {
-                    break Some(len);
+                    break Ok(len);
                 }
                 patch_va += 4;
                 if patch_va >= block_end
@@ -836,12 +843,15 @@ impl Disassembler for AArch64Disassembler {
                     || is_not_code_word(patch_va)
                     || exclusive.overlaps(patch_va, patch_va.saturating_add(1))
                 {
-                    break None;
+                    break Err(SkipReason::FaultInWindow);
                 }
             };
-            let Some(displaced_len) = displaced_len else {
-                skipped.push((block_va, SkipReason::FaultInWindow));
-                continue;
+            let displaced_len = match displaced_len {
+                Ok(len) => len,
+                Err(why) => {
+                    skipped.push((block_va, why));
+                    continue;
+                }
             };
 
             let file_offset = text_offset + (patch_va - text_va) as usize;

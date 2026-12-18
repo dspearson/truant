@@ -1522,6 +1522,24 @@ fn persistent_window(
         }
         BinaryFormat::Fat => unreachable!("fat binaries are handled before this point"),
     };
+    // In AArch64 code the entry replaces one word, and no later check looks at it (in x86
+    // code the plan does). A word that only traps would trap in the added code instead.
+    if aarch64 {
+        let word = addr
+            .checked_sub(ctx.text_section_va())
+            .and_then(|at| at.checked_add(ctx.text_section_offset()))
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| data.get(at..)?.first_chunk::<4>())
+            .map(|word| u32::from_le_bytes(*word));
+        if word.is_some_and(disasm::aarch64_only_traps) {
+            anyhow::bail!(
+                "the instruction at 0x{addr:x} only traps (`brk`, `hlt` or `udf`). What \
+                 handles a trap is told the address at which it happened, and may look that \
+                 address up: carried into the added code, the instruction would trap at \
+                 another address. Name a function that does not begin with one"
+            );
+        }
+    }
     Ok(plan::PersistentWindow { va: addr, len })
 }
 

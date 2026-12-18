@@ -601,6 +601,27 @@ fn a_hook_that_would_carry_off_a_trap_is_refused() {
     assert_eq!(result.hooks_applied, 1);
 }
 
+/// The bytes of x86 code are not words of AArch64 code: `mov eax, 1` begins with four bytes
+/// that would be a `udf` there, and takes a hook like any other instruction.
+#[test]
+fn a_hook_on_x86_code_is_not_judged_by_the_words_of_another_machine() {
+    let text = code(&[&[0xB8, 1, 0, 0, 0], &XOR_ECX, &XOR_EDX, &[RET]]);
+    let b = exe(&text);
+    let t = b.text_va();
+    let built = b.symbol("_main", t).build();
+    let dir = test_dir();
+    let (input, output) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::write(&input, &built.bytes).unwrap();
+    let mut config = coverage_config(&input, &output);
+    config.hooks = Some(write_hooks(
+        dir.path(),
+        "hook",
+        &format!("[[hook]]\ntarget = \"0x{t:x}\"\nmode = \"pre\"\nshellcode = [0x90, 0xC3]\n"),
+    ));
+    let result = rewrite(&config).expect("a hook on a mov");
+    assert_eq!(result.hooks_applied, 1);
+}
+
 /// The jump table of a `switch` in an arm64 program: the compiler puts it right behind the
 /// function and lists it in `LC_DATA_IN_CODE`. The AArch64 block finder did not read that
 /// table (the x86-64 one does), so the first entry, which follows the `ret` and so looks

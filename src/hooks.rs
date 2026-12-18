@@ -376,6 +376,25 @@ fn resolve_hooks_generic(
         let (sec_va, sec_offset) = resolver.verify_executable(i, &hook.target, target_va)?;
         let (displaced_bytes, displaced_len) =
             resolver.extract_displaced(i, &hook.target, target_va)?;
+        // In AArch64 code the patch of a hook is one word, and no later check looks at it
+        // (in x86 code the plan does: `plan::check_against_code`). A word that only traps
+        // would trap in the trampoline instead, at an address that whatever handles the
+        // trap knows nothing of.
+        if resolver.is_aarch64()
+            && displaced_bytes
+                .first_chunk::<4>()
+                .is_some_and(|word| crate::disasm::aarch64_only_traps(u32::from_le_bytes(*word)))
+        {
+            bail!(
+                "hook[{}] (target={}): the instruction at 0x{:x} only traps (`brk`, `hlt` or \
+                 `udf`). What handles a trap is told the address at which it happened, and \
+                 may look that address up: carried into a trampoline, the instruction would \
+                 trap at another address. Choose the function that calls this one",
+                i,
+                hook.target,
+                target_va,
+            );
+        }
         let file_offset = (target_va - sec_va) + sec_offset;
 
         if let Some(ref cond) = hook.condition {
