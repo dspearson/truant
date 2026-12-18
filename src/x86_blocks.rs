@@ -843,7 +843,7 @@ pub fn resolve_jump_tables(
         flow.note_tables(first.take());
         for (idx, known) in &mut jumps {
             let before = matches!(known, Known::Tables(_));
-            let found = flow.look(*idx, known, image, other_code, &mut out);
+            let found = flow.look(*idx, known, image, other_code, &mut out).goes_to;
             news |= before != matches!(known, Known::Tables(_));
             out.targets.extend(found.into_iter().flatten());
         }
@@ -971,11 +971,28 @@ struct Flow<'a> {
     starts: RefCell<BTreeSet<u64>>,
     /// What [`Flow::note_tables`] found for a jump, until it is looked at.
     noted: RefCell<HashMap<usize, Tables>>,
+    /// The instructions that the walk back from the jump which is asked about has looked
+    /// at so far, as indices into the sweep. Empty for a walk that was given up.
+    looked_at: RefCell<Vec<usize>>,
     info: RefCell<InstructionInfoFactory>,
 }
 
-/// The tables of a jump, and the register through which they were read, if through one.
-type Tables = (BTreeSet<Table>, Option<Register>);
+/// The tables of a jump, the register through which they were read, if through one, and
+/// the instructions that the walk back from the jump looked at.
+type Tables = (BTreeSet<Table>, Option<Register>, Vec<usize>);
+
+/// What a look at a jump found ([`Flow::look`]).
+#[derive(Default)]
+struct Look {
+    /// Where the jump goes, if that is new.
+    goes_to: Option<Vec<u64>>,
+    /// The instructions that the walk back from the jump looked at, as indices into the
+    /// sweep, each once. A way into one of them that becomes known later (a table that is
+    /// read names it) is all that can change what the walk finds: the jumps and the
+    /// entries of the file stay what they are. Empty for a walk that was given up for
+    /// its length, which more ways make no shorter.
+    looked_at: Vec<usize>,
+}
 
 /// What is known of one jump through a table, from one look at it to the next
 /// ([`Flow::look`]). A table that is read is a way into the code it names, and with more
@@ -1090,6 +1107,7 @@ impl<'a> Flow<'a> {
             read_through: Cell::new(None),
             starts: RefCell::new(BTreeSet::new()),
             noted: RefCell::new(HashMap::new()),
+            looked_at: RefCell::new(Vec::new()),
             info: RefCell::new(InstructionInfoFactory::new()),
         }
     }
@@ -1104,6 +1122,7 @@ impl<'a> Flow<'a> {
         }
         let mut steps = 0;
         self.read_through.set(None);
+        self.looked_at.borrow_mut().clear();
         let table = match jmp.op0_kind() {
             OpKind::Memory => {
                 let base = jmp.memory_base();
@@ -1363,8 +1382,10 @@ impl<'a> Flow<'a> {
                 seen.insert(here, !called);
                 *steps += 1;
                 if *steps > WALK_LIMIT {
+                    self.looked_at.borrow_mut().clear();
                     return Vec::new();
                 }
+                self.looked_at.borrow_mut().push(here);
                 let instr = &insns[here];
                 // Come to with a value that is not known: the end of the walk, or of a
                 // way that counts for less.
@@ -1486,6 +1507,38 @@ impl<'a> Flow<'a> {
             .collect()
     }
 
+    /// True if a jump goes to `target` through a table that was read.
+    fn comes_through_a_table(&self, target: u64) -> bool {
+        let all = self.through_tables.borrow();
+        all.range((target, 0)..=(target, usize::MAX))
+            .next()
+            .is_some()
+    }
+
+    /// True if a look at the jump at `idx` would find where it goes now. (For the check
+    /// of what [`TableJumps`] takes on trust.)
+    fn has_a_table_now(&self, idx: usize, image: &dyn ImageView, other_code: &Ranges) -> bool {
+        let Some(candidates) = self.tables_of(idx) else {
+            return false;
+        };
+        // As a look reads them: each table ends where another one begins, its own
+        // candidates among them. What the check adds to the starts it takes out again.
+        let mut starts = self.starts.borrow_mut();
+        let added: Vec<u64> = candidates
+            .iter()
+            .map(|table| table.layout().0)
+            .filter(|&start| starts.insert(start))
+            .collect();
+        let jmp = &self.sweep.instructions[idx];
+        let found = read_tables(
+            candidates, jmp, self.sweep, self.text, image, other_code, &starts,
+        );
+        for start in added {
+            starts.remove(&start);
+        }
+        !found.targets.is_empty()
+    }
+
     /// Take note that the jump at `index` goes to `targets` through its table, which was
     /// read through `register` if through one: ways into those places from now on.
     fn goes_through(&self, index: usize, targets: &[u64], register: Option<Register>) {
@@ -1534,14 +1587,17 @@ impl<'a> Flow<'a> {
                 .borrow_mut()
                 .extend(tables.iter().map(|table| table.layout().0));
             let register = self.read_through.take();
-            self.noted.borrow_mut().insert(idx, (tables, register));
+            let looked_at = self.looked_at.take();
+            self.noted
+                .borrow_mut()
+                .insert(idx, (tables, register, looked_at));
         }
     }
 
     /// Look at the jump through a table at `idx`, for the first time or again now that
-    /// more ways through tables are known. Returns where it goes if that is new. The
-    /// tables that lie in the text are added to `tables`, and so is what the tables name
-    /// ([`JumpTables::cases`]).
+    /// more ways through tables are known. Says where it goes if that is new, and what
+    /// the walk back from it looked at ([`Look`]). The tables that lie in the text are
+    /// added to `tables`, and so is what the tables name ([`JumpTables::cases`]).
     fn look(
         &self,
         idx: usize,
@@ -1549,16 +1605,26 @@ impl<'a> Flow<'a> {
         image: &dyn ImageView,
         other_code: &Ranges,
         tables: &mut JumpTables,
-    ) -> Option<Vec<u64>> {
+    ) -> Look {
+        let mut look = Look::default();
         if *known == Known::Unsteady {
-            return None;
+            return look;
         }
         let jmp = &self.sweep.instructions[idx];
         let noted = self.noted.borrow_mut().remove(&idx);
-        let (candidates, register) = match noted {
+        let (candidates, register, mut looked_at) = match noted {
             Some(noted) => noted,
-            None => (self.tables_of(idx)?, self.read_through.take()),
+            None => {
+                let Some(candidates) = self.tables_of(idx) else {
+                    return look;
+                };
+                let register = self.read_through.take();
+                (candidates, register, self.looked_at.take())
+            }
         };
+        looked_at.sort_unstable();
+        looked_at.dedup();
+        look.looked_at = looked_at;
         self.starts
             .borrow_mut()
             .extend(candidates.iter().map(|table| table.layout().0));
@@ -1577,7 +1643,6 @@ impl<'a> Flow<'a> {
                     *known = Known::Unsteady;
                     self.bases.borrow_mut().remove(&idx);
                 }
-                None
             }
             _ => {
                 tables.in_text.extend(found.in_text);
@@ -1585,14 +1650,14 @@ impl<'a> Flow<'a> {
                 // the jump counts as one of known targets or not.
                 let named = found.targets.iter().chain(&found.elsewhere);
                 tables.cases.extend(named.map(|&case| (jmp.ip(), case)));
-                if found.targets.is_empty() {
-                    return None;
+                if !found.targets.is_empty() {
+                    self.goes_through(idx, &found.targets, register);
+                    *known = Known::Tables(candidates);
+                    look.goes_to = Some(found.targets);
                 }
-                self.goes_through(idx, &found.targets, register);
-                *known = Known::Tables(candidates);
-                Some(found.targets)
             }
         }
+        look
     }
 
     /// The instructions of the sweep that jump to `target` or call it.
@@ -2079,6 +2144,10 @@ pub struct Reached {
     pub taken: usize,
     /// How many such addresses led nowhere: what lies there does not pass for code.
     pub refused: usize,
+    /// How many times a jump through a table was looked at for its table: once when it
+    /// was reached, and again whenever a table that was read since named a place on the
+    /// way back from it ([`TableJumps`]).
+    pub looks: usize,
 }
 
 impl Reached {
@@ -2345,6 +2414,63 @@ impl Claims<'_> {
     }
 }
 
+/// The jumps through a table that [`reached_from`] has come to: what is known of each, and
+/// which of them to look at again.
+///
+/// A table that is read is a way into the places it names, and with that way a jump that
+/// had no table may have one. [`resolve_jump_tables`] looks at every jump again until
+/// nothing changes. Here tables are read all the time the code is followed, so a jump is
+/// looked at when it is reached, and again only when a table that is read names a place
+/// which the walk back from the jump looked at: nothing else changes what the walk finds.
+/// What the first look goes by was noted before any table was read
+/// ([`Flow::note_tables`]), so a table that was read before the jump was reached counts
+/// like one that is read after.
+/// (Every jump without a table used to be looked at again whenever the entries ran out,
+/// which is once for each address that is judged. A program of six megabytes took
+/// seventeen seconds that way where it had taken less than one, and the analysis of a
+/// browser did not end in a quarter of an hour.)
+#[derive(Default)]
+struct TableJumps {
+    known: BTreeMap<usize, Known>,
+    /// A place, and a jump whose walk back looked at it.
+    waiting: BTreeSet<(u64, usize)>,
+    /// The jumps at whose places a table that was read since leads: to look at again, if
+    /// they have no table yet.
+    again: BTreeSet<usize>,
+    looks: usize,
+}
+
+impl TableJumps {
+    /// Looks at the jump at `at` ([`Flow::look`]) and returns where it goes if that is
+    /// new: those places are ways in from now on, and the jumps that wait at one of
+    /// them are to be looked at again.
+    fn look(
+        &mut self,
+        flow: &Flow,
+        at: usize,
+        image: &dyn ImageView,
+        other_code: &Ranges,
+        tables: &mut JumpTables,
+    ) -> Vec<u64> {
+        let first = !self.known.contains_key(&at);
+        let known = self.known.entry(at).or_insert(Known::Nothing);
+        let look = flow.look(at, known, image, other_code, tables);
+        self.looks += 1;
+        let insns = &flow.sweep.instructions;
+        let places = || look.looked_at.iter().map(|&i| insns[i].ip());
+        if first && places().any(|place| flow.comes_through_a_table(place)) {
+            self.again.insert(at);
+        }
+        self.waiting.extend(places().map(|place| (place, at)));
+        let goes_to = look.goes_to.unwrap_or_default();
+        for &target in &goes_to {
+            let here = self.waiting.range((target, 0)..=(target, usize::MAX));
+            self.again.extend(here.map(|&(_, jump)| jump));
+        }
+        goes_to
+    }
+}
+
 /// What of the text the entries that are known lead to.
 ///
 /// The sweep decodes the text from its first byte to its last, and whatever it decodes
@@ -2403,7 +2529,7 @@ pub fn reached_from(
     let mut reached = vec![false; insns.len()];
     let mut tables = JumpTables::default();
     // The jumps through a table that are reached, and what is known of each.
-    let mut table_jumps: BTreeMap<usize, Known> = BTreeMap::new();
+    let mut table_jumps = TableJumps::default();
     let mut claims = Claims {
         insns,
         text,
@@ -2463,9 +2589,8 @@ pub fn reached_from(
                     goes_to(target);
                 }
                 if through_a_table(instr) {
-                    let known = table_jumps.entry(at).or_insert(Known::Nothing);
-                    let found = flow.look(at, known, scan.image, other_code, &mut tables);
-                    for target in found.into_iter().flatten() {
+                    let found = table_jumps.look(&flow, at, scan.image, other_code, &mut tables);
+                    for target in found {
                         goes_to(target);
                         tables.targets.insert(target);
                     }
@@ -2491,14 +2616,14 @@ pub fn reached_from(
                 }
             }
         }
-        // A jump of which no table was found may have one by now: the tables that were
-        // read since are ways into the code (see `resolve_jump_tables`).
-        for (&at, known) in &mut table_jumps {
-            if *known != Known::Nothing {
+        // A jump of which no table was found may have one by now: a table that was read
+        // since is a way into the places it names (see [`TableJumps`]).
+        while let Some(at) = table_jumps.again.pop_first() {
+            if table_jumps.known[&at] != Known::Nothing {
                 continue;
             }
-            let found = flow.look(at, known, scan.image, other_code, &mut tables);
-            for target in found.into_iter().flatten() {
+            let found = table_jumps.look(&flow, at, scan.image, other_code, &mut tables);
+            for target in found {
                 tables.targets.insert(target);
                 match index_of(target) {
                     Some(index) => work.push(index),
@@ -2525,6 +2650,17 @@ pub fn reached_from(
             refused += 1;
         }
     }
+
+    // What [`TableJumps`] takes on trust, checked where the check is free: no jump that
+    // was left without a table has one now.
+    debug_assert!(
+        table_jumps
+            .known
+            .iter()
+            .all(|(&at, known)| *known != Known::Nothing
+                || !flow.has_a_table_now(at, scan.image, other_code)),
+        "a jump that was left without a table has one, and was not looked at again"
+    );
 
     // What the sweep and `code_pointer_targets` record for every instruction, for the
     // reached ones; and what the others would enter, to be kept clear of.
@@ -2581,7 +2717,7 @@ pub fn reached_from(
     entries.extend(tables.targets.iter().copied());
     // With every way known, a jump that has a table is looked at once more: with two
     // tables now it has none for certain.
-    for (&at, known) in &mut table_jumps {
+    for (&at, known) in &mut table_jumps.known {
         if matches!(known, Known::Tables(_)) {
             flow.look(at, known, scan.image, other_code, &mut tables);
         }
@@ -2603,6 +2739,7 @@ pub fn reached_from(
         bytes,
         taken,
         refused,
+        looks: table_jumps.looks,
     }
 }
 
@@ -5162,6 +5299,276 @@ mod tests {
                 assert!(reached.tables.targets.is_empty(), "{what}");
             }
         }
+    }
+
+    #[test]
+    fn a_jump_without_a_table_is_looked_at_once_where_no_table_is_read() {
+        // Forty routines that end with a jump through a register. The first is known to
+        // be entered, and the others are addresses that the data of the file holds: each
+        // is judged by itself, and no table is ever read.
+        const ROUTINES: usize = 40;
+        // mov rax, [rdi]; jmp rax; and padding
+        let routine = [0x48, 0x8B, 0x07, 0xFF, 0xE0, 0xCC, 0xCC, 0xCC];
+        let code = routine.repeat(ROUTINES);
+        let maybe: Vec<u64> = (1..ROUTINES as u64).map(|n| TEXT_VA + 8 * n).collect();
+        let nothing = FlatImage {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        let (_, reached) = emit_reached_as(&code, &[TEXT_VA], &maybe, &nothing, false);
+        assert_eq!(reached.taken, ROUTINES - 1);
+        assert_eq!(reached.tables.unresolved.len(), ROUTINES);
+        // (Every one of them used to be looked at again for every address that was
+        // judged, and once more at the end: 860 looks.)
+        assert_eq!(reached.looks, ROUTINES);
+    }
+
+    #[test]
+    fn a_jump_is_looked_at_again_when_a_table_that_is_read_names_a_place_on_its_way_back() {
+        // first:   lea rbx, [rip + T]; movsxd rax, [rbx+rcx*4]; add rax, rbx; jmp rax
+        // case:    ret
+        // second:  push rbx; call helper
+        // read:    movsxd rax, [rbx+rcx*4]; add rax, rbx; jmp rax
+        // helper:  ret
+        // third:   lea rdx, [rip + T3]; movsxd rax, [rdx+rcx*4]; add rax, rdx; jmp rax
+        //
+        // T names `read` and `case`, T3 names `second`. `second` is followed before
+        // `first`: its jump has no table then, since `rbx` is what the caller of `second`
+        // left in it. The table of `first` is a way into `read` that comes with the
+        // address of T in `rbx`, which counts for more than what lies behind a call.
+        // `third` is an address that the data holds, and is judged last.
+        let (table, table3) = (0x2000u64, 0x2008u64);
+        let (first, case, second, read, helper, third) = (0u64, 16, 24, 30, 48, 56);
+        let rel = |to: u64, next: u64| ((to as i64 - (TEXT_VA + next) as i64) as i32).to_le_bytes();
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x8D, 0x1D]);
+        code.extend_from_slice(&rel(table, first + 7));
+        code.extend_from_slice(&[0x48, 0x63, 0x04, 0x8B, 0x48, 0x01, 0xD8, 0xFF, 0xE0]);
+        code.extend_from_slice(&[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
+        code.extend_from_slice(&[0x53, 0xE8]);
+        code.extend_from_slice(&rel(TEXT_VA + helper, read));
+        code.extend_from_slice(&[0x48, 0x63, 0x04, 0x8B, 0x48, 0x01, 0xD8, 0xFF, 0xE0]);
+        code.resize(helper as usize, 0xCC);
+        code.extend_from_slice(&[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
+        code.extend_from_slice(&[0x48, 0x8D, 0x15]);
+        code.extend_from_slice(&rel(table3, third + 7));
+        code.extend_from_slice(&[0x48, 0x63, 0x04, 0x8A, 0x48, 0x01, 0xD0, 0xFF, 0xE0]);
+        let offset = |to: u64, from: u64| ((TEXT_VA + to) as i64 - from as i64) as i32;
+        let entries = [
+            offset(read, table),
+            offset(case, table),
+            offset(second, table3),
+        ];
+        let image = FlatImage {
+            base: table,
+            bytes: entries.iter().flat_map(|e| e.to_le_bytes()).collect(),
+        };
+
+        let known = [TEXT_VA + first, TEXT_VA + second];
+        let (_, reached) = emit_reached_as(&code, &known, &[TEXT_VA + third], &image, false);
+        assert_eq!(reached.taken, 1);
+        assert_eq!(reached.tables.unresolved, NONE);
+        let jump = |of: u64| TEXT_VA + of + 7;
+        assert_eq!(
+            reached.tables.cases,
+            vec![
+                (jump(first + 7), TEXT_VA + case),
+                (jump(first + 7), TEXT_VA + read),
+                (jump(read), TEXT_VA + case),
+                (jump(read), TEXT_VA + read),
+                (jump(third + 7), TEXT_VA + second),
+            ]
+        );
+        // The jump of `second` when it was reached, the jump of `first`, the jump of
+        // `second` again, the jump of `third`. That one names a place on the way back
+        // from the jump of `second` as well, which has its table by then.
+        assert_eq!(reached.looks, 4);
+    }
+
+    #[test]
+    fn a_table_that_was_read_before_a_jump_was_reached_counts_like_one_read_after() {
+        // second:  push rbx; call helper
+        // read:    movsxd rax, [rbx+rcx*4]; add rax, rbx; jmp rax
+        // helper:  ret
+        // first:   lea rbx, [rip + T]; movsxd rax, [rbx+rcx*4]; add rax, rbx; jmp rax
+        // case:    ret
+        //
+        // As above, in the other order: `first` is followed before `second`, and its
+        // table T, which names `read` and `case`, is read before the jump of `read` is
+        // reached. What the first look at that jump goes by was noted before any table
+        // was read: `rbx` is what the caller of `second` left in it. The table of
+        // `first` is a way into `read` all the same, and the jump is looked at again.
+        let table = 0x2000u64;
+        let (second, read, helper, first, case) = (0u64, 6u64, 16u64, 24u64, 40u64);
+        let rel = |to: u64, next: u64| ((to as i64 - (TEXT_VA + next) as i64) as i32).to_le_bytes();
+        let mut code = vec![0x53, 0xE8];
+        code.extend_from_slice(&rel(TEXT_VA + helper, read));
+        code.extend_from_slice(&[0x48, 0x63, 0x04, 0x8B, 0x48, 0x01, 0xD8, 0xFF, 0xE0]);
+        code.resize(helper as usize, 0xCC);
+        code.extend_from_slice(&[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
+        code.extend_from_slice(&[0x48, 0x8D, 0x1D]);
+        code.extend_from_slice(&rel(table, first + 7));
+        code.extend_from_slice(&[0x48, 0x63, 0x04, 0x8B, 0x48, 0x01, 0xD8, 0xFF, 0xE0]);
+        code.extend_from_slice(&[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
+        let offset = |to: u64| ((TEXT_VA + to) as i64 - table as i64) as i32;
+        let image = FlatImage {
+            base: table,
+            bytes: [offset(read), offset(case)]
+                .iter()
+                .flat_map(|e| e.to_le_bytes())
+                .collect(),
+        };
+
+        let known = [TEXT_VA + second, TEXT_VA + first];
+        let (_, reached) = emit_reached_as(&code, &known, &[], &image, false);
+        assert_eq!(reached.tables.unresolved, NONE);
+        let jump = |of: u64| TEXT_VA + of + 7;
+        assert_eq!(
+            reached.tables.cases,
+            vec![
+                (jump(read), TEXT_VA + read),
+                (jump(read), TEXT_VA + case),
+                (jump(first + 7), TEXT_VA + read),
+                (jump(first + 7), TEXT_VA + case),
+            ]
+        );
+        // The jump of `first`, the jump of `read` when it was reached, and that one again.
+        assert_eq!(reached.looks, 3);
+    }
+
+    #[test]
+    fn a_jump_that_a_table_leads_to_with_other_values_is_looked_at_again_once() {
+        // second:  push rbx; call helper
+        // read:    movsxd rax, [rbx+rcx*4]; add rax, rbx; jmp rax
+        // helper:  ret
+        // first:   lea rdx, [rip + T]; movsxd rax, [rdx+rcx*4]; add rax, rdx; jmp rax
+        // case:    ret
+        //
+        // As above, but `first` has the address of its table in `rdx`. Its table is a
+        // way into `read` that says nothing of `rbx`, so the jump of `read` has no table
+        // when it is looked at again, and that is the end of it: a way through a table
+        // into a place on the way back is a reason to look again at the first look only,
+        // which went by what was noted before any table was read.
+        let table = 0x2000u64;
+        let (second, read, helper, first, case) = (0u64, 6u64, 16u64, 24u64, 40u64);
+        let rel = |to: u64, next: u64| ((to as i64 - (TEXT_VA + next) as i64) as i32).to_le_bytes();
+        let mut code = vec![0x53, 0xE8];
+        code.extend_from_slice(&rel(TEXT_VA + helper, read));
+        code.extend_from_slice(&[0x48, 0x63, 0x04, 0x8B, 0x48, 0x01, 0xD8, 0xFF, 0xE0]);
+        code.resize(helper as usize, 0xCC);
+        code.extend_from_slice(&[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
+        code.extend_from_slice(&[0x48, 0x8D, 0x15]);
+        code.extend_from_slice(&rel(table, first + 7));
+        code.extend_from_slice(&[0x48, 0x63, 0x04, 0x8A, 0x48, 0x01, 0xD0, 0xFF, 0xE0]);
+        code.extend_from_slice(&[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
+        let offset = |to: u64| ((TEXT_VA + to) as i64 - table as i64) as i32;
+        let image = FlatImage {
+            base: table,
+            bytes: [offset(read), offset(case)]
+                .iter()
+                .flat_map(|e| e.to_le_bytes())
+                .collect(),
+        };
+
+        let known = [TEXT_VA + second, TEXT_VA + first];
+        let (_, reached) = emit_reached_as(&code, &known, &[], &image, false);
+        assert_eq!(reached.tables.unresolved, vec![TEXT_VA + read + 7]);
+        // The jump of `first`, the jump of `read` when it was reached, and that one again.
+        assert_eq!(reached.looks, 3);
+    }
+
+    /// What a look at a jump says it looked at is the walk back from that jump, and
+    /// nothing of the walk before it: a jump that has its table is walked back from once
+    /// more, for the register that holds the address of the table.
+    #[test]
+    fn what_a_look_looked_at_is_the_walk_back_from_that_jump_alone() {
+        // first:  lea rbx, [rip + T]; movsxd rax, [rbx+rcx*4]; add rax, rbx; jmp rax
+        // case:   ret
+        // other:  mov rax, [rdi]; jmp rax
+        let table = 0x2000u64;
+        let (case, other) = (16u64, 24u64);
+        let mut code = vec![0x48, 0x8D, 0x1D];
+        code.extend_from_slice(&((table as i64 - (TEXT_VA + 7) as i64) as i32).to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x63, 0x04, 0x8B, 0x48, 0x01, 0xD8, 0xFF, 0xE0]);
+        code.extend_from_slice(&[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
+        code.extend_from_slice(&[0x48, 0x8B, 0x07, 0xFF, 0xE0]);
+        let image = FlatImage {
+            base: table,
+            bytes: (((TEXT_VA + case) as i64 - table as i64) as i32)
+                .to_le_bytes()
+                .to_vec(),
+        };
+        let entered: BTreeSet<u64> = [TEXT_VA, TEXT_VA + other].into();
+        let swept = sweep(&code, TEXT_VA, 64, &entered);
+        let index_of = |va: u64| {
+            let at = swept.instructions.iter().position(|i| i.ip() == va);
+            at.expect("an instruction")
+        };
+        let r = region(&code);
+        let flow = Flow::new(&swept, &r, &entered);
+        let no_other_code = Ranges::new(Vec::new());
+        let mut tables = JumpTables::default();
+        let mut look = |jump: u64| {
+            let mut known = Known::Nothing;
+            let look = flow.look(
+                index_of(jump),
+                &mut known,
+                &image,
+                &no_other_code,
+                &mut tables,
+            );
+            (known, look)
+        };
+
+        // The jump, the `add` and the load: every instruction that the walk asked the
+        // ways into. (The `lea` sets the register however it is come to.)
+        let (known, first) = look(TEXT_VA + 14);
+        assert!(matches!(known, Known::Tables(_)));
+        assert_eq!(first.goes_to, Some(vec![TEXT_VA + case]));
+        assert_eq!(first.looked_at, vec![1, 2, 3]);
+
+        let (known, second) = look(TEXT_VA + other + 3);
+        assert_eq!(known, Known::Nothing);
+        assert_eq!(second.goes_to, None);
+        assert_eq!(second.looked_at, vec![index_of(TEXT_VA + other + 3)]);
+    }
+
+    #[test]
+    fn a_walk_that_was_given_up_for_its_length_is_not_tried_again() {
+        // first:  lea rbx, [rip + T]; movsxd rax, [rbx+rcx*4]; add rax, rbx; jmp rax
+        // case:   ret
+        // long:   more instructions than a walk looks at, and `jmp rax`
+        //
+        // `long` is followed first, and the walk back from its jump is given up. T names
+        // `case` and a place in the middle of `long`: one that the walk looked at before
+        // it gave up. Another way into that place makes the walk no shorter, so the jump
+        // is not looked at again.
+        const NOPS: usize = WALK_LIMIT + 16;
+        let table = 0x10_0000u64;
+        let (case, long) = (16u64, 24u64);
+        let middle = long + NOPS as u64 / 2;
+        let mut code = vec![0x48, 0x8D, 0x1D];
+        code.extend_from_slice(&((table as i64 - (TEXT_VA + 7) as i64) as i32).to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x63, 0x04, 0x8B, 0x48, 0x01, 0xD8, 0xFF, 0xE0]);
+        code.extend_from_slice(&[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
+        code.resize(long as usize + NOPS, 0x90);
+        let jump = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0xFF, 0xE0]);
+        let offset = |to: u64| ((TEXT_VA + to) as i64 - table as i64) as i32;
+        let image = FlatImage {
+            base: table,
+            bytes: [offset(case), offset(middle)]
+                .iter()
+                .flat_map(|e| e.to_le_bytes())
+                .collect(),
+        };
+
+        let known = [TEXT_VA, TEXT_VA + long];
+        let (_, reached) = emit_reached_as(&code, &known, &[], &image, false);
+        assert_eq!(reached.tables.unresolved, vec![jump]);
+        assert!(reached.tables.targets.contains(&(TEXT_VA + middle)));
+        // The jump of `long` when it was reached, and the jump of `first`.
+        assert_eq!(reached.looks, 2);
     }
 
     /// `lea rax, [rip+..]` at offset `at` of the text, which takes the address of offset
