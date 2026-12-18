@@ -864,6 +864,52 @@ Things to know:
   and a tenth of the blocks of the programs this was measured on: 8% in git, cargo and the
   library of Node, 5% in python3, 10% in the C library. Most of them are two to four bytes
   long. The rewrite says how many there are and how long.
+- An instruction that only traps stays where it is, and what stands behind it is code only as
+  far as something is known to lead there (x86 and x86-64, in ELF, PE and Mach-O files).
+  `ud2`, `int3`, `hlt` and their like (`ud0`, `ud1`, `int1`, `into`, and a software interrupt
+  other than the old system call `int $0x80`) are put into code on purpose: for a state that
+  must never be reached, and by some runtimes for an error that the program goes on from. What
+  handles the trap is told the address at which it happened. It may look that address up in a
+  table, or read a code for the reason that was put behind the instruction, and step over
+  both. So no patch takes such an instruction along into a trampoline, where it would trap at
+  another address: a block with fewer than five bytes in front of one gets no patch.
+  And what stands behind such an instruction is the start of a block only if something names
+  it: a jump or a call, a table that was read, a symbol or an unwind table, a landing pad, a
+  pointer in the data, an address that the code takes. Nothing runs on into it, and where
+  nothing leads to it either it may be data that goes with the trap. Data decodes as
+  instructions that it is not: a return among them makes the place behind it look like the
+  start of a block, and a `nop` among them makes the place behind it look like one that is
+  jumped to, as the first instruction behind padding is. So nothing is patched from behind
+  the trap up to the next place that something names. One kind of trap is left out of this:
+  an `int3` that nothing gets to (the instruction in front of it does not run on into it, and
+  nothing names it). The Microsoft compiler and the linkers of LLVM and of Go fill the space
+  between two functions with those, and the function behind them is patched whether anything
+  names it or not. The rewrite says how many blocks it left alone for this.
+  A test program with five such traps, each with a byte or two behind it that its handler
+  reads, printed nothing and ended with status 3 after a rewrite; it prints its five results
+  and the five bytes now.
+  What it costs was counted on the files that the other rules were counted on. In the C, C++
+  and Rust programs for Linux it is the padding behind a `ud2` (a NOP that had a patch and
+  never ran) and code that nothing can reach: one to five blocks in libc, python3, perl, bash,
+  sqlite3, tmux, gawk and libcrypto, none in git, ripgrep, zsh and the library of the Rust
+  compiler. In the LLVM library it is 12 of 610,532 blocks: code behind a `ud2` in functions
+  with a jump whose targets are not known. In a Go program it is 28 to 30 blocks, 27 of them
+  in the routines through which a debugger calls a function of the program: they stop at a
+  breakpoint after each step. Of twenty-two files of the Microsoft compiler eighteen lose no
+  patch. The others lose 2 of 87,972 blocks (`clrjit.dll`), 2 of 334 (a launcher: the blocks
+  in front of a `__fastfail`, which are too short without it), 43 of 16,786 (`msquic.dll`: 36
+  of them are what follows a failed assertion, which is a call that logs it, `int $0x2c`, and
+  the code that a debugger would go on with) and 52 of 89,434
+  (`Microsoft.DiaSymReader.Native.amd64.dll`). Of those 52, 43 are places that only the
+  unwinder leads to when an exception is thrown (17 where a function goes on behind a `catch`,
+  26 small routines that destroy an object on the way), 4 follow such a place, and 5 stand in
+  front of a `__fastfail`. The Microsoft compiler names the places of the unwinder in data that
+  is not read (see [Known limitations](#known-limitations)), and it puts an `int3` behind a
+  call that does not return, such as the one that throws: where such a place stands behind
+  that `int3` it reports no coverage. Of the libraries of Wine, none of the fourteen largest
+  64-bit ones loses a patch, and six of the fourteen largest 32-bit ones lose one or two; in
+  the 32-bit `kernelbase.dll` 104 patches on padding (a `lea` that does nothing in front of an
+  `int3`) are gone.
 - Only what a file names as a function is instrumented, where the file names its functions. An
   ELF file says where its functions are through its unwind tables (`.eh_frame`, which a stripped
   file keeps) and through its function symbols. When these cover at least half of the text, what
@@ -1108,20 +1154,29 @@ What is known not to work, or has not been run where it would have to run:
   program, and none of them after the rewrite. The same goes for a sample that a profiler takes
   there. Exceptions and panics are not affected: they start at a call, and calls return into
   the original code. Look at a crash with the original program and the same input.
-- **An instruction that traps on purpose can be moved, and what stands behind it can be
-  patched.** `ud2`, `int3`, `hlt` and their like are instructions like any other to the rewrite.
-  One that is among the first instructions of a block is carried into the trampoline with them
-  and traps there, at an address in the added code. And the bytes behind an instruction that
-  only traps are read as the start of the next block: they get a patch when they decode as
-  five bytes of instructions or more, whatever they are. A program that ends at its trap is
-  not affected, apart from the address (see the limit above). A program that goes on from a
-  trap is: one whose handler looks the address of the trap up in a table, or reads data that
-  was put behind the trap and steps over both. A test program with three such traps (`ud2`,
-  `int3` and `hlt`, each with a byte behind it that the handler reads) prints its three
-  results and the three bytes as it was built, and prints nothing and ends with status 3 after
-  the rewrite. This was seen in ELF files for x86-64; PE and Mach-O files for x86 go through
-  the same code, and AArch64 was not looked at for it. A block whose address is known can be
-  left alone with `--exclude`.
+- **A hook can carry off an instruction that traps on purpose, and on AArch64 a coverage
+  patch can.** A patch for coverage takes no `ud2`, `int3`, `hlt` or one of their kind along in
+  x86 code (see "Things to know" under [Coverage instrumentation](#coverage-instrumentation)).
+  The patch of a hook, and of the entry of persistent mode, is put where its user says, and is
+  not looked at for such an instruction: one among the first five bytes of the function is
+  carried into the trampoline and traps there, at an address in the added code. On AArch64
+  `brk` and `hlt` are instructions like any other to the rewrite, and one that begins a block
+  is moved by the patch for coverage. A program that ends at its trap is not affected, apart
+  from the address (see the limit above). A program that goes on from a trap is: one whose
+  handler looks the address of the trap up in a table, or reads data that was put behind the
+  trap and steps over both. The test program of the traps (see "Things to know") ends with
+  status 3 when a hook that does nothing is put on one of its functions.
+- **In a PE file the places that only the unwinder leads to are not read.** Where a function
+  goes on behind a `catch` or an `__except`, and the small routines that destroy an object
+  while an exception passes, are named in the unwind data of the file (for C++ in the
+  compressed tables of `__CxxFrameHandler4`), and that data is not decoded. Such a place is
+  the start of a block all the same when it stands behind a jump, a return or a call that
+  does not come back, which is where the compiler puts it; nothing keeps a patch from
+  reaching over one that stands elsewhere. In three libraries of the .NET runtime for Windows
+  the 4,097 places where a function goes on behind a `catch` were decoded for this and
+  compared with a rewrite: none lay inside a patch.
+  One that stands behind an instruction which only traps gets no patch and reports no coverage
+  (see "Things to know").
 - **Hooks in Go programs are not reliable**, and the coverage map of a Go program is noisy: see
   [Go programs](#go-programs).
 - **A file that names few functions** (no unwind tables, no symbols) is instrumented as far as
@@ -1349,6 +1404,7 @@ behind a pipe from being started.
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
 | `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
+| `trap_e2e` | A program that traps on purpose in five functions (`ud2`, `int3`, `hlt`), keeps a byte or two behind each trap that its handler reads, and goes on behind them: in one function the code decodes out of step from the byte on, in another the byte decodes as a `nop`. The same results and the same five bytes after the rewrite, linked three ways |
 | `data_in_function_e2e` | A function with a byte of data in it that the code jumps over: the patch that the sweep, out of step behind that byte, plans in the middle of an instruction is withdrawn, and the program computes what it computed |
 | `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so; the original is put at the output as a new file (a second name of the input keeps the input) with the permissions of an output |
 | `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes; the same where the code that takes them is in another section |

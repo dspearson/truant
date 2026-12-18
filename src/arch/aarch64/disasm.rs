@@ -919,6 +919,7 @@ impl Disassembler for AArch64Disassembler {
         Ok(DisassemblyResult {
             short: Vec::new(),
             unreached: 0,
+            behind_traps: 0,
             blocks,
             skipped,
             facts: None,

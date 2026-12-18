@@ -24,6 +24,10 @@ pub enum SkipReason {
     /// The function contains an indirect jump whose targets could not be determined, so
     /// only single-instruction windows are safe there.
     UnresolvedIndirectJump,
+    /// The displaced window would hold an instruction that only traps (`ud2`, `int3`,
+    /// `hlt` and their like): what handles the trap goes by the address at which it
+    /// happened.
+    TrapInWindow,
     /// A run of bytes that does not decode as code; decoding resumed after it.
     Undecodable,
     /// The file says where its functions are (symbols, unwind tables), and this address
@@ -55,6 +59,9 @@ impl std::fmt::Display for SkipReason {
             Self::CallInWindow => write!(f, "call that cannot be relocated in displaced region"),
             Self::UnresolvedIndirectJump => {
                 write!(f, "function has an indirect jump with unknown targets")
+            }
+            Self::TrapInWindow => {
+                write!(f, "instruction that traps and must stay where it is")
             }
             Self::Undecodable => write!(f, "undecodable bytes in the text"),
             Self::OutsideFunctions => {
@@ -147,6 +154,11 @@ pub struct DisassemblyResult {
     /// file that names few of its functions such a block is not taken for code (see
     /// [`x86_blocks::reached_from`]). They are not among the skipped blocks.
     pub unreached: usize,
+    /// How many blocks get no patch because they stand behind an instruction that only
+    /// traps, in front of the next place that something is known to enter: what stands
+    /// there may be data that goes with the trap (see [`x86_blocks::EmitInput::entered`]).
+    /// They are not among the skipped blocks either.
+    pub behind_traps: usize,
     /// Facts about the code for later consistency checks, when the builder has them.
     pub facts: Option<CodeFacts>,
 }
@@ -345,11 +357,12 @@ pub fn find_basic_blocks(
         )
     });
     let of_the_whole_sweep;
-    let (mut entries, boundaries, tables) = match &reached {
+    let (mut entries, boundaries, tables, named_by_nothing) = match &reached {
         Some(reached) => (
             reached.entries.clone(),
             &reached.boundaries,
             &reached.tables,
+            BTreeSet::new(),
         ),
         None => {
             let mut entries = swept.entries.clone();
@@ -370,7 +383,13 @@ pub fn find_basic_blocks(
                 &other_code_ranges,
             );
             entries.extend(of_the_whole_sweep.targets.iter().copied());
-            (entries, &swept.boundaries, &of_the_whole_sweep)
+            let named_by_nothing = swept.named_by_nothing(&entered, &of_the_whole_sweep);
+            (
+                entries,
+                &swept.boundaries,
+                &of_the_whole_sweep,
+                named_by_nothing,
+            )
         }
     };
     // A function with a jump of unknown targets, and every part of it that has a start of
@@ -567,10 +586,17 @@ pub fn find_basic_blocks(
             keep: allowed.is_some().then_some(&keep),
             faults_in_place,
             reached: reached.as_ref(),
+            // (Where only what is reached counts as code, what is reached behind a trap
+            // was entered there: this asks nothing more.)
+            entered: Some(x86_blocks::Entered {
+                places: &entries,
+                by_padding_alone: &named_by_nothing,
+            }),
         },
         &swept,
         &leaders,
     );
+    x86_blocks::report_behind_traps(result.behind_traps);
     // A second look at the plan: the code is followed from the entries that are certain,
     // and a patch that does not agree with where its instructions begin and end is
     // withdrawn. (Of what other code sections name, only what they branch to and call is

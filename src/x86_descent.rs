@@ -302,6 +302,7 @@ mod tests {
             keep: None,
             faults_in_place: false,
             reached: None,
+            entered: None,
         };
         let mut result = emit_blocks(&input, &swept, &swept.leaders());
         let planned: Vec<(u64, usize)> = result

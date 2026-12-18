@@ -102,12 +102,29 @@ pub struct Sweep {
     pub boundaries: BTreeSet<u64>,
     /// Ranges that could not be decoded and were skipped.
     pub gaps: Vec<(u64, u64)>,
+    /// Those of the entries that are entries only by what stands in front of them: the
+    /// first instruction behind padding, which is no seed and which no branch or call of
+    /// the text goes to. That is where a compiler puts what is come to through a table
+    /// or a pointer. Nothing names such a place: it is an entry by its looks.
+    pub by_padding_alone: BTreeSet<u64>,
 }
 
 impl Sweep {
     /// Entries and boundaries together: every place a basic block can start or end.
     pub fn leaders(&self) -> BTreeSet<u64> {
         self.entries.union(&self.boundaries).copied().collect()
+    }
+
+    /// The entries that nothing names: [`Sweep::by_padding_alone`] without the places
+    /// that the caller knows to be entered besides, which are `ways_in` (what the file
+    /// says is entered and what the code takes the address of) and what the jump tables
+    /// name.
+    pub fn named_by_nothing(&self, ways_in: &BTreeSet<u64>, tables: &JumpTables) -> BTreeSet<u64> {
+        self.by_padding_alone
+            .iter()
+            .copied()
+            .filter(|place| !ways_in.contains(place) && !tables.targets.contains(place))
+            .collect()
     }
 
     /// True if an instruction starts exactly at `va`.
@@ -490,7 +507,8 @@ pub(crate) fn direct_target(instr: &Instruction) -> Option<u64> {
     }
 }
 
-/// True if whatever follows `instr` starts a new block.
+/// True if whatever follows `instr` starts a new block. (`hlt` is an instruction like any
+/// other to the decoder, and nothing runs behind it in a program.)
 fn ends_block(instr: &Instruction) -> bool {
     matches!(
         instr.flow_control(),
@@ -502,7 +520,72 @@ fn ends_block(instr: &Instruction) -> bool {
             | FlowControl::IndirectBranch
             | FlowControl::IndirectCall
             | FlowControl::XbeginXabortXend
-    )
+    ) || instr.mnemonic() == Mnemonic::Hlt
+}
+
+/// True for an instruction that only traps: `ud2` and its kin, a breakpoint, `hlt`, and
+/// every software interrupt but the old system call. What handles the trap is told the
+/// address at which it happened. It may look that address up, or read what stands there
+/// or behind it: a code for the reason, as some runtimes keep one. Such an instruction
+/// means what it means only where it stands.
+pub(crate) fn is_trap(instr: &Instruction) -> bool {
+    match instr.mnemonic() {
+        Mnemonic::Ud0
+        | Mnemonic::Ud1
+        | Mnemonic::Ud2
+        | Mnemonic::Int3
+        | Mnemonic::Int1
+        | Mnemonic::Into
+        | Mnemonic::Hlt => true,
+        Mnemonic::Int => instr.immediate8() != 0x80,
+        _ => false,
+    }
+}
+
+/// What is known to be entered, for [`EmitInput::entered`].
+#[derive(Clone, Copy)]
+pub struct Entered<'a> {
+    /// The addresses that something is known to enter: the entries of the sweep and what
+    /// the caller added to them.
+    pub places: &'a BTreeSet<u64>,
+    /// Those of them that nothing names: entries only because padding stands in front of
+    /// them ([`Sweep::named_by_nothing`]).
+    pub by_padding_alone: &'a BTreeSet<u64>,
+}
+
+impl Entered<'_> {
+    /// True if something names `va`: a jump or a call, a table, a symbol, a pointer. What
+    /// merely follows padding is not named: behind a trap the padding may be data.
+    fn names(&self, va: u64) -> bool {
+        self.places.contains(&va) && !self.by_padding_alone.contains(&va)
+    }
+}
+
+/// True if instruction `at` of `insns` only traps and what stands behind it may go with
+/// it. That is so behind every such instruction but an `int3` that nothing gets to: one
+/// that the instruction in front does not run on into and that nothing names. The space
+/// between two functions is filled with those (by the Microsoft compiler, by the linker
+/// of LLVM and by that of Go), and what follows them is the next function, whether
+/// anything names that function or not. (An instruction that runs on is taken to run:
+/// whether anything gets to it in turn is not asked.)
+fn has_something_behind(insns: &[Instruction], at: usize, entered: Entered<'_>) -> bool {
+    let trap = &insns[at];
+    is_trap(trap)
+        && (trap.mnemonic() != Mnemonic::Int3
+            || entered.names(trap.ip())
+            || insns[..at].last().is_some_and(runs_on))
+}
+
+/// Say how many blocks get no patch because they stand behind an instruction that only
+/// traps, in front of the next place that something is known to enter.
+pub(crate) fn report_behind_traps(blocks: usize) {
+    if blocks > 0 {
+        tracing::info!(
+            "{blocks} block(s) behind an instruction that only traps (`ud2`, `int3`, `hlt`), \
+             up to the next place that something is known to enter, are left as they are: \
+             what stands there may be data that goes with the trap"
+        );
+    }
 }
 
 /// Decode `code` (mapped at `text_va`) and collect leaders.
@@ -523,6 +606,9 @@ pub fn sweep(code: &[u8], text_va: u64, bitness: u32, seeds: &BTreeSet<u64>) -> 
     let mut instructions = Vec::new();
     let mut gaps = Vec::new();
     let mut prev_was_nop = false;
+    // The first instructions behind padding. (They become entries at the end: none of
+    // them lies ahead of where the decoder is, which is all it asks the entries for.)
+    let mut padded: BTreeSet<u64> = BTreeSet::new();
 
     while decoder.can_decode() {
         let here = text_va + decoder.position() as u64;
@@ -559,7 +645,7 @@ pub fn sweep(code: &[u8], text_va: u64, bitness: u32, seeds: &BTreeSet<u64>) -> 
         // Compilers pad with NOPs before jump table targets, function entries and loop
         // headers. The first non-NOP after padding may be an indirect branch target.
         if prev_was_nop && !is_nop(&instr) {
-            entries.insert(instr.ip());
+            padded.insert(instr.ip());
         }
         prev_was_nop = is_nop(&instr);
 
@@ -576,11 +662,14 @@ pub fn sweep(code: &[u8], text_va: u64, bitness: u32, seeds: &BTreeSet<u64>) -> 
         instructions.push(instr);
     }
 
+    let by_padding_alone: BTreeSet<u64> = padded.difference(&entries).copied().collect();
+    entries.extend(padded);
     Sweep {
         instructions,
         entries,
         boundaries,
         gaps,
+        by_padding_alone,
     }
 }
 
@@ -2929,6 +3018,16 @@ pub struct EmitInput<'a> {
     /// not emitted, and no patch takes in such an instruction. For a file that does not
     /// say where its functions are.
     pub reached: Option<&'a Reached>,
+    /// If set, what is known to be entered. What stands behind an instruction which only
+    /// traps ([`is_trap`]) is then not emitted, from there up to the next place that
+    /// something names ([`has_something_behind`] says which traps that goes for). Nothing
+    /// runs on into it and nothing is known to lead to it: it may be data that goes with
+    /// the trap (a code for the reason, which the handler of the trap reads), and a
+    /// patch would be written over it. Such data decodes as instructions that it is not,
+    /// and what follows it is then read out of step with the code: where one of those is
+    /// a return or a jump, the place behind it is the start of no block, and where one is
+    /// a `nop`, the place behind that is none either.
+    pub entered: Option<Entered<'a>>,
 }
 
 /// True if `instr` reads or writes memory at an address taken from a general register, so
@@ -3010,6 +3109,12 @@ fn window_at(
         return Err(Some(SkipReason::InteriorTarget));
     }
 
+    // What handles a trap is told the address at which it happened: an instruction that
+    // only traps stays where it is.
+    if insns[at..idx].iter().any(is_trap) {
+        return Err(Some(SkipReason::TrapInWindow));
+    }
+
     // Inside a function with an unresolved indirect jump a hidden branch target may
     // exist anywhere; a single-instruction window has no interior to hit.
     if insns[at].len() < PATCH_LEN && lookup.tainted.contains(start) {
@@ -3038,8 +3143,9 @@ fn window_at(
 ///
 /// A block is a leader that starts an instruction; its patch window is the first whole
 /// instructions covering at least five bytes. The block is rejected if another leader lies
-/// strictly inside the window, if the window holds a call that cannot be relocated, or, in
-/// a tainted function, if the window is made of more than one instruction.
+/// strictly inside the window, if the window holds a call that cannot be relocated or an
+/// instruction that only traps, or, in a tainted function, if the window is made of more
+/// than one instruction.
 pub fn emit_blocks(
     input: &EmitInput<'_>,
     sweep: &Sweep,
@@ -3049,6 +3155,7 @@ pub fn emit_blocks(
     let mut blocks = Vec::new();
     let mut short: Vec<(u64, u8)> = Vec::new();
     let mut unreached = 0usize;
+    let mut behind_traps = 0usize;
     let insns = &sweep.instructions;
     // Bytes that are no instruction are a finding where code runs into them. Where only
     // what is reached counts as code, those behind what is not reached are data like
@@ -3070,10 +3177,25 @@ pub fn emit_blocks(
         excluded: Ranges::new(input.excluded.to_vec()),
         tainted: Ranges::new(input.tainted.to_vec()),
     };
+    // True from behind an instruction that only traps ([`has_something_behind`]) up to
+    // the next place that something names.
+    let mut behind_a_trap = false;
     for &start in leaders {
         let Ok(first) = insns.binary_search_by_key(&start, |i| i.ip()) else {
             continue; // not an instruction boundary (or inside a gap)
         };
+        // (Behind bytes that are no instruction the sweep goes on at a known entry, so
+        // the instruction in front of a place that is none is the one right in front.)
+        if let Some(entered) = input.entered {
+            if entered.names(start) {
+                behind_a_trap = false;
+            } else if first
+                .checked_sub(1)
+                .is_some_and(|trap| has_something_behind(insns, trap, entered))
+            {
+                behind_a_trap = true;
+            }
+        }
         if lookup.excluded.contains(start) {
             continue;
         }
@@ -3083,6 +3205,15 @@ pub fn emit_blocks(
             .is_some_and(|reached| !reached.instructions[first])
         {
             unreached += 1;
+            continue;
+        }
+        // Nor is what stands behind an instruction that only traps, as far as nothing is
+        // known to enter it. (A trap that follows one is not counted: it is no block that
+        // had a patch, and padding is made of them.)
+        if behind_a_trap {
+            if !is_trap(&insns[first]) {
+                behind_traps += 1;
+            }
             continue;
         }
 
@@ -3164,6 +3295,7 @@ pub fn emit_blocks(
         skipped,
         short,
         unreached,
+        behind_traps,
         facts: None,
     }
 }
@@ -5214,6 +5346,7 @@ mod tests {
                 keep: None,
                 faults_in_place: false,
                 reached: None,
+                entered: None,
             };
             emit_blocks(&input, &swept, &swept.leaders())
         };
@@ -5277,6 +5410,7 @@ mod tests {
             keep: None,
             faults_in_place: false,
             reached: None,
+            entered: None,
         };
         let begun = std::time::Instant::now();
         let result = emit_blocks(&input, &swept, &swept.leaders());
@@ -5300,6 +5434,38 @@ mod tests {
 
     fn emit(code: &[u8], extra: &[u64], tainted: &[(u64, u64)]) -> DisassemblyResult {
         emit_with(code, extra, tainted, false)
+    }
+
+    /// The blocks of `code` for a caller that says what is entered: the entries of the
+    /// sweep, `extra` among them ([`EmitInput::entered`]).
+    fn emit_entered(code: &[u8], extra: &[u64]) -> DisassemblyResult {
+        emit_entered_without(code, extra, &[])
+    }
+
+    /// [`emit_entered`] with ranges that are never patched.
+    fn emit_entered_without(
+        code: &[u8],
+        extra: &[u64],
+        excluded: &[(u64, u64)],
+    ) -> DisassemblyResult {
+        let seeds: BTreeSet<u64> = extra.iter().copied().collect();
+        let swept = sweep(code, TEXT_VA, 64, &seeds);
+        let r = region(code);
+        let input = EmitInput {
+            text: &r,
+            code,
+            bitness: 64,
+            excluded,
+            tainted: &[],
+            keep: None,
+            faults_in_place: false,
+            reached: None,
+            entered: Some(Entered {
+                places: &swept.entries,
+                by_padding_alone: &swept.by_padding_alone,
+            }),
+        };
+        emit_blocks(&input, &swept, &swept.leaders())
     }
 
     /// A function that takes its own address with its first instruction, alone and behind
@@ -5355,6 +5521,7 @@ mod tests {
             keep: None,
             faults_in_place,
             reached: None,
+            entered: None,
         };
         emit_blocks(&input, &swept, &swept.leaders())
     }
@@ -5451,6 +5618,7 @@ mod tests {
             keep: None,
             faults_in_place: false,
             reached: Some(&reached),
+            entered: None,
         };
         // Every place that other code names is one where a block begins.
         let mut leaders = reached.leaders();
@@ -5583,16 +5751,319 @@ mod tests {
         assert!(reached.kept_clear.contains(&(TEXT_VA + 2)));
     }
 
+    /// What counts as an instruction that only traps, and what does not.
+    #[test]
+    fn the_instructions_that_only_trap() {
+        let decoded = |bitness: u32, bytes: &[u8]| {
+            Decoder::with_ip(bitness, bytes, TEXT_VA, DecoderOptions::NONE).decode()
+        };
+        for (what, bitness, bytes, mnemonic) in [
+            ("ud2", 64, &[0x0F, 0x0B][..], Mnemonic::Ud2),
+            ("ud1 eax, eax", 64, &[0x0F, 0xB9, 0xC0], Mnemonic::Ud1),
+            ("ud0", 64, &[0x0F, 0xFF, 0xC0], Mnemonic::Ud0),
+            ("int3", 64, &[0xCC], Mnemonic::Int3),
+            ("int1", 64, &[0xF1], Mnemonic::Int1),
+            ("into", 32, &[0xCE], Mnemonic::Into),
+            ("hlt", 64, &[0xF4], Mnemonic::Hlt),
+            ("int 0x29", 64, &[0xCD, 0x29], Mnemonic::Int),
+        ] {
+            let instr = decoded(bitness, bytes);
+            assert_eq!(instr.mnemonic(), mnemonic, "{what}");
+            assert!(is_trap(&instr), "{what}");
+        }
+        // A system call comes back, and the rest is no trap at all.
+        for (what, bitness, bytes, mnemonic) in [
+            ("int 0x80", 32, &[0xCD, 0x80][..], Mnemonic::Int),
+            ("syscall", 64, &[0x0F, 0x05], Mnemonic::Syscall),
+            ("call rax", 64, &[0xFF, 0xD0], Mnemonic::Call),
+            ("ret", 64, &[RET], Mnemonic::Ret),
+            ("nop", 64, &[0x90], Mnemonic::Nop),
+        ] {
+            let instr = decoded(bitness, bytes);
+            assert_eq!(instr.mnemonic(), mnemonic, "{what}");
+            assert!(!is_trap(&instr), "{what}");
+        }
+    }
+
+    /// An instruction that only traps is not carried into a trampoline with the
+    /// instructions in front of it: it would trap there, at an address that whatever
+    /// handles the trap knows nothing of. A block that is too short without it gets no
+    /// patch.
+    #[test]
+    fn a_patch_takes_in_no_instruction_that_only_traps() {
+        for (what, trap) in [
+            ("ud2", &[0x0F, 0x0B][..]),
+            ("int3", &[0xCC]),
+            ("hlt", &[0xF4]),
+            ("int 0x29", &[0xCD, 0x29]),
+        ] {
+            // mov eax, edi; inc eax; the trap; and a function behind it.
+            let mut code = vec![0x89, 0xF8, 0xFF, 0xC0];
+            code.extend_from_slice(trap);
+            let behind = code.len() as u64;
+            code.extend_from_slice(&[0xB9, 2, 0, 0, 0, RET]); // mov ecx, 2; ret
+            let result = emit(&code, &[TEXT_VA + behind], &[]);
+            assert_eq!(placed(&result), vec![(behind, 5)], "{what}");
+            assert!(
+                result
+                    .skipped
+                    .iter()
+                    .any(|&(va, why)| va == TEXT_VA && matches!(why, SkipReason::TrapInWindow)),
+                "{what}: {:?}",
+                result.skipped
+            );
+        }
+        // The old system call is an instruction like any other.
+        let code = [0x89, 0xF8, 0xFF, 0xC0, 0xCD, 0x80, RET];
+        assert_eq!(placed(&emit(&code, &[], &[])), vec![(0, 6)]);
+    }
+
+    /// What stands right behind an instruction that only traps may be data that goes with
+    /// the trap: a code for the reason, which the handler of the trap reads. It is a block
+    /// only if something is known to enter it.
+    #[test]
+    fn what_stands_behind_a_trap_is_a_block_only_if_something_enters_it() {
+        for (what, trap) in [
+            ("ud2", &[0x0F, 0x0B][..]),
+            ("int3", &[0xCC]),
+            ("hlt", &[0xF4]),
+        ] {
+            // mov eax, 1; the trap; five bytes that decode as `mov ecx, 2`; ret.
+            let mut code = vec![0xB8, 1, 0, 0, 0];
+            code.extend_from_slice(trap);
+            let behind = code.len() as u64;
+            code.extend_from_slice(&[0xB9, 2, 0, 0, 0, RET]);
+
+            let result = emit_entered(&code, &[]);
+            assert_eq!(placed(&result), vec![(0, 5)], "{what}");
+            assert_eq!(result.behind_traps, 1, "{what}");
+
+            // A jump, a call or a pointer to the place says that code begins there.
+            let result = emit_entered(&code, &[TEXT_VA + behind]);
+            assert_eq!(placed(&result), vec![(0, 5), (behind, 5)], "{what}");
+            assert_eq!(result.behind_traps, 0, "{what}");
+
+            // A caller that does not say what is entered gets every block.
+            let result = emit(&code, &[], &[]);
+            assert_eq!(placed(&result), vec![(0, 5), (behind, 5)], "{what}");
+        }
+        // Behind a return or a jump the next block begins, entered or not: that is where
+        // a compiler puts code that is come to through a table or from an unwinder.
+        for stop in [&[RET][..], &[0xFF, 0xE0]] {
+            let mut code = vec![0xB8, 1, 0, 0, 0];
+            code.extend_from_slice(stop);
+            let behind = code.len() as u64;
+            code.extend_from_slice(&[0xB9, 2, 0, 0, 0, RET]);
+            let result = emit_entered(&code, &[]);
+            assert!(
+                placed(&result).contains(&(behind, 5)),
+                "{:?}",
+                placed(&result)
+            );
+        }
+    }
+
+    /// Which of its entries a sweep has by padding alone: the first instruction behind a
+    /// `nop` that is no seed and that no branch or call goes to.
+    #[test]
+    fn the_entries_that_only_padding_makes() {
+        let code = [
+            0x74, 0x08, // 0x00  jz 0x0a
+            RET,  // 0x02
+            0x90, // 0x03  nop
+            0x31, 0xC0, // 0x04  xor eax, eax     behind padding, and nothing else
+            RET,  // 0x06
+            0x90, // 0x07  nop
+            0x31, 0xC9, // 0x08  xor ecx, ecx     behind padding, and a seed
+            0x90, // 0x0a  nop              the jump goes here
+            0x31, 0xD2, // 0x0b  xor edx, edx     behind padding, and called from below
+            RET,  // 0x0d
+            0xE8, 0xF8, 0xFF, 0xFF, 0xFF, // 0x0e  call 0x0b
+            RET,  // 0x13
+            0x90, // 0x14  nop
+            0xF3, 0x0F, 0x1E, 0xFA, // 0x15  endbr64          behind padding, and marked
+            RET,  // 0x19
+        ];
+        let seeds: BTreeSet<u64> = [TEXT_VA + 0x08].into();
+        let swept = sweep(&code, TEXT_VA, 64, &seeds);
+        for behind in [0x04, 0x08, 0x0b, 0x15] {
+            assert!(swept.entries.contains(&(TEXT_VA + behind)), "{behind:#x}");
+        }
+        assert_eq!(swept.by_padding_alone, [TEXT_VA + 0x04].into());
+
+        // What the caller knows to be entered besides is named as well.
+        let nothing = BTreeSet::new();
+        let none = JumpTables::default();
+        assert_eq!(
+            swept.named_by_nothing(&nothing, &none),
+            [TEXT_VA + 0x04].into()
+        );
+        let ways_in: BTreeSet<u64> = [TEXT_VA + 0x04].into();
+        assert!(swept.named_by_nothing(&ways_in, &none).is_empty());
+        let mut tables = JumpTables::default();
+        tables.targets.insert(TEXT_VA + 0x04);
+        assert!(swept.named_by_nothing(&nothing, &tables).is_empty());
+    }
+
+    /// A byte of data behind a trap may be the byte of a `nop`. What follows a `nop` is an
+    /// entry by its looks, as the first instruction behind padding is: behind a trap that
+    /// is the start of a block only if something names it.
+    #[test]
+    fn a_place_behind_padding_behind_a_trap_is_a_block_only_if_something_names_it() {
+        let code = [
+            0xB8, 1, 0, 0, 0, // 0x00  mov eax, 1
+            0x0F, 0x0B, // 0x05  ud2
+            0x90, // 0x07  a byte of data, or padding
+            0xB9, 2, 0, 0, 0,   // 0x08  `mov ecx, 2`
+            RET, // 0x0d
+            0xBA, 3, 0, 0, 0,   // 0x0e  mov edx, 3: a place that is entered
+            RET, // 0x13
+        ];
+        let result = emit_entered(&code, &[TEXT_VA + 0x0e]);
+        assert_eq!(placed(&result), vec![(0, 5), (0x0e, 5)]);
+        // (The byte itself and what follows it.)
+        assert_eq!(result.behind_traps, 2);
+
+        // With something that names the place it is padding, and code follows.
+        let result = emit_entered(&code, &[TEXT_VA + 0x08, TEXT_VA + 0x0e]);
+        assert_eq!(placed(&result), vec![(0, 5), (0x08, 5), (0x0e, 5)]);
+        assert_eq!(result.behind_traps, 1);
+
+        // Behind an instruction that is no trap the place behind padding is a block.
+        let mut code = code;
+        code[5..7].copy_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        let result = emit_entered(&code, &[TEXT_VA + 0x0e]);
+        assert_eq!(placed(&result), vec![(0, 5), (0x08, 5), (0x0e, 5)]);
+        assert_eq!(result.behind_traps, 0);
+    }
+
+    /// The padding between two functions is made of `int3`, and nothing gets to it: what
+    /// follows it is a block as it ever was. An `int3` that the code gets to is one that
+    /// the instruction in front runs on into, or one that something names. No other
+    /// instruction that only traps is padding.
+    #[test]
+    fn a_trap_that_nothing_gets_to_is_padding() {
+        // A return or a jump, three `int3`, and a function that nothing names.
+        for stop in [&[RET][..], &[0xFF, 0xE0]] {
+            let mut code = stop.to_vec();
+            code.extend_from_slice(&[0xCC; 3]);
+            let behind = code.len() as u64;
+            code.extend_from_slice(&[0xB9, 2, 0, 0, 0, RET]); // mov ecx, 2; ret
+            let result = emit_entered(&code, &[]);
+            assert_eq!(placed(&result), vec![(behind, 5)], "{stop:x?}");
+            assert_eq!(result.behind_traps, 0, "{stop:x?}");
+        }
+
+        // No other trap is padding: what stands behind one is left alone, whether
+        // anything is known to get to the trap or not.
+        for trap in [&[0x0F, 0x0B][..], &[0xF4], &[0xCD, 0x29]] {
+            let mut code = vec![RET];
+            code.extend_from_slice(trap);
+            code.extend_from_slice(&[0xB9, 2, 0, 0, 0, RET]); // mov ecx, 2; ret
+            let result = emit_entered(&code, &[]);
+            assert_eq!(placed(&result), vec![], "{trap:x?}");
+            assert_eq!(result.behind_traps, 1, "{trap:x?}");
+        }
+
+        // An `int3` that a branch goes to is one that the code gets to.
+        let code = [
+            0x74, 0x01, // 0x00  jz 0x03
+            RET,  // 0x02
+            0xCC, // 0x03  int3
+            0xB9, 2, 0, 0, 0,   // 0x04  mov ecx, 2
+            RET, // 0x09
+        ];
+        let result = emit_entered(&code, &[]);
+        assert_eq!(placed(&result), vec![]);
+        assert_eq!(result.behind_traps, 1);
+
+        // So is one behind a call, which is taken to come back. The traps that follow it
+        // are not counted: they are no blocks.
+        let code = [
+            0xFF, 0xD0, // 0x00  call rax
+            0xCC, 0xCC, 0xCC, // 0x02  int3 x 3
+            0xB9, 2, 0, 0, 0,   // 0x05  mov ecx, 2
+            RET, // 0x0a
+        ];
+        let result = emit_entered(&code, &[]);
+        assert_eq!(placed(&result), vec![]);
+        assert_eq!(result.behind_traps, 1);
+    }
+
+    /// Data behind a trap decodes as instructions that it is not, and what follows it is
+    /// then read out of step with the code. A return or a jump among those makes the
+    /// place behind it look like the start of a block: nothing is one from behind a trap
+    /// up to the next place that something is known to enter.
+    #[test]
+    fn what_stands_behind_a_trap_is_left_alone_up_to_the_next_place_that_is_entered() {
+        let code = [
+            0xB8, 1, 0, 0, 0, // 0x00  mov eax, 1
+            0x0F, 0x0B, // 0x05  ud2
+            0x3C, 0xB9, // 0x07  a byte of data, read with the next one as `cmp al, 0xb9`
+            RET,  // 0x09  the second byte of the instruction that begins at 0x08
+            0xB9, 2, 0, 0, 0,   // 0x0a  `mov ecx, 2`, behind a return that is none
+            RET, // 0x0f
+            0xBA, 3, 0, 0, 0,   // 0x10  mov edx, 3: a place that is entered
+            RET, // 0x15
+        ];
+        let result = emit_entered(&code, &[TEXT_VA + 0x10]);
+        assert_eq!(placed(&result), vec![(0, 5), (0x10, 5)]);
+        assert_eq!(result.behind_traps, 2);
+
+        // Whatever is entered is a block, and so is what follows it.
+        let result = emit_entered(&code, &[TEXT_VA + 0x0a]);
+        assert_eq!(placed(&result), vec![(0, 5), (0x0a, 5), (0x10, 5)]);
+        assert_eq!(result.behind_traps, 1);
+
+        // An entry that is no instruction of the sweep is the start of no block, and says
+        // nothing about what follows it: the sweep is not in step with what is entered.
+        let result = emit_entered(&code, &[TEXT_VA + 0x08, TEXT_VA + 0x10]);
+        assert_eq!(placed(&result), vec![(0, 5), (0x10, 5)]);
+        assert_eq!(result.behind_traps, 2);
+
+        // A caller that does not say what is entered gets every block.
+        let result = emit(&code, &[], &[]);
+        assert_eq!(placed(&result), vec![(0, 5), (0x0a, 5), (0x10, 5)]);
+        assert_eq!(result.behind_traps, 0);
+    }
+
+    /// A place behind a trap that is known for data is left out as data, and what
+    /// follows it stands behind the trap like the place itself.
+    #[test]
+    fn what_follows_data_behind_a_trap_is_still_behind_the_trap() {
+        let mut code = [
+            0xB8, 1, 0, 0, 0, // 0x00  mov eax, 1
+            0x0F, 0x0B, // 0x05  ud2
+            RET,  // 0x07  a byte that the code is known to read
+            0xB9, 2, 0, 0, 0,   // 0x08  mov ecx, 2
+            RET, // 0x0d
+        ];
+        let data = [(TEXT_VA + 7, TEXT_VA + 8)];
+        let result = emit_entered_without(&code, &[], &data);
+        assert_eq!(placed(&result), vec![(0, 5)]);
+        assert_eq!(result.behind_traps, 1);
+
+        // Behind an instruction that is no trap, what follows the data is a block.
+        code[5..7].copy_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        let result = emit_entered_without(&code, &[], &data);
+        assert_eq!(placed(&result), vec![(0, 5), (8, 5)]);
+        assert_eq!(result.behind_traps, 0);
+    }
+
     #[test]
     fn a_patch_does_not_run_on_behind_an_instruction_that_only_traps() {
-        // `hlt` ends no block for the sweep, and nothing runs behind it.
+        // Nothing runs behind `hlt`: what follows it is a block of its own, which nothing
+        // enters, and what stands in front of it is too short for a patch.
         let code = [
             0x31, 0xC0, // 0x00  xor eax, eax     the known entry
             0xF4, // 0x02  hlt
             0xB9, 2, 0, 0, 0,   // 0x03  mov ecx, 2       not reached
             RET, // 0x08
         ];
-        assert_eq!(placed(&emit(&code, &[], &[])), vec![(0, 8)]);
+        let result = emit_entered(&code, &[]);
+        assert!(result.blocks.is_empty(), "{:?}", result.blocks);
+        assert_eq!(result.short, vec![(TEXT_VA, 3)]);
+        assert_eq!(result.behind_traps, 1);
         let (result, reached) = emit_reached(&code, &[TEXT_VA]);
         assert!(result.blocks.is_empty(), "{:?}", result.blocks);
         assert_eq!(result.short, vec![(TEXT_VA, 3)]);
@@ -6591,6 +7062,7 @@ mod tests {
             keep: Some(&keep),
             faults_in_place: false,
             reached: None,
+            entered: None,
         };
         let out = emit_blocks(&input, &swept, &swept.leaders());
         assert_eq!(out.blocks.len(), 1);

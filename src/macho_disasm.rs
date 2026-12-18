@@ -309,6 +309,7 @@ pub fn find_basic_blocks_macho(
     let entered: BTreeSet<u64> = hints.seeds.union(&taken).copied().collect();
     let tables = x86_blocks::resolve_jump_tables(&swept, &entered, &region, &image, &[]);
     entries.extend(tables.targets.iter().copied());
+    let named_by_nothing = swept.named_by_nothing(&entered, &tables);
     let tainted = x86_blocks::tainted_ranges(
         &tables.unresolved,
         &hints.function_starts,
@@ -389,10 +390,15 @@ pub fn find_basic_blocks_macho(
             faults_in_place,
             // Whatever the sweep decodes is taken for code here.
             reached: None,
+            entered: Some(x86_blocks::Entered {
+                places: &entries,
+                by_padding_alone: &named_by_nothing,
+            }),
         },
         &swept,
         &leaders,
     );
+    x86_blocks::report_behind_traps(result.behind_traps);
     // A second look at the plan: the code is followed from the functions that the file
     // names, and a patch that does not agree with where its instructions begin and end is
     // withdrawn.

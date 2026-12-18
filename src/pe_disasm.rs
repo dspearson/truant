@@ -499,6 +499,7 @@ pub fn find_basic_blocks_pe(
         .unresolved
         .extend(rva_tables.embedded.difference(&unresolved).copied());
     entries.extend(tables.targets.iter().copied());
+    let named_by_nothing = swept.named_by_nothing(&entered, &tables);
 
     // A tainted function runs from one known function start to the next. A 64-bit image
     // has a function table (.pdata). Without one (every 32-bit image) the entry point and
@@ -595,10 +596,15 @@ pub fn find_basic_blocks_pe(
             faults_in_place,
             // Whatever the sweep decodes is taken for code here.
             reached: None,
+            entered: Some(x86_blocks::Entered {
+                places: &entries,
+                by_padding_alone: &named_by_nothing,
+            }),
         },
         &swept,
         &leaders,
     );
+    x86_blocks::report_behind_traps(result.behind_traps);
     // A second look at the plan: the code is followed from the entries that the headers
     // name, and a patch that does not agree with where its instructions begin and end is
     // withdrawn.
@@ -1078,6 +1084,44 @@ mod tests {
         );
         // The code before the data is still instrumented.
         assert!(starts(&with_data).contains(&TEXT_VA));
+    }
+
+    /// What stands right behind an instruction that only traps may be data that goes with
+    /// the trap. It is a block only if something is known to enter it.
+    #[test]
+    fn what_stands_behind_a_trap_is_a_block_only_if_something_enters_it() {
+        // mov eax, 1; ud2; five bytes that decode as `mov ecx, 2`; ret.
+        let mut code = vec![0xB8, 1, 0, 0, 0, 0x0F, 0x0B];
+        let behind = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0xB9, 2, 0, 0, 0, 0xC3]);
+        let result = blocks(&code, vec![]);
+        assert_eq!(starts(&result), vec![TEXT_VA]);
+        assert_eq!(result.behind_traps, 1);
+
+        // A call of the place says that code begins there.
+        code[..5].copy_from_slice(&[0xE8, 2, 0, 0, 0]); // call +2
+        let result = blocks(&code, vec![]);
+        assert_eq!(starts(&result), vec![TEXT_VA, behind]);
+        assert_eq!(result.behind_traps, 0);
+    }
+
+    /// A byte behind a trap that decodes as a `nop` is no padding for certain, and what
+    /// follows it is a block only if something names it.
+    #[test]
+    fn what_follows_a_nop_behind_a_trap_is_a_block_only_if_something_names_it() {
+        // mov eax, 1; ud2; nop; five bytes that decode as `mov ecx, 2`; ret.
+        let mut code = vec![0xB8, 1, 0, 0, 0, 0x0F, 0x0B, 0x90];
+        let behind = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0xB9, 2, 0, 0, 0, 0xC3]);
+        let result = blocks(&code, vec![]);
+        assert_eq!(starts(&result), vec![TEXT_VA]);
+        assert_eq!(result.behind_traps, 2);
+
+        // A call of the place says that code begins there.
+        code[..5].copy_from_slice(&[0xE8, 3, 0, 0, 0]); // call +3
+        let result = blocks(&code, vec![]);
+        assert_eq!(starts(&result), vec![TEXT_VA, behind]);
+        assert_eq!(result.behind_traps, 1);
     }
 
     #[test]

@@ -113,6 +113,54 @@ fn code_after_undecodable_bytes_is_found_again() {
     assert_eq!(skip_reason(&result, t + 6).as_deref(), Some("Undecodable"));
 }
 
+/// What stands right behind an instruction that only traps may be data that goes with the
+/// trap: it is patched only if something is known to enter it, in a Mach-O file as in
+/// the others.
+#[test]
+fn what_stands_behind_a_trap_is_patched_only_if_something_enters_it() {
+    let first = [0xB8, 1, 0, 0, 0, 0x0F, 0x0B]; // mov eax, 1 ; ud2
+    let second = [0xB9, 2, 0, 0, 0, RET]; // mov ecx, 2 ; ret
+    let text = code(&[&first, &second]);
+    let b = exe(&text);
+    let t = b.text_va();
+    let built = b.symbol("_main", t).build();
+    let (_, result) = analyse(&built);
+    assert_eq!(block_vas(&result), vec![t]);
+    assert_eq!(result.behind_traps, 1);
+
+    // A symbol says that code begins there.
+    let built = exe(&text)
+        .symbol("_main", t)
+        .symbol("_second", t + 7)
+        .build();
+    let (_, result) = analyse(&built);
+    assert_eq!(block_vas(&result), vec![t, t + 7]);
+    assert_eq!(result.behind_traps, 0);
+}
+
+/// A byte behind a trap that decodes as a `nop` is no padding for certain, and what follows
+/// it is patched only if something names it.
+#[test]
+fn what_follows_a_nop_behind_a_trap_is_patched_only_if_something_names_it() {
+    let first = [0xB8, 1, 0, 0, 0, 0x0F, 0x0B, 0x90]; // mov eax, 1 ; ud2 ; nop
+    let second = [0xB9, 2, 0, 0, 0, RET]; // mov ecx, 2 ; ret
+    let text = code(&[&first, &second]);
+    let b = exe(&text);
+    let t = b.text_va();
+    let built = b.symbol("_main", t).build();
+    let (_, result) = analyse(&built);
+    assert_eq!(block_vas(&result), vec![t]);
+    assert_eq!(result.behind_traps, 2);
+
+    let built = exe(&text)
+        .symbol("_main", t)
+        .symbol("_second", t + 8)
+        .build();
+    let (_, result) = analyse(&built);
+    assert_eq!(block_vas(&result), vec![t, t + 8]);
+    assert_eq!(result.behind_traps, 1);
+}
+
 #[test]
 fn a_function_with_an_unknown_indirect_jump_only_gets_single_instruction_windows() {
     // `jmp rax` with no table in sight: it can land anywhere in the function, including
