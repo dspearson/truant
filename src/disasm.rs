@@ -123,6 +123,23 @@ pub struct CodeFacts {
     pub read_as_data: Vec<(u64, u64)>,
     /// The tracing probes in the text (see [`elf_targets::tracing_probes`]).
     pub probes: BTreeSet<u64>,
+    /// The instructions of the text that only trap (see [`x86_blocks::trap_runs`]), in
+    /// ascending order.
+    pub traps: Vec<TrapRun>,
+}
+
+/// Instructions that only trap (`ud2`, `int3`, `hlt` and their like), one right behind the
+/// other: what [`CodeFacts::traps`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrapRun {
+    /// Where the first of them begins.
+    pub start: u64,
+    /// Where the last of them ends.
+    pub end: u64,
+    /// Where the straight line of code begins that runs on into the first of them: every
+    /// instruction from there on hands over to the next. `start` itself where nothing
+    /// runs on into it: behind a return or a jump, as the padding between functions is.
+    pub run_into_from: u64,
 }
 
 impl CodeFacts {
@@ -664,6 +681,7 @@ pub fn find_basic_blocks(
         fenced,
         read_as_data,
         probes,
+        traps: x86_blocks::trap_runs(&swept.instructions),
     });
     Ok(result)
 }

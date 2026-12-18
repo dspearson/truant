@@ -113,3 +113,37 @@ fn a_trap_and_the_byte_behind_it_stay_where_they_are() {
         assert_same_behaviour(&original, &rewritten, &[]);
     }
 }
+
+/// A hook is a patch as well, put where its user says: one whose first instructions run
+/// on into a trap is refused, and says why.
+#[test]
+fn a_hook_does_not_carry_off_a_trap() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let original = compile_bin_flags(dir.path(), "traps", TRAPS, &["-O1"]);
+    for function in [
+        "with_ud2",
+        "with_int3",
+        "with_hlt",
+        "out_of_step",
+        "behind_a_nop",
+    ] {
+        let text =
+            format!("[[hook]]\ntarget = \"{function}\"\nmode = \"pre\"\nshellcode = [0xC3]\n");
+        let mut config = coverage_config(&original, &dir.path().join("hooked"));
+        config.hooks = Some(write_hooks(dir.path(), function, &text));
+        let refused = truant::rewrite(&config).expect_err("a hook over a trap");
+        let message = format!("{refused:#}");
+        assert!(message.contains("only traps"), "{function}: {message}");
+    }
+    // The function that calls them takes a hook like any other.
+    let text = "[[hook]]\ntarget = \"main\"\nmode = \"pre\"\nshellcode = [0xC3]\n";
+    let rewritten = dir.path().join("hooked");
+    let mut config = coverage_config(&original, &rewritten);
+    config.hooks = Some(write_hooks(dir.path(), "main", text));
+    let result = truant::rewrite(&config).expect("a hook on main");
+    assert_eq!(result.hooks_applied, 1);
+    assert_same_behaviour(&original, &rewritten, &[]);
+}

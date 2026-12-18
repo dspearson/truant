@@ -92,6 +92,52 @@ fn a_hook_whose_trampoline_cannot_be_built_is_an_error_in_a_32_bit_image() {
     a_hook_whose_trampoline_cannot_be_built_is_an_error(32);
 }
 
+/// A function that traps behind its first two instructions, which are shorter than the
+/// patch of a hook: the patch would take the trap along, and it would trap in the added
+/// code, at an address that whatever handles it knows nothing of.
+const TRAP_FIRST_SRC: &str = r#"
+__asm__(".text\n"
+        ".globl {p}trapfirst\n"
+        "{p}trapfirst:\n"
+        "  movl %ecx, %eax\n"
+        "  incl %eax\n"
+        "  ud2\n"
+        "  ret\n");
+extern int trapfirst(int);
+int main(int argc, char **argv) { (void)argv; return argc > 5 ? trapfirst(argc) : 0; }
+"#;
+
+fn a_hook_that_would_carry_off_a_trap_is_refused(bits: u32) {
+    if !have_mingw(bits) {
+        return;
+    }
+    let td = common::test_dir();
+    let src = TRAP_FIRST_SRC.replace("{p}", if bits == 32 { "_" } else { "" });
+    let exe = common::compile_pe_with(td.path(), "trapfirst", &src, bits, &["-O1"])
+        .expect("MinGW compile failed");
+    let va = common::find_symbol_va(&exe, "trapfirst").expect("nm finds trapfirst");
+    let hooks = common::write_hooks(
+        td.path(),
+        "over_a_trap",
+        &format!("[[hook]]\ntarget = \"{va:#x}\"\nmode = \"pre\"\nshellcode = [0xC3]\n"),
+    );
+    let output = td.path().join("out.exe");
+    let err = rewrite(&hook_config(&exe, &output, &hooks)).expect_err("a hook over a trap");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("only traps"), "unhelpful error: {msg}");
+    assert!(!output.exists(), "no output may be left behind");
+}
+
+#[test]
+fn a_hook_that_would_carry_off_a_trap_is_refused_in_a_64_bit_image() {
+    a_hook_that_would_carry_off_a_trap_is_refused(64);
+}
+
+#[test]
+fn a_hook_that_would_carry_off_a_trap_is_refused_in_a_32_bit_image() {
+    a_hook_that_would_carry_off_a_trap_is_refused(32);
+}
+
 /// The 32-bit generator has no trampoline for a pre and a post hook on one address (the
 /// 64-bit one has). That, too, has to stop the rewrite: it used to be a warning, and the
 /// output then ran without the hooks the user asked for.

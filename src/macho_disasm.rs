@@ -433,6 +433,7 @@ pub fn find_basic_blocks_macho(
         fenced: Vec::new(),
         read_as_data,
         probes: BTreeSet::new(),
+        traps: x86_blocks::trap_runs(&swept.instructions),
     });
     Ok(result)
 }

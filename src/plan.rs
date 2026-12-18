@@ -254,6 +254,24 @@ fn check_against_code(w: &Window, facts: &CodeFacts) -> Result<()> {
             w.describe()
         );
     }
+    // An instruction that only traps, and that runs when the first one of the window
+    // does: the first one itself, or one that the instructions of the window run on into.
+    if let Some(trap) = facts
+        .traps
+        .iter()
+        .find(|trap| trap.run_into_from <= w.va && w.va < trap.end && trap.start < w.end())
+    {
+        bail!(
+            "{} takes in the instruction at 0x{:x}, which only traps (`ud2`, `int3`, `hlt` \
+             or one of their kind). What handles a trap is told the address at which it \
+             happened, and may look that address up or read what stands behind it: carried \
+             into a trampoline, the instruction would trap at another address. Choose a \
+             target with five bytes of other instructions at its start, or the function \
+             that calls this one",
+            w.describe(),
+            trap.start.max(w.va)
+        );
+    }
     if let Some(probe) = facts.probes.range(w.va + 1..w.end()).next() {
         tracing::warn!(
             "{} overwrites the tracing probe (SDT) at 0x{probe:x}. Do not trace that probe \
@@ -595,6 +613,51 @@ mod tests {
         // abort handler itself.
         for target in [0x1004, 0x1020, 0x1028, 0x1034] {
             reconcile(vec![], &[hook(target, 8)], None, Some(&f))
+                .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_window_that_takes_in_a_trap_that_runs_is_rejected() {
+        use crate::disasm::TrapRun;
+        let starts: Vec<u64> = (0x1000..0x1040).collect();
+        let mut f = facts(&starts, &[0x1000]);
+        f.traps = vec![
+            // Two instructions at 0x1010 run on into the trap at 0x1014.
+            TrapRun {
+                start: 0x1014,
+                end: 0x1016,
+                run_into_from: 0x1010,
+            },
+            // The padding behind a return at 0x1020: nothing runs on into it.
+            TrapRun {
+                start: 0x1021,
+                end: 0x1030,
+                run_into_from: 0x1021,
+            },
+        ];
+        // From the straight line in front of the trap, and at the trap itself. The
+        // message names the first trap that the window takes in.
+        for (target, trap) in [
+            (0x1010, 0x1014),
+            (0x1012, 0x1014),
+            (0x1014, 0x1014),
+            (0x1015, 0x1015),
+            (0x1021, 0x1021),
+            (0x1028, 0x1028),
+        ] {
+            let names = format!("the instruction at 0x{trap:x}, which only traps");
+            let err = reconcile(vec![], &[hook(target, 6)], None, Some(&f)).unwrap_err();
+            assert!(err.to_string().contains(&names), "{err}");
+            let persistent = Some(PersistentWindow { va: target, len: 6 });
+            let err = reconcile(vec![], &[], persistent, Some(&f)).unwrap_err();
+            assert!(err.to_string().contains(&names), "{err}");
+        }
+        // From in front of that line (what stands between does not run on into the
+        // trap), short of the trap, behind it, and at the return in front of the padding:
+        // a function of one byte is hooked with its padding.
+        for (target, len) in [(0x100c, 10), (0x1010, 4), (0x1016, 6), (0x1020, 6)] {
+            reconcile(vec![], &[hook(target, len)], None, Some(&f))
                 .unwrap_or_else(|e| panic!("0x{target:x}: {e}"));
         }
     }

@@ -885,9 +885,14 @@ Things to know:
   nothing names it). The Microsoft compiler and the linkers of LLVM and of Go fill the space
   between two functions with those, and the function behind them is patched whether anything
   names it or not. The rewrite says how many blocks it left alone for this.
+  The patch of a hook, and of the entry of persistent mode, is put where its user says. One
+  that would take in such an instruction is refused when the instruction runs once the first
+  instruction of the patch does: the `ud2` at the end of a straight line of code is such a
+  one, the padding behind a function that is shorter than the patch is not.
   A test program with five such traps, each with a byte or two behind it that its handler
-  reads, printed nothing and ended with status 3 after a rewrite; it prints its five results
-  and the five bytes now.
+  reads, printed nothing and ended with status 3 after a rewrite, and with a hook that does
+  nothing on one of the five functions as well; it prints its five results and the five
+  bytes now, and such a hook is refused.
   What it costs was counted on the files that the other rules were counted on. In the C, C++
   and Rust programs for Linux it is the padding behind a `ud2` (a NOP that had a patch and
   never ran) and code that nothing can reach: one to five blocks in libc, python3, perl, bash,
@@ -1154,18 +1159,14 @@ What is known not to work, or has not been run where it would have to run:
   program, and none of them after the rewrite. The same goes for a sample that a profiler takes
   there. Exceptions and panics are not affected: they start at a call, and calls return into
   the original code. Look at a crash with the original program and the same input.
-- **A hook can carry off an instruction that traps on purpose, and on AArch64 a coverage
-  patch can.** A patch for coverage takes no `ud2`, `int3`, `hlt` or one of their kind along in
-  x86 code (see "Things to know" under [Coverage instrumentation](#coverage-instrumentation)).
-  The patch of a hook, and of the entry of persistent mode, is put where its user says, and is
-  not looked at for such an instruction: one among the first five bytes of the function is
-  carried into the trampoline and traps there, at an address in the added code. On AArch64
-  `brk` and `hlt` are instructions like any other to the rewrite, and one that begins a block
-  is moved by the patch for coverage. A program that ends at its trap is not affected, apart
-  from the address (see the limit above). A program that goes on from a trap is: one whose
-  handler looks the address of the trap up in a table, or reads data that was put behind the
-  trap and steps over both. The test program of the traps (see "Things to know") ends with
-  status 3 when a hook that does nothing is put on one of its functions.
+- **On AArch64 an instruction that traps on purpose can be moved.** In x86 code no patch
+  carries off a `ud2`, `int3`, `hlt` or one of their kind that the program gets to through the
+  patch (see "Things to know" under [Coverage instrumentation](#coverage-instrumentation)). On
+  AArch64 `brk` and `hlt` are instructions like any other to the rewrite: one that begins a
+  block is moved by the patch for coverage, and one at the start of a hooked function by the
+  patch of the hook, and traps in the added code. A program that ends at its trap is not
+  affected, apart from the address (see the limit above). A program that goes on from a trap
+  is: one whose handler looks the address of the trap up in a table.
 - **In a PE file the places that only the unwinder leads to are not read.** Where a function
   goes on behind a `catch` or an `__except`, and the small routines that destroy an object
   while an exception passes, are named in the unwind data of the file (for C++ in the
@@ -1404,7 +1405,7 @@ behind a pipe from being started.
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
 | `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections |
-| `trap_e2e` | A program that traps on purpose in five functions (`ud2`, `int3`, `hlt`), keeps a byte or two behind each trap that its handler reads, and goes on behind them: in one function the code decodes out of step from the byte on, in another the byte decodes as a `nop`. The same results and the same five bytes after the rewrite, linked three ways |
+| `trap_e2e` | A program that traps on purpose in five functions (`ud2`, `int3`, `hlt`), keeps a byte or two behind each trap that its handler reads, and goes on behind them: in one function the code decodes out of step from the byte on, in another the byte decodes as a `nop`. The same results and the same five bytes after the rewrite, linked three ways; a hook whose patch would carry such a trap off is refused, and one on the function that calls them works |
 | `data_in_function_e2e` | A function with a byte of data in it that the code jumps over: the patch that the sweep, out of step behind that byte, plans in the middle of an instruction is withdrawn, and the program computes what it computed |
 | `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so; the original is put at the output as a new file (a second name of the input keeps the input) with the permissions of an output |
 | `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes; the same where the code that takes them is in another section |

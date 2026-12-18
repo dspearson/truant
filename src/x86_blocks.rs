@@ -34,7 +34,7 @@ use iced_x86::{
     OpAccess, OpKind, Register,
 };
 
-use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason, fnv_hash_u16};
+use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason, TrapRun, fnv_hash_u16};
 use crate::ranges::Ranges;
 use crate::x86_reloc::{CallShape, classify_window};
 
@@ -574,6 +574,37 @@ fn has_something_behind(insns: &[Instruction], at: usize, entered: Entered<'_>) 
         && (trap.mnemonic() != Mnemonic::Int3
             || entered.names(trap.ip())
             || insns[..at].last().is_some_and(runs_on))
+}
+
+/// The instructions of `insns` that only trap ([`is_trap`]), one right behind the other
+/// as one run, each run with where the straight line of code begins that runs on into
+/// it. A patch for a hook is put where its user says, and may take in what a patch for
+/// coverage never does: the padding behind a function that is shorter than the patch.
+/// What is carried off with it there never runs. An instruction that the first one of
+/// the window runs on into does.
+pub fn trap_runs(insns: &[Instruction]) -> Vec<TrapRun> {
+    let mut runs: Vec<TrapRun> = Vec::new();
+    // Where the instructions begin that run on, each into the next, up to the one that
+    // is looked at.
+    let mut line = 0;
+    let mut before: Option<&Instruction> = None;
+    for instr in insns {
+        if !before.is_some_and(|before| before.next_ip() == instr.ip() && runs_on(before)) {
+            line = instr.ip();
+        }
+        if is_trap(instr) {
+            match runs.last_mut() {
+                Some(run) if run.end == instr.ip() => run.end = instr.next_ip(),
+                _ => runs.push(TrapRun {
+                    start: instr.ip(),
+                    end: instr.next_ip(),
+                    run_into_from: line,
+                }),
+            }
+        }
+        before = Some(instr);
+    }
+    runs
 }
 
 /// Say how many blocks get no patch because they stand behind an instruction that only
@@ -5783,6 +5814,47 @@ mod tests {
             assert_eq!(instr.mnemonic(), mnemonic, "{what}");
             assert!(!is_trap(&instr), "{what}");
         }
+    }
+
+    /// The traps of a text for whoever plans a hook: which of them run when the
+    /// instructions in front of them do.
+    #[test]
+    fn the_traps_of_a_text_and_what_runs_on_into_them() {
+        let code = [
+            0x89, 0xF8, // 0x00  mov eax, edi
+            0xFF, 0xC0, // 0x02  inc eax
+            0x0F, 0x0B, // 0x04  ud2              the two in front run on into it
+            0x90, // 0x06  nop              behind a trap: a line of its own
+            0xF4, // 0x07  hlt
+            RET,  // 0x08
+            0xCC, 0xCC, 0xCC, // 0x09  int3 x 3         padding: nothing runs on into it
+            0xEB, 0x00, // 0x0c  jmp 0x0e
+            0xCC, // 0x0e  int3             entered by the jump, not run on into
+            0xE8, 0, 0, 0, 0,    // 0x0f  call 0x14
+            0xCC, // 0x14  int3             a call is taken to come back
+            0x89, 0xF8, // 0x15  mov eax, edi
+            0x06, // 0x17  no instruction of 64-bit code
+            0x0F, 0x0B, // 0x18  ud2              what runs on does so into the byte in front
+        ];
+        // The sweep goes on behind the byte that is no instruction at a place it knows.
+        let swept = sweep(&code, TEXT_VA, 64, &BTreeSet::from([TEXT_VA + 0x18]));
+        assert_eq!(swept.gaps, vec![(TEXT_VA + 0x17, TEXT_VA + 0x18)]);
+        let run = |start: u64, end: u64, from: u64| TrapRun {
+            start: TEXT_VA + start,
+            end: TEXT_VA + end,
+            run_into_from: TEXT_VA + from,
+        };
+        assert_eq!(
+            trap_runs(&swept.instructions),
+            vec![
+                run(0x04, 0x06, 0x00),
+                run(0x07, 0x08, 0x06),
+                run(0x09, 0x0c, 0x09),
+                run(0x0e, 0x0f, 0x0e),
+                run(0x14, 0x15, 0x0f),
+                run(0x18, 0x1a, 0x18),
+            ]
+        );
     }
 
     /// An instruction that only traps is not carried into a trampoline with the

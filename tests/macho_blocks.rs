@@ -563,6 +563,44 @@ fn a_hook_that_overwrites_a_function_start_is_refused() {
     );
 }
 
+/// The patch of a hook is put where its user says. One that would take in an instruction
+/// which only traps is refused when that instruction runs once the first one of the patch
+/// does. The padding behind a function that is shorter than the patch is not such a one.
+#[test]
+fn a_hook_that_would_carry_off_a_trap_is_refused() {
+    // xor eax, eax ; ud2 ; nop ; ret -- and a function of one byte with its padding.
+    let first = [0x31, 0xC0, 0x0F, 0x0B, 0x90, RET];
+    let second = [RET, INT3, INT3, INT3, INT3];
+    let text = code(&[&first, &second, &XOR_EAX, &XOR_ECX, &XOR_EDX, &[RET]]);
+    let mut b = exe(&text);
+    let t = b.text_va();
+    b.function_starts = Some(vec![t, t + 6, t + 11]);
+    let built = b.symbol("_main", t).build();
+    let dir = test_dir();
+    let (input, output) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::write(&input, &built.bytes).unwrap();
+    let hook = |target: u64| {
+        write_hooks(
+            dir.path(),
+            "hook",
+            &format!(
+                "[[hook]]\ntarget = \"0x{target:x}\"\nmode = \"pre\"\nshellcode = [0x90, 0xC3]\n"
+            ),
+        )
+    };
+    let mut config = coverage_config(&input, &output);
+
+    config.hooks = Some(hook(t));
+    let error = rewrite(&config).expect_err("the hook window takes in the ud2");
+    assert!(format!("{error:#}").contains("only traps"), "{error:#}");
+    assert!(!output.exists());
+
+    // The return runs, and the padding behind it never does.
+    config.hooks = Some(hook(t + 6));
+    let result = rewrite(&config).expect("a hook on a function of one byte");
+    assert_eq!(result.hooks_applied, 1);
+}
+
 /// The jump table of a `switch` in an arm64 program: the compiler puts it right behind the
 /// function and lists it in `LC_DATA_IN_CODE`. The AArch64 block finder did not read that
 /// table (the x86-64 one does), so the first entry, which follows the `ret` and so looks
