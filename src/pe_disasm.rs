@@ -10,9 +10,10 @@
 //!   pointer-sized value in the image that points into the code (vtables, CRT init tables,
 //!   function pointers, absolute jump table entries);
 //! * **jump tables**. A 64-bit `switch` leaves no pointer in the image: GCC and LLVM store
-//!   offsets relative to the table (the shared resolver reads those), MSVC stores RVAs,
-//!   offsets from the image base ([`resolve_rva_tables`]). A function whose indirect jump
-//!   stays unresolved only gets single-instruction patches;
+//!   offsets relative to the table, MSVC stores RVAs, offsets from the image base. The
+//!   shared resolver reads both, and says which jump is made from which table; what the
+//!   compiler put into the text is found here ([`rva_tables_near`]). A function whose
+//!   indirect jump stays unresolved only gets single-instruction patches;
 //! * data embedded in `.text` (MinGW's constructor lists, MSVC's jump tables), which must
 //!   never be patched.
 //!
@@ -157,15 +158,23 @@ impl ImageView for PeImage<'_> {
             self.data.get(start..end)
         })
     }
+
+    /// The tables of RVAs that MSVC makes for a 64-bit `switch` count from the image
+    /// base. (32-bit code has tables of addresses, and takes no address relative to
+    /// itself for anything to count from.)
+    fn base_of_offsets(&self) -> Option<u64> {
+        Some(self.ctx.image_base)
+    }
 }
 
-/// What [`resolve_rva_tables`] found.
+/// What [`rva_tables_near`] found.
 #[derive(Default)]
 struct RvaTables {
     /// Case labels read from the tables.
     targets: BTreeSet<u64>,
-    /// Indirect jumps whose table was read in full.
-    resolved: BTreeSet<u64>,
+    /// Indirect jumps in front of which a table in the text is read: where they go does
+    /// not count as known.
+    embedded: BTreeSet<u64>,
     /// Where a table starts inside the text: data from there on, not code.
     in_text: BTreeSet<u64>,
 }
@@ -185,7 +194,9 @@ fn holds_image_base(before: &[Instruction], reg: Register, image_base: u64) -> b
         .is_some_and(|i| i.ip_rel_memory_address() == image_base)
 }
 
-/// Read the jump tables whose entries are 32-bit RVAs.
+/// Read the jump tables whose entries are 32-bit RVAs, wherever the instructions in
+/// front of one of `jumps` read one: for the places they name, and for the tables that
+/// lie in the text.
 ///
 /// MSVC compiles a dense 64-bit `switch` to
 ///
@@ -197,25 +208,31 @@ fn holds_image_base(before: &[Instruction], reg: Register, image_base: u64) -> b
 /// ```
 ///
 /// Table address and entries are offsets from the image base, so no pointer into the code is
-/// stored anywhere and the shared resolver (tables relative to their own address, tables of
-/// absolute pointers) does not recognise the form. `unresolved` are the indirect jumps it
-/// gave up on.
+/// stored anywhere. Which jump is made from which table is for the shared resolver to say
+/// ([`x86_blocks::resolve_jump_tables`]), which follows the instructions back from the jump
+/// along every way into it. This function looks only at the instructions that stand in
+/// front of a jump, whatever leads from them to it, and so it decides nothing about where
+/// a jump goes. What it finds is of use all the same: a place that a table names is an
+/// entry point, whichever jump is made from that table.
 ///
-/// MSVC puts these tables into the text, behind the function. A table found there is
-/// reported in `in_text` so that it is never patched, its entries become entry points, and
-/// its jump stays unresolved: the bytes of a table decode as instructions, the decoder may
-/// not be back in step when the code resumes, and an entry that then looks invalid ends the
-/// table early.
-fn resolve_rva_tables(
+/// And MSVC puts these tables into the text, behind the function, where the resolver does
+/// not read them. A table found there is reported in `in_text` so that it is never
+/// patched, its entries become entry points, and its jump stays unresolved (`embedded`):
+/// the bytes of a table decode as instructions, the decoder may not be back in step when
+/// the code resumes, and an entry that then looks invalid ends the table early.
+///
+/// `jumps` are the indirect jumps that the resolver made nothing of, and those that it
+/// resolved through a table of RVAs (the index table of such a jump may lie in the text).
+fn rva_tables_near(
     ctx: &PeContext,
     sweep: &Sweep,
     text: &TextRegion,
     image: &dyn ImageView,
-    unresolved: &[u64],
+    jumps: &[u64],
 ) -> RvaTables {
     let insns = &sweep.instructions;
     let mut out = RvaTables::default();
-    for &jump in unresolved {
+    for &jump in jumps {
         let Ok(idx) = insns.binary_search_by_key(&jump, |i| i.ip()) else {
             continue;
         };
@@ -224,8 +241,6 @@ fn resolve_rva_tables(
         }
         let jump_register = insns[idx].op0_register().full_register();
         let lookback = &insns[idx.saturating_sub(JUMP_LOOKBACK)..idx];
-        let mut read_in_full = false;
-        let mut embedded_table = false;
         for (n, load) in lookback.iter().enumerate() {
             let indexed = (0..load.op_count()).any(|op| load.op_kind(op) == OpKind::Memory)
                 && load.memory_index() != Register::None;
@@ -260,21 +275,16 @@ fn resolve_rva_tables(
                     }
                     if embedded {
                         out.in_text.insert(table);
-                        embedded_table = true;
-                    } else if entries > 0 {
-                        read_in_full = true;
+                        out.embedded.insert(jump);
                     }
                 }
                 // The byte-sized index table that selects an entry of the table above.
                 1 if embedded => {
                     out.in_text.insert(table);
-                    embedded_table = true;
+                    out.embedded.insert(jump);
                 }
                 _ => {}
             }
-        }
-        if read_in_full && !embedded_table {
-            out.resolved.insert(jump);
         }
     }
     out
@@ -404,24 +414,34 @@ pub fn find_basic_blocks_pe(
     let mut entries = swept.entries.clone();
     entries.extend(taken.iter().copied());
 
-    // Jump tables. What the shared resolver cannot read may be a table of RVAs (64-bit
-    // only: 32-bit code uses absolute tables). A jump that is still unresolved after that
-    // taints its function: only single-instruction patches are safe there. (A place whose
-    // address the code takes is come to with values that are not known, like one that the
-    // file says is entered: the walk back from a jump to the table it is made from ends
-    // there.)
+    // Jump tables. The shared resolver says which jump is made from which table, a table
+    // of RVAs among them (64-bit only: 32-bit code uses absolute tables). A jump that it
+    // leaves unresolved taints its function: only single-instruction patches are safe
+    // there. (A place whose address the code takes is come to with values that are not
+    // known, like one that the file says is entered: the walk back from a jump to the
+    // table it is made from ends there.) What stands in front of a jump is then looked at
+    // for tables of RVAs without asking what leads where: the places that such a table
+    // names are entry points, and a table in the text is data, with a jump whose targets
+    // do not count as known.
     let image = PeImage { ctx, data };
     let entered: BTreeSet<u64> = hints.seeds.union(&taken).copied().collect();
     let mut tables = x86_blocks::resolve_jump_tables(&swept, &entered, &region, &image, &[]);
     let rva_tables = if ctx.is_64bit {
-        resolve_rva_tables(ctx, &swept, &region, &image, &tables.unresolved)
+        let jumps: Vec<u64> = tables
+            .unresolved
+            .iter()
+            .chain(&tables.based)
+            .copied()
+            .collect();
+        rva_tables_near(ctx, &swept, &region, &image, &jumps)
     } else {
         RvaTables::default()
     };
     tables.targets.extend(rva_tables.targets.iter().copied());
+    let unresolved: BTreeSet<u64> = tables.unresolved.iter().copied().collect();
     tables
         .unresolved
-        .retain(|jump| !rva_tables.resolved.contains(jump));
+        .extend(rva_tables.embedded.difference(&unresolved).copied());
     entries.extend(tables.targets.iter().copied());
 
     // A tainted function runs from one known function start to the next. A 64-bit image
@@ -1168,6 +1188,144 @@ mod tests {
         }
         // ...and the function behind it is not affected.
         assert!(starts(&result).contains(&second));
+    }
+
+    /// Two tables of RVAs, each read on its own way to one `add` and one `jmp`: a compiler
+    /// that merges the ends of two switches makes this. The instructions that stand in
+    /// front of the jump read the first table only. When they decided, the jump counted
+    /// as one of known targets, and the place that only the second table names, two bytes
+    /// into a block, was patched over.
+    #[test]
+    fn a_jump_that_two_tables_of_rvas_lead_to_stays_unresolved() {
+        let second_table = RDATA_VA_64 + 0x20;
+        let rva = |va: u64| ((va - IMAGE_BASE_64) as u32).to_le_bytes();
+        let mut code = lea_rip([0x48, 0x8D, 0x15], TEXT_VA_64, IMAGE_BASE_64);
+        code.extend_from_slice(&[0x85, 0xC9, 0x75, 0x18]); // test ecx, ecx; jne other
+        code.extend_from_slice(&[0x8B, 0x8C, 0x82]); // mov ecx, [rdx + rax*4 + first table]
+        code.extend_from_slice(&rva(RDATA_VA_64));
+        let tail = code.len();
+        code.extend_from_slice(&[0x48, 0x01, 0xD1, 0xFF, 0xE1]); // tail: add rcx, rdx; jmp rcx
+        let mut cases = [0u64; 3];
+        for (n, bytes) in [
+            &[0x83u8, 0xC1, 0x01][..],             // add ecx, 1
+            &[0x8D, 0x0C, 0x49],                   // lea ecx, [rcx + rcx*2]
+            &[0x83, 0xF1, 0x55, 0x89, 0xC8, 0xC3], // xor ecx, 0x55; mov eax, ecx; ret
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cases[n] = code.len() as u64;
+            code.extend_from_slice(bytes);
+        }
+        assert_eq!(code.len(), 0x23, "where `jne other` goes");
+        code.extend_from_slice(&[0x8B, 0x8C, 0x82]); // other: mov ecx, [rdx + rax*4 + second]
+        code.extend_from_slice(&rva(second_table));
+        let back = tail as i64 - (code.len() as i64 + 2);
+        code.extend_from_slice(&[0xEB, back as i8 as u8]); // jmp tail
+        // What the second table names: a block of two bytes, and the place behind it.
+        let block = code.len() as u64;
+        code.extend_from_slice(&[0x31, 0xD2, 0x83, 0xC0, 0x63, 0xC3]); // xor edx, edx; add eax, 99; ret
+        code.extend_from_slice(&[0xCC; 4]);
+        let second = TEXT_VA_64 + code.len() as u64;
+        code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0xC3]);
+        let mut rdata = rva_entries(&cases);
+        rdata.resize((second_table - RDATA_VA_64) as usize, 0xFF);
+        rdata.extend_from_slice(&rva_entries(&[block, block + 2]));
+        rdata.extend_from_slice(&[0xFF; 8]);
+        let (ctx, data) = synthetic64(&code, &rdata, &[TEXT_VA_64, second]);
+
+        let result = find_basic_blocks_pe(&ctx, &data, &None).expect("block detection");
+        let facts = result.facts.as_ref().expect("facts");
+        assert_eq!(facts.tainted, vec![(TEXT_VA_64, second)]);
+        let hidden = TEXT_VA_64 + block + 2;
+        for b in &result.blocks {
+            let end = b.va + b.displaced_len as u64;
+            assert!(
+                !(b.va < hidden && hidden < end),
+                "{hidden:#x}, which the second table names, lies in the window at {:#x}..{end:#x}",
+                b.va
+            );
+        }
+        // What the first table names is known all the same.
+        for off in cases {
+            assert!(
+                facts.entries.contains(&(TEXT_VA_64 + off)),
+                "case label at +{off} is not an entry point"
+            );
+        }
+        assert!(starts(&result).contains(&second));
+    }
+
+    /// The entries of the table lie in `.rdata`, and the jump is resolved through them.
+    /// The table of bytes that picks the entry lies in the text: it is data there all the
+    /// same, and where the jump goes does not count as known, as it did not before.
+    #[test]
+    fn an_index_table_in_the_text_is_never_patched_though_the_entries_lie_elsewhere() {
+        let rva = |va: u64| ((va - IMAGE_BASE_64) as u32).to_le_bytes();
+        let mut code = vec![0x89, 0xD0, 0x83, 0xE0, 0x0F]; // mov eax, edx; and eax, 15
+        code.extend_from_slice(&lea_rip(
+            [0x4C, 0x8D, 0x05], // lea r8, [rip + __ImageBase]
+            TEXT_VA_64 + code.len() as u64,
+            IMAGE_BASE_64,
+        ));
+        code.extend_from_slice(&[0x41, 0x0F, 0xB6, 0x84, 0x00]); // movzx eax, byte [r8+rax+index]
+        let index_disp = code.len();
+        code.extend_from_slice(&[0; 4]);
+        code.extend_from_slice(&[0x45, 0x8B, 0x8C, 0x80]); // mov r9d, [r8 + rax*4 + table]
+        code.extend_from_slice(&rva(RDATA_VA_64));
+        code.extend_from_slice(&[0x4D, 0x01, 0xC1, 0x41, 0xFF, 0xE1]); // add r9, r8; jmp r9
+        let mut cases = [0u64; 5];
+        for (n, bytes) in [
+            &[0x83u8, 0xC1, 0x03][..],             // add ecx, 3
+            &[0x8D, 0x0C, 0x89],                   // lea ecx, [rcx + rcx*4]
+            &[0x83, 0xF1, 0x33, 0x89, 0xC8, 0xC3], // xor ecx, 0x33; mov eax, ecx; ret
+            &[0x83, 0xE9, 0x05],                   // sub ecx, 5
+            &[0x8D, 0x04, 0x4A, 0xC3],             // lea eax, [rdx + rcx*2]; ret
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cases[n] = code.len() as u64;
+            code.extend_from_slice(bytes);
+        }
+        code.extend_from_slice(&[0xCC, 0xCC]);
+        let index = TEXT_VA_64 + code.len() as u64;
+        code.extend_from_slice(&[0, 1, 2, 3, 4, 4, 3, 2, 1, 0, 0, 2, 4, 1, 3, 2]);
+        code[index_disp..index_disp + 4].copy_from_slice(&rva(index));
+        let next_function = TEXT_VA_64 + code.len() as u64;
+        code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0xC3]);
+        let mut rdata = rva_entries(&cases);
+        rdata.extend_from_slice(&[0xFF; 8]);
+        let (ctx, data) = synthetic64(&code, &rdata, &[TEXT_VA_64, next_function]);
+
+        let result = find_basic_blocks_pe(&ctx, &data, &None).expect("block detection");
+        let facts = result.facts.as_ref().expect("facts");
+        for b in &result.blocks {
+            let end = b.va + b.displaced_len as u64;
+            assert!(
+                end <= index || b.va >= next_function,
+                "the window at {:#x}..{end:#x} overwrites the index table at \
+                 {index:#x}..{next_function:#x}",
+                b.va
+            );
+        }
+        assert!(
+            result
+                .skipped
+                .iter()
+                .any(|&(va, why)| va == index && matches!(why, SkipReason::DataInText)),
+            "{:?}",
+            result.skipped
+        );
+        for off in cases {
+            assert!(
+                facts.entries.contains(&(TEXT_VA_64 + off)),
+                "case at +{off:#x}"
+            );
+        }
+        assert_no_entry_inside_a_window(&result);
+        assert!(facts.is_tainted(TEXT_VA_64), "{:?}", facts.tainted);
+        assert!(starts(&result).contains(&next_function));
     }
 
     /// Where [`rva_switch_in_text`] puts its switch function. The offset is chosen so that

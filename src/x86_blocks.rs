@@ -79,6 +79,14 @@ pub trait ImageView {
     fn read(&self, va: u64, len: usize) -> Option<&[u8]> {
         self.slice_from(va)?.get(..len)
     }
+
+    /// The address that the entries of a jump table count from, where the format has
+    /// tables whose entries are offsets from one address for the whole file: a 64-bit PE
+    /// image, from where it is loaded. `None` where a table of offsets counts from its
+    /// own address and from nothing else.
+    fn base_of_offsets(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Result of the linear sweep.
@@ -769,6 +777,9 @@ pub struct JumpTables {
     pub targets: BTreeSet<u64>,
     /// Addresses of indirect `jmp` instructions for which no table was found.
     pub unresolved: Vec<u64>,
+    /// Addresses of the indirect `jmp` instructions whose table holds offsets from the
+    /// address that the image names ([`ImageView::base_of_offsets`]).
+    pub based: Vec<u64>,
     /// The tables that lie in the text itself, as `[start, end)` of the entries that were
     /// read. The sweep took those bytes for instructions; they must never be patched.
     pub in_text: Vec<(u64, u64)>,
@@ -787,6 +798,9 @@ enum Table {
     Relative(u64, usize),
     /// Absolute addresses of `size` bytes each (4 or 8).
     Absolute(u64, usize),
+    /// Offsets of four bytes each, without a sign, from the address `from`, in a table
+    /// at `table` ([`ImageView::base_of_offsets`]).
+    Based { from: u64, table: u64 },
 }
 
 impl Table {
@@ -794,6 +808,7 @@ impl Table {
     fn layout(self) -> (u64, u64) {
         match self {
             Table::Relative(base, size) | Table::Absolute(base, size) => (base, size as u64),
+            Table::Based { table, .. } => (table, 4),
         }
     }
 }
@@ -803,7 +818,9 @@ impl Table {
 /// The table of a jump is the one that the address it jumps to was made from. An indexed
 /// `jmp [mem]` names its table in its operand, or reads it through a register; `jmp reg`
 /// goes to an entry of a table (tables of addresses), or to the sum of an entry and the
-/// table's own address (tables of offsets, in position-independent code). The
+/// table's own address (tables of offsets, in position-independent code), or to the sum
+/// of an entry and the address that all such tables of the image count from
+/// ([`ImageView::base_of_offsets`]). The
 /// instructions are followed back from the jump to the one that read the entry, and from
 /// the register it read through to the `lea` that took the table's address ([`Flow`]).
 /// No other `lea` counts, however near: when every one of them did, a string that
@@ -828,7 +845,7 @@ pub fn resolve_jump_tables(
     other_code: &[(u64, u64)],
 ) -> JumpTables {
     let other_code = &Ranges::new(other_code.to_vec());
-    let flow = Flow::new(sweep, text, entered);
+    let flow = Flow::new(sweep, text, entered, image.base_of_offsets());
     let mut out = JumpTables::default();
     let mut jumps: Vec<(usize, Known)> = (0..sweep.instructions.len())
         .filter(|&idx| through_a_table(&sweep.instructions[idx]))
@@ -852,8 +869,17 @@ pub fn resolve_jump_tables(
         }
     }
     for (idx, known) in &jumps {
-        if !matches!(known, Known::Tables(_)) {
-            out.unresolved.push(sweep.instructions[*idx].ip());
+        let jump = sweep.instructions[*idx].ip();
+        match known {
+            Known::Tables(tables) => {
+                if tables
+                    .iter()
+                    .any(|table| matches!(table, Table::Based { .. }))
+                {
+                    out.based.push(jump);
+                }
+            }
+            _ => out.unresolved.push(jump),
         }
     }
     out.in_text.sort_unstable();
@@ -956,6 +982,9 @@ struct Flow<'a> {
     /// addresses that the code takes. What a register holds on arriving there is not
     /// known.
     entered: &'a BTreeSet<u64>,
+    /// The address that the tables of offsets of the image count from, if its format has
+    /// one for them all ([`ImageView::base_of_offsets`]).
+    offsets_from: Option<u64>,
     /// The jumps and calls of the sweep by where they go, as `(target, index of the
     /// instruction)` in order. Made when it is first asked for: most jumps have their
     /// table named in the instructions right before them, with no way in between.
@@ -1058,15 +1087,20 @@ fn sum(one: Option<Held>, other: Option<Held>) -> Option<Held> {
             size,
             signed,
         }),
-        // An entry that is read without an index is one of the table whose address it is
-        // added to, or the two would not go together.
+        // An entry that is read without an index is the first one of the table whose
+        // address it is added to. A word that is read anywhere else is none: nothing says
+        // that the program leaves it as the file has it.
         (Held::Address(base), Held::Fixed { at, size, signed })
-        | (Held::Fixed { at, size, signed }, Held::Address(base)) => Some(Held::Sum {
-            base,
-            table: at,
-            size,
-            signed,
-        }),
+        | (Held::Fixed { at, size, signed }, Held::Address(base))
+            if at == base =>
+        {
+            Some(Held::Sum {
+                base,
+                table: at,
+                size,
+                signed,
+            })
+        }
         _ => None,
     }
 }
@@ -1096,11 +1130,17 @@ fn kept_over_a_call(register: Register) -> bool {
 }
 
 impl<'a> Flow<'a> {
-    fn new(sweep: &'a Sweep, text: &'a TextRegion, entered: &'a BTreeSet<u64>) -> Self {
+    fn new(
+        sweep: &'a Sweep,
+        text: &'a TextRegion,
+        entered: &'a BTreeSet<u64>,
+        offsets_from: Option<u64>,
+    ) -> Self {
         Flow {
             sweep,
             text,
             entered,
+            offsets_from,
             sources: OnceCell::new(),
             through_tables: RefCell::new(BTreeSet::new()),
             bases: RefCell::new(HashMap::new()),
@@ -1149,6 +1189,19 @@ impl<'a> Flow<'a> {
                         signed,
                     }) if base == table && (signed || size == whole) => {
                         Some(Table::Relative(table, size))
+                    }
+                    // An offset from where the image is loaded is four bytes that are
+                    // read with or without their sign: an image is smaller than what
+                    // the sign makes a difference for. A table of them in the text is
+                    // left to the format: the sweep took its words for instructions,
+                    // and an entry that looks like none would end it too early.
+                    Some(Held::Sum {
+                        base,
+                        table,
+                        size: 4,
+                        ..
+                    }) if self.offsets_from == Some(base) && !self.text.contains(table) => {
+                        Some(Table::Based { from: base, table })
                     }
                     _ => None,
                 }
@@ -1883,6 +1936,13 @@ fn read_table(
                 };
                 u32::from_le_bytes(raw.try_into().expect("4 bytes")) as u64
             }
+            Table::Based { from, table } => {
+                let Some(raw) = image.read(table.wrapping_add(4 * n as u64), 4) else {
+                    break;
+                };
+                let offset = u32::from_le_bytes(raw.try_into().expect("4 bytes"));
+                from.wrapping_add(u64::from(offset))
+            }
             Table::Relative(..) | Table::Absolute(..) => break,
         };
         if text.contains(target) && sweep.is_none_or(|sweep| sweep.is_instruction_start(target)) {
@@ -2524,7 +2584,7 @@ pub fn reached_from(
     // takes, whether what takes it is reached or not: it may be what it looks like.
     let mut ways_in: BTreeSet<u64> = seeds.union(&other.names).copied().collect();
     ways_in.extend(code_pointer_targets(insns, text, scan.absolute_addresses));
-    let flow = Flow::new(sweep, text, &ways_in);
+    let flow = Flow::new(sweep, text, &ways_in, scan.image.base_of_offsets());
     flow.note_tables(Some((scan.image, other_code)));
     let mut reached = vec![false; insns.len()];
     let mut tables = JumpTables::default();
@@ -3027,6 +3087,23 @@ mod tests {
         fn slice_from(&self, va: u64) -> Option<&[u8]> {
             let off = va.checked_sub(self.base)? as usize;
             self.bytes.get(off..)
+        }
+    }
+
+    /// An image that says what its tables of offsets count from
+    /// ([`ImageView::base_of_offsets`]).
+    struct BasedImage {
+        image: FlatImage,
+        from: u64,
+    }
+
+    impl ImageView for BasedImage {
+        fn slice_from(&self, va: u64) -> Option<&[u8]> {
+            self.image.slice_from(va)
+        }
+
+        fn base_of_offsets(&self) -> Option<u64> {
+            Some(self.from)
         }
     }
 
@@ -3679,6 +3756,156 @@ mod tests {
         let entered: BTreeSet<u64> = entered.iter().copied().collect();
         let swept = sweep(code, TEXT_VA, 64, &entered);
         resolve_jump_tables(&swept, &entered, &region(code), &image, &[])
+    }
+
+    /// The address that the tables of [`offsets_from_a_base`] count from. It lies in
+    /// front of the text, as the base of a PE image does.
+    const BASE: u64 = 0x400;
+
+    /// `lea rdx, [rip + BASE]` at the start of the text, `load`, `add rcx, rdx; jmp rcx`
+    /// and three places for the jump to go to. Returns the code, where the jump stands,
+    /// and the three places.
+    fn offsets_from_a_base(load: &[u8]) -> (Vec<u8>, u64, [u64; 3]) {
+        let mut code = vec![0x48, 0x8D, 0x15];
+        code.extend_from_slice(&((BASE as i64 - (TEXT_VA as i64 + 7)) as i32).to_le_bytes());
+        code.extend_from_slice(load);
+        code.extend_from_slice(&[0x48, 0x01, 0xD1]); // add rcx, rdx
+        let jump = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0xFF, 0xE1]); // jmp rcx
+        let first = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0x90, 0x90, 0xC3]);
+        (code, jump, [first, first + 1, first + 2])
+    }
+
+    /// `mov ecx, [rdx + rax*4 + at - BASE]`: an entry of the table at `at`, read through
+    /// the register that holds [`BASE`].
+    fn load_through_the_base(at: u64) -> Vec<u8> {
+        let mut load = vec![0x8B, 0x8C, 0x82];
+        load.extend_from_slice(&((at - BASE) as u32).to_le_bytes());
+        load
+    }
+
+    /// The offsets of `places` from [`BASE`], and behind them a word that is none.
+    fn offsets_of(places: &[u64]) -> Vec<u8> {
+        places
+            .iter()
+            .map(|place| (place - BASE) as u32)
+            .chain([0])
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    /// What the resolver makes of `code` with `image`, the text entered nowhere.
+    fn resolved_in(code: &[u8], image: &dyn ImageView) -> JumpTables {
+        let swept = sweep(code, TEXT_VA, 64, &BTreeSet::new());
+        resolve_jump_tables(&swept, &BTreeSet::new(), &region(code), image, &[])
+    }
+
+    /// A table of offsets from the address that the image says its tables count from (a
+    /// 64-bit PE image: from where it is loaded) is the table of a jump like any other,
+    /// if the register that the entry is added to holds that address.
+    #[test]
+    fn a_table_of_offsets_from_the_base_of_the_image_is_read() {
+        let (code, jump, cases) = offsets_from_a_base(&load_through_the_base(TABLE));
+        let image = |from: u64| BasedImage {
+            image: FlatImage {
+                base: TABLE,
+                bytes: offsets_of(&cases),
+            },
+            from,
+        };
+        let jt = resolved_in(&code, &image(BASE));
+        assert!(jt.unresolved.is_empty(), "{:x?}", jt.unresolved);
+        assert_eq!(jt.based, vec![jump]);
+        assert_eq!(jt.targets, cases.into_iter().collect());
+
+        // An image that names no such address has no such table.
+        let jt = resolved_in(&code, &image(BASE).image);
+        assert_eq!(jt.unresolved, vec![jump]);
+        assert!(jt.based.is_empty() && jt.targets.is_empty());
+
+        // And an address that the image does not name is none to count from: no compiler
+        // makes such a table, so nothing says that this is one.
+        let jt = resolved_in(&code, &image(BASE + 8));
+        assert_eq!(jt.unresolved, vec![jump]);
+        assert!(jt.based.is_empty() && jt.targets.is_empty());
+    }
+
+    /// Such a table in the text is not for the walk to read. The sweep took its words for
+    /// instructions, and an entry that names what looks like none would end it too early:
+    /// the format knows what its compiler puts into the text, and keeps clear of it.
+    #[test]
+    fn a_table_of_offsets_from_the_base_that_lies_in_the_text_is_left_to_the_format() {
+        let (mut code, jump, cases) = offsets_from_a_base(&[0; 7]);
+        let table = TEXT_VA + code.len() as u64;
+        code[7..14].copy_from_slice(&load_through_the_base(table));
+        code.extend_from_slice(&offsets_of(&cases));
+        let image = BasedImage {
+            image: FlatImage {
+                base: TEXT_VA,
+                bytes: code.clone(),
+            },
+            from: BASE,
+        };
+        let jt = resolved_in(&code, &image);
+        assert_eq!(jt.unresolved, vec![jump]);
+        assert!(jt.based.is_empty() && jt.targets.is_empty() && jt.in_text.is_empty());
+    }
+
+    /// A word that is read without an index, anywhere but at the address it is added to,
+    /// is a variable for all that the file says. What the program jumps to through it
+    /// need not be what the file holds there.
+    #[test]
+    fn a_word_read_without_an_index_is_no_table_of_offsets_from_the_base() {
+        let mut load = vec![0x8B, 0x0D]; // mov ecx, [rip + TABLE]
+        load.extend_from_slice(&((TABLE as i64 - (TEXT_VA as i64 + 13)) as i32).to_le_bytes());
+        let (code, jump, cases) = offsets_from_a_base(&load);
+        let image = BasedImage {
+            image: FlatImage {
+                base: TABLE,
+                bytes: offsets_of(&cases),
+            },
+            from: BASE,
+        };
+        let jt = resolved_in(&code, &image);
+        assert_eq!(jt.unresolved, vec![jump]);
+        assert!(jt.based.is_empty() && jt.targets.is_empty());
+    }
+
+    /// Two tables, each read on its own way to one `add` and one jump: the jump is made
+    /// from either, and neither is its table. (Only the first is read in the instructions
+    /// that stand in front of the jump.)
+    #[test]
+    fn a_jump_that_two_tables_of_offsets_from_the_base_lead_to_has_no_table() {
+        let second = TABLE + 0x40;
+        let mut code = vec![0x48, 0x8D, 0x15]; // lea rdx, [rip + BASE]
+        code.extend_from_slice(&((BASE as i64 - (TEXT_VA as i64 + 7)) as i32).to_le_bytes());
+        code.extend_from_slice(&[0x85, 0xFF, 0x75, 0x12]); // test edi, edi; jne other
+        code.extend_from_slice(&load_through_the_base(TABLE));
+        let tail = code.len();
+        code.extend_from_slice(&[0x48, 0x01, 0xD1]); // tail: add rcx, rdx
+        let jump = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0xFF, 0xE1]); // jmp rcx
+        let first = TEXT_VA + code.len() as u64;
+        code.extend_from_slice(&[0x90, 0x90, 0xC3, 0x90, 0x90, 0xC3]);
+        assert_eq!(code.len(), 0x1D, "where `jne other` goes");
+        code.extend_from_slice(&load_through_the_base(second)); // other:
+        let back = tail as i64 - (code.len() as i64 + 2);
+        code.extend_from_slice(&[0xEB, back as i8 as u8]); // jmp tail
+
+        let mut data = offsets_of(&[first, first + 1, first + 2]);
+        data.resize((second - TABLE) as usize, 0);
+        data.extend_from_slice(&offsets_of(&[first + 3, first + 4, first + 5]));
+        let image = BasedImage {
+            image: FlatImage {
+                base: TABLE,
+                bytes: data,
+            },
+            from: BASE,
+        };
+        let jt = resolved_in(&code, &image);
+        assert_eq!(jt.unresolved, vec![jump]);
+        assert!(jt.based.is_empty() && jt.targets.is_empty());
     }
 
     /// The `lea` before this jump names a table, and the jump is made from another one:
@@ -5505,7 +5732,7 @@ mod tests {
             at.expect("an instruction")
         };
         let r = region(&code);
-        let flow = Flow::new(&swept, &r, &entered);
+        let flow = Flow::new(&swept, &r, &entered, None);
         let no_other_code = Ranges::new(Vec::new());
         let mut tables = JumpTables::default();
         let mut look = |jump: u64| {

@@ -402,3 +402,122 @@ fn pe64_jump_behind_a_place_whose_address_the_code_takes_has_no_table() {
         );
     }
 }
+
+/// Where the bytes `pattern` lie in the text of the file, as an address. They occur once.
+fn place_of(data: &[u8], ctx: &PeContext, pattern: &[u8], what: &str) -> u64 {
+    let hits: Vec<usize> = data
+        .windows(pattern.len())
+        .enumerate()
+        .filter(|(_, w)| *w == pattern)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(hits.len(), 1, "{what} should occur once: {hits:?}");
+    ctx.text.va + (hits[0] as u64 - ctx.text.offset)
+}
+
+/// A table of RVAs is the table of a jump when the jump is made from it on every way to
+/// it: the instructions are followed back from the jump, as for the tables of the other
+/// compilers. (Every load of an entry in the 64 instructions in front of a jump used to
+/// count, and one of them made the jump a jump of known targets.) The switch of the
+/// fixture that keeps its table in `.rdata` is resolved, and its function is patched like
+/// any other. The one that keeps its tables in the text behind the function has a jump of
+/// unknown targets, as before: what the sweep makes of a table in the text may hide the
+/// start of a case.
+#[test]
+fn pe64_rva_table_is_the_table_of_the_jump_that_is_made_from_it() {
+    if !common::mingw_available() {
+        eprintln!("SKIP: x86_64-w64-mingw32-gcc is not installed");
+        return;
+    }
+    let td = common::test_dir();
+    let (ctx, data, result) = find_blocks(&build(td.path(), "pe_rva_switch.c", 64));
+    let facts = result.facts.as_ref().expect("facts");
+    // `movl %edx, %eax; andl $7, %eax` and `... andl $15, %eax`, each with the `lea` of
+    // the image base behind it: the starts of the two functions.
+    let in_rdata = place_of(
+        &data,
+        &ctx,
+        &[0x89, 0xD0, 0x83, 0xE0, 0x07, 0x4C, 0x8D, 0x05],
+        "rva_switch",
+    );
+    let in_text = place_of(
+        &data,
+        &ctx,
+        &[0x89, 0xD0, 0x83, 0xE0, 0x0F, 0x4C, 0x8D, 0x05],
+        "rva_switch_text",
+    );
+    assert!(
+        !facts.is_tainted(in_rdata),
+        "rva_switch has a jump of unknown targets: {:x?}",
+        facts.tainted
+    );
+    assert!(
+        facts.is_tainted(in_text),
+        "rva_switch_text counts as resolved: {:x?}",
+        facts.tainted
+    );
+}
+
+/// Two loads of entries from two tables of RVAs that share the `add` and the `jmp`: the
+/// compiler has merged the ends of two switches. Only one of the loads stands in front of
+/// the jump, and the jump is made from either. It has no table, and the place that the
+/// second table names, two bytes into a block that the first names, lies in no patch.
+#[test]
+fn pe64_jump_that_is_made_from_two_rva_tables_has_no_table() {
+    if !common::mingw_available() {
+        eprintln!("SKIP: x86_64-w64-mingw32-gcc is not installed");
+        return;
+    }
+    let td = common::test_dir();
+    let input = build(td.path(), "pe_rva_shared_dispatch.c", 64);
+    let (ctx, data, result) = find_blocks(&input);
+    // `xor %edx, %edx; add $99, %eax; ret`: the block of two bytes and the place behind it.
+    let hidden = place_of(
+        &data,
+        &ctx,
+        &[0x31, 0xD2, 0x83, 0xC0, 0x63, 0xC3],
+        "the block",
+    ) + 2;
+    if let Some(b) = result
+        .blocks
+        .iter()
+        .find(|b| b.va < hidden && hidden < b.va + b.displaced_len as u64)
+    {
+        panic!(
+            "{hidden:#x}, which the second table names, lies inside the patch window at \
+             {:#x}..{:#x}",
+            b.va,
+            b.va + b.displaced_len as u64
+        );
+    }
+    let facts = result.facts.as_ref().expect("facts");
+    assert!(
+        facts.is_tainted(hidden),
+        "the jump counts as one with a table: {:x?}",
+        facts.tainted
+    );
+
+    if !common::require_wine_pe(false) {
+        return;
+    }
+    let output = td.path().join("shared_cov.exe");
+    let rewritten = common::rewrite_coverage(&input, &output);
+    assert!(rewritten.blocks_instrumented > 0);
+    let want = common::run_wine_capture(&input, &[]);
+    let got = common::run_wine_capture(&output, &[]);
+    assert!(
+        String::from_utf8_lossy(&want.stdout)
+            .trim_end()
+            .ends_with("10 99 30 99")
+            && want.code == Some(0),
+        "the original: {}",
+        want.describe()
+    );
+    assert_eq!(
+        (want.code, &want.stdout),
+        (got.code, &got.stdout),
+        "\n--- original: {}\n--- rewritten: {}",
+        want.describe(),
+        got.describe()
+    );
+}
