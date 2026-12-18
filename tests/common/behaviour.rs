@@ -50,12 +50,12 @@ pub fn without_names(linked: &Path) -> PathBuf {
     stripped
 }
 
-/// Asserts that the ELF program `file` names its functions: that its symbols and its
-/// unwind tables cover enough of `.text` for what lies between them to be left alone. (A
-/// file that names few functions is analysed by another rule, where only what is reached
+/// True if the ELF program `file` names its functions: if its symbols and its unwind
+/// tables cover enough of `.text` for what lies between them to be left alone. (A file
+/// that names few functions is analysed by another rule, where only what is reached
 /// counts as code.)
 #[cfg(target_os = "linux")]
-pub fn assert_names_its_functions(file: &Path, what: &str) {
+fn names_its_functions(file: &Path) -> bool {
     let image = std::fs::read(file).expect("read the program");
     let elf = goblin::elf::Elf::parse(&image).expect("an ELF file");
     let text = elf
@@ -65,9 +65,25 @@ pub fn assert_names_its_functions(file: &Path, what: &str) {
         .expect("a .text section");
     let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
     let named = truant::elf_targets::named_function_ranges(&image, start, end);
+    truant::elf_targets::between_functions(named, start, end).is_some()
+}
+
+/// Asserts that the ELF program `file` names its functions ([`names_its_functions`]).
+#[cfg(target_os = "linux")]
+pub fn assert_names_its_functions(file: &Path, what: &str) {
     assert!(
-        truant::elf_targets::between_functions(named, start, end).is_some(),
+        names_its_functions(file),
         "{what}: the file names too little"
+    );
+}
+
+/// Asserts that the ELF program `file` names too little of its text to be analysed by
+/// the rule for a file that names its functions ([`names_its_functions`]).
+#[cfg(target_os = "linux")]
+pub fn assert_names_too_little(file: &Path, what: &str) {
+    assert!(
+        !names_its_functions(file),
+        "{what}: the file names its functions"
     );
 }
 

@@ -324,3 +324,81 @@ fn pe32_switch_with_an_absolute_jump_table_survives_the_rewrite() {
 fn pe64_switches_with_rva_jump_tables_survive_the_rewrite() {
     behaves_like_the_original("pe_rva_switch.c", 64);
 }
+
+/// A place whose address the code takes is come to with values that are not known: what
+/// goes on there (a routine that jumps to the address it is handed, a return to an address
+/// that was pushed) may come with the address of another table in the register that the
+/// jump behind the place goes through. Such a jump is not resolved by the table that the
+/// instructions in front of it name (`indirect_targets_e2e` has the same for ELF).
+///
+/// The second table of the fixture names a place two bytes into a block that the first
+/// table names: no patch lies over it, and the program runs.
+#[test]
+fn pe64_jump_behind_a_place_whose_address_the_code_takes_has_no_table() {
+    if !common::mingw_available() {
+        eprintln!("SKIP: x86_64-w64-mingw32-gcc is not installed");
+        return;
+    }
+    let src = std::fs::read_to_string(common::fixture("pe_dispatch_entered_by_an_address.c"))
+        .expect("fixture");
+    for by in [&[][..], &["-DBY_RETURN"][..]] {
+        let td = common::test_dir();
+        let flags = [&["-O1", "-s"], by].concat();
+        let input = common::compile_pe_with(td.path(), "taken64", &src, 64, &flags)
+            .expect("MinGW compile failed");
+        let (ctx, data, result) = find_blocks(&input);
+        // `xor %edx, %edx; add $99, %eax; ret`: the block of two bytes, and the place
+        // behind it that the second table names.
+        let pattern = [0x31u8, 0xD2, 0x83, 0xC0, 0x63, 0xC3];
+        let hits: Vec<usize> = data
+            .windows(pattern.len())
+            .enumerate()
+            .filter(|(_, w)| *w == pattern)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(hits.len(), 1, "{by:?}: the block should occur once");
+        let hidden = ctx.text.va + (hits[0] as u64 - ctx.text.offset) + 2;
+        if let Some(b) = result
+            .blocks
+            .iter()
+            .find(|b| b.va < hidden && hidden < b.va + b.displaced_len as u64)
+        {
+            panic!(
+                "{by:?}: {hidden:#x}, which the second table names, lies inside the patch \
+                 window at {:#x}..{:#x}",
+                b.va,
+                b.va + b.displaced_len as u64
+            );
+        }
+        let facts = result.facts.as_ref().expect("facts");
+        assert!(
+            facts.is_tainted(hidden),
+            "{by:?}: the jump counts as one with a table: {:x?}",
+            facts.tainted
+        );
+
+        if !common::require_wine_pe(false) {
+            continue;
+        }
+        let output = td.path().join("taken_cov.exe");
+        let rewritten = common::rewrite_coverage(&input, &output);
+        assert!(rewritten.blocks_instrumented > 0, "{by:?}");
+        let want = common::run_wine_capture(&input, &[]);
+        let got = common::run_wine_capture(&output, &[]);
+        assert!(
+            String::from_utf8_lossy(&want.stdout)
+                .trim_end()
+                .ends_with("10 99 30 99")
+                && want.code == Some(0),
+            "{by:?}, the original: {}",
+            want.describe()
+        );
+        assert_eq!(
+            (want.code, &want.stdout),
+            (got.code, &got.stdout),
+            "{by:?}\n--- original: {}\n--- rewritten: {}",
+            want.describe(),
+            got.describe()
+        );
+    }
+}

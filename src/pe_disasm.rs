@@ -400,18 +400,19 @@ pub fn find_basic_blocks_pe(
 
     // Code can take absolute addresses as immediates: the image is not position independent
     // once its relocations are gone, and PE32 code never was.
+    let taken = x86_blocks::code_pointer_targets(&swept.instructions, &region, true);
     let mut entries = swept.entries.clone();
-    entries.extend(x86_blocks::code_pointer_targets(
-        &swept.instructions,
-        &region,
-        true,
-    ));
+    entries.extend(taken.iter().copied());
 
     // Jump tables. What the shared resolver cannot read may be a table of RVAs (64-bit
     // only: 32-bit code uses absolute tables). A jump that is still unresolved after that
-    // taints its function: only single-instruction patches are safe there.
+    // taints its function: only single-instruction patches are safe there. (A place whose
+    // address the code takes is come to with values that are not known, like one that the
+    // file says is entered: the walk back from a jump to the table it is made from ends
+    // there.)
     let image = PeImage { ctx, data };
-    let mut tables = x86_blocks::resolve_jump_tables(&swept, &hints.seeds, &region, &image, &[]);
+    let entered: BTreeSet<u64> = hints.seeds.union(&taken).copied().collect();
+    let mut tables = x86_blocks::resolve_jump_tables(&swept, &entered, &region, &image, &[]);
     let rva_tables = if ctx.is_64bit {
         resolve_rva_tables(ctx, &swept, &region, &image, &tables.unresolved)
     } else {

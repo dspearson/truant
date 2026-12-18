@@ -715,19 +715,7 @@ fn a_constant_that_reads_as_a_call_makes_no_function_of_a_part() {
             if names_its_functions {
                 assert_names_its_functions(&original, &what);
             } else {
-                let image = std::fs::read(&original).unwrap();
-                let elf = goblin::elf::Elf::parse(&image).unwrap();
-                let text = elf
-                    .section_headers
-                    .iter()
-                    .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".text"))
-                    .expect("a .text section");
-                let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
-                let named = truant::elf_targets::named_function_ranges(&image, start, end);
-                assert!(
-                    truant::elf_targets::between_functions(named, start, end).is_none(),
-                    "{what}: the file names its functions"
-                );
+                assert_names_too_little(&original, &what);
             }
             let want = run_capture(&original, &[]);
             assert!(
@@ -760,6 +748,63 @@ fn a_constant_that_reads_as_a_call_makes_no_function_of_a_part() {
             let at = (va - segment.p_vaddr + segment.p_offset) as usize;
             assert_eq!(before[at], 0x31, "{what}: quiet begins with xor");
             assert_eq!(after[at], 0xE9, "{what}: quiet has no patch at its start");
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+const TAKEN_SRC: &str = include_str!("fixtures/dispatch_entered_by_an_address.c");
+
+/// A place whose address the code takes is come to with values that are not known. What
+/// goes on there (a routine that jumps to the address it is handed, a return to an
+/// address that was pushed) may come with the address of another table in the register
+/// that the jump behind the place goes through. Such a jump is not resolved by the table
+/// that the instructions in front of it name. So it is in a file that names its functions
+/// and in one that names too little of its text, and where a file at a fixed address
+/// takes the address as a number.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_jump_behind_a_place_whose_address_the_code_takes_is_not_resolved_by_what_is_in_front() {
+    if !require_tools(&["gcc", "strip"]) {
+        return;
+    }
+    let no_tables: &[&str] = &["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"];
+    // How the place is gone on at, and how its address is taken.
+    let ways: [(&[&str], &[&str]); 4] = [
+        (&[], &["-no-pie", "-pie"]),
+        (&["-DBY_RETURN"], &["-no-pie", "-pie"]),
+        (&["-DABSOLUTE"], &["-no-pie"]),
+        (&["-DABSOLUTE", "-DBY_RETURN"], &["-no-pie"]),
+    ];
+    for (way, pies) in ways {
+        for (tables, names_its_functions) in [(&[][..], true), (no_tables, false)] {
+            for pie in pies {
+                let what = format!("{way:?} {pie}, names its functions: {names_its_functions}");
+                let dir = test_dir();
+                let flags = [&["-O1", pie], way, tables].concat();
+                let linked = compile_bin_flags(dir.path(), "taken", TAKEN_SRC, &flags);
+                // (Without its symbols, the file that has no unwind tables for most of
+                // its code names too little of it.)
+                let original = if names_its_functions {
+                    assert_names_its_functions(&linked, &what);
+                    linked
+                } else {
+                    let stripped = without_names(&linked);
+                    assert_names_too_little(&stripped, &what);
+                    stripped
+                };
+                let want = run_capture(&original, &[]);
+                assert!(
+                    String::from_utf8_lossy(&want.stdout).ends_with("10 99 30 99\n")
+                        && want.code == Some(0),
+                    "{what}, the original: {}",
+                    want.describe()
+                );
+                let rewritten = dir.path().join("taken.cov");
+                let result = rewrite_coverage(&original, &rewritten);
+                assert!(result.blocks_instrumented > 0, "{what}");
+                assert_same_behaviour(&original, &rewritten, &[]);
+            }
         }
     }
 }

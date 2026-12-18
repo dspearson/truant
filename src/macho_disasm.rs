@@ -300,13 +300,14 @@ pub fn find_basic_blocks_macho(
         .get(24..28)
         .map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
     let absolute_addresses = !ctx.is_dylib && flags & MH_PIE == 0;
+    let taken = x86_blocks::code_pointer_targets(&swept.instructions, &region, absolute_addresses);
     let mut entries = swept.entries.clone();
-    entries.extend(x86_blocks::code_pointer_targets(
-        &swept.instructions,
-        &region,
-        absolute_addresses,
-    ));
-    let tables = x86_blocks::resolve_jump_tables(&swept, &hints.seeds, &region, &image, &[]);
+    entries.extend(taken.iter().copied());
+    // (A place whose address the code takes is come to with values that are not known,
+    // like one that the file says is entered: the walk back from a jump to the table it
+    // is made from ends there.)
+    let entered: BTreeSet<u64> = hints.seeds.union(&taken).copied().collect();
+    let tables = x86_blocks::resolve_jump_tables(&swept, &entered, &region, &image, &[]);
     entries.extend(tables.targets.iter().copied());
     let tainted = x86_blocks::tainted_ranges(
         &tables.unresolved,

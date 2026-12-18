@@ -539,19 +539,7 @@ fn a_jump_behind_a_place_that_another_section_enters_is_not_resolved_by_the_text
                 linked
             } else {
                 let stripped = without_names(&linked);
-                let image = std::fs::read(&stripped).unwrap();
-                let elf = goblin::elf::Elf::parse(&image).unwrap();
-                let text = elf
-                    .section_headers
-                    .iter()
-                    .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".text"))
-                    .expect("a .text section");
-                let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
-                let named = truant::elf_targets::named_function_ranges(&image, start, end);
-                assert!(
-                    truant::elf_targets::between_functions(named, start, end).is_none(),
-                    "{what}: the file names its functions"
-                );
+                assert_names_too_little(&stripped, &what);
                 stripped
             };
             let want = run_capture(&original, &[]);

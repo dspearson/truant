@@ -196,6 +196,114 @@ fn an_address_taken_with_lea_is_an_entry_point() {
     assert!(block_vas(&result).contains(&(t + 0x12)));
 }
 
+/// A place whose address the code takes is come to with values that are not known: what
+/// goes on there may have put the address of another table into the register that the
+/// jump behind the place goes through (`indirect_targets_e2e` tells the story and runs
+/// such a program). The jump is not resolved by the table that stands in front of it, and
+/// its function is patched an instruction at a time.
+#[test]
+fn a_jump_behind_a_place_whose_address_the_code_takes_has_no_table() {
+    // _route:    lea table_a(%rip), %rdx ; xor %eax, %eax ; test %rsi, %rsi ; jne other
+    // dispatch:  movslq (%rdx,%rdi,4), %rcx ; add %rdx, %rcx ; jmp *%rcx
+    // a0:        mov $10, %eax ; ret
+    // a1:        xor %edx, %edx
+    // hidden:    add $99, %eax ; ret               (the second table names this)
+    // b0:        mov $30, %eax ; ret
+    // other:     lea table_b(%rip), %rdx
+    //            lea dispatch(%rip), %r8           (or seven bytes that take nothing)
+    //            push %r8 ; ret
+    const DISPATCH: u64 = 14;
+    const A0: u64 = 23;
+    const A1: u64 = 29;
+    const HIDDEN: u64 = 31;
+    const B0: u64 = 35;
+    const OTHER: u64 = 41;
+    const END: u64 = 58;
+    // The function at `t` with its tables at `tables` and sixteen bytes behind that.
+    let function = |t: u64, tables: u64, takes: bool| {
+        let rel = |to: u64, next: u64| ((to as i64 - (t + next) as i64) as i32).to_le_bytes();
+        let take = if takes {
+            code(&[&[0x4C, 0x8D, 0x05], &rel(t + DISPATCH, 55)])
+        } else {
+            vec![0x0F, 0x1F, 0x80, 0, 0, 0, 0]
+        };
+        let text = code(&[
+            &[0x48, 0x8D, 0x15],
+            &rel(tables, 7),
+            &XOR_EAX,
+            &[0x48, 0x85, 0xF6],
+            &[0x75, (OTHER - DISPATCH) as u8],
+            &[0x48, 0x63, 0x0C, 0xBA],
+            &[0x48, 0x01, 0xD1],
+            &[0xFF, 0xE1],
+            &[0xB8, 10, 0, 0, 0, RET],
+            &XOR_EDX,
+            &[0x83, 0xC0, 99, RET],
+            &[0xB8, 30, 0, 0, 0, RET],
+            &[0x48, 0x8D, 0x15],
+            &rel(tables + 16, 48),
+            &take,
+            &[0x41, 0x50, RET],
+        ]);
+        assert_eq!(text.len() as u64, END);
+        text
+    };
+    // Two tables of offsets from themselves, with a word between that ends the first.
+    let tables_at = |t: u64, tables: u64| {
+        let entry = |to: u64, table: u64| ((t + to) as i64 - table as i64) as i32;
+        let (a, b) = (tables, tables + 16);
+        [
+            entry(A0, a),
+            entry(A1, a),
+            0,
+            0,
+            entry(B0, b),
+            entry(HIDDEN, b),
+            0,
+            0,
+        ]
+        .iter()
+        .flat_map(|e| e.to_le_bytes())
+        .collect::<Vec<u8>>()
+    };
+    let build = |text: &[u8], content: Vec<u8>| {
+        let mut b = exe(text).with_data();
+        let t = b.text_va();
+        b.function_starts = Some(vec![t]);
+        b.data_sections = vec![DataSection {
+            name: "__const".into(),
+            segname: "__DATA".into(),
+            flags: 0,
+            content,
+        }];
+        (t, b.symbol("_route", t).build())
+    };
+    // (Where the text and the data lie is known from a first build.)
+    let (t, first) = build(&vec![0x90; END as usize], vec![0; 32]);
+    let tables = first.base + first.data_off as u64;
+    let over_hidden = |result: &DisassemblyResult| {
+        result
+            .blocks
+            .iter()
+            .any(|b| b.va < t + HIDDEN && t + HIDDEN < b.va + b.displaced_len as u64)
+    };
+
+    let (_, built) = build(&function(t, tables, true), tables_at(t, tables));
+    let (_, result) = analyse(&built);
+    let facts = result.facts.as_ref().expect("facts");
+    assert!(facts.is_tainted(t + A1), "{:x?}", facts.tainted);
+    assert!(!over_hidden(&result), "{:x?}", block_vas(&result));
+
+    // Where nothing takes the address, the table in front of the jump is the one that
+    // the jump is made from: its cases are known, and the function is like any other.
+    let (_, built) = build(&function(t, tables, false), tables_at(t, tables));
+    let (_, result) = analyse(&built);
+    let facts = result.facts.as_ref().expect("facts");
+    assert!(facts.tainted.is_empty(), "{:x?}", facts.tainted);
+    assert!(facts.entries.contains(&(t + A0)) && facts.entries.contains(&(t + A1)));
+    assert!(block_vas(&result).contains(&(t + A1)));
+}
+
 #[test]
 fn absolute_addresses_in_the_code_count_only_when_the_image_is_not_position_independent() {
     // `movabs rax, imm64` whose immediate is the address of the second instruction of the

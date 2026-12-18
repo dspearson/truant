@@ -813,10 +813,13 @@ impl Table {
 /// A jump through a plain pointer (`jmp [rip+x]`, `jmp [reg+disp]`) is a tail call, not a
 /// switch, and is ignored.
 ///
-/// `entered` is where the text is entered from elsewhere: where the file says so (the
-/// seeds of the sweep), and what code in another section branches to, calls or names. `other_code` is where the file has code besides the text, as
-/// `[start, end)`. A function that was split (by BOLT, say) has the entries for its cold
-/// parts there, in between those for the text: such an entry does not end the table.
+/// `entered` is where the text is entered other than by a jump or a call of its own that
+/// names the place: where the file says so (the seeds of the sweep), what the code
+/// itself takes the address of ([`code_pointer_targets`]), and what code in another
+/// section branches to, calls or names. `other_code` is where the file has code besides
+/// the text, as `[start, end)`. A function that was split (by BOLT, say) has the entries
+/// for its cold parts there, in between those for the text: such an entry does not end
+/// the table.
 pub fn resolve_jump_tables(
     sweep: &Sweep,
     entered: &BTreeSet<u64>,
@@ -948,8 +951,9 @@ fn read_tables(
 struct Flow<'a> {
     sweep: &'a Sweep,
     text: &'a TextRegion,
-    /// Where the file says the text is entered from elsewhere: functions, landing pads,
-    /// addresses that its data holds. What a register holds on arriving there is not
+    /// Where the text is entered other than by a jump or a call of its own that names
+    /// the place: functions, landing pads, addresses that the data of the file holds,
+    /// addresses that the code takes. What a register holds on arriving there is not
     /// known.
     entered: &'a BTreeSet<u64>,
     /// The jumps and calls of the sweep by where they go, as `(target, index of the
@@ -1310,12 +1314,13 @@ impl<'a> Flow<'a> {
     /// The ways into an instruction are the instruction before it, if that one runs on,
     /// the jumps that go to it, and the jumps through a table that is already read and
     /// names it ([`Flow::goes_through`]). A place that the file says is entered from
-    /// elsewhere (a function, a landing pad, an address that its data holds), one that
-    /// is called, and an `endbr` are come to with values that are not known, and so is
-    /// the instruction after a call for the registers a callee may change. A way that
-    /// ends with nothing before it and no jump to it is not followed: such a place is
-    /// come to through a table (the cases of the very jump that is asked about are), and
-    /// what goes through a table inside a function has the registers of that function.
+    /// elsewhere (a function, a landing pad, an address that its data holds), one whose
+    /// address the code takes, one that is called, and an `endbr` are come to with
+    /// values that are not known, and so is the instruction after a call for the
+    /// registers a callee may change. A way that ends with nothing before it and no
+    /// jump to it is not followed: such a place is come to through a table (the cases of
+    /// the very jump that is asked about are), and what goes through a table inside a
+    /// function has the registers of that function.
     ///
     /// Two `lea` of the same address are one definition: a compiler takes the address
     /// again where the register was used for something else in between.
@@ -2389,8 +2394,10 @@ pub fn reached_from(
 
     // A place that the code of another section enters or names is come to with values
     // that are not known, like one that the file says is entered: the walk back from a
-    // jump through a table ends there.
-    let ways_in: BTreeSet<u64> = seeds.union(&other.names).copied().collect();
+    // jump through a table ends there. So is a place whose address the text itself
+    // takes, whether what takes it is reached or not: it may be what it looks like.
+    let mut ways_in: BTreeSet<u64> = seeds.union(&other.names).copied().collect();
+    ways_in.extend(code_pointer_targets(insns, text, scan.absolute_addresses));
     let flow = Flow::new(sweep, text, &ways_in);
     flow.note_tables(Some((scan.image, other_code)));
     let mut reached = vec![false; insns.len()];
@@ -5096,6 +5103,65 @@ mod tests {
         assert!(reached.tables.targets.is_empty());
         assert!(reached.tables.cases.is_empty());
         assert!(reached.kept_clear.contains(&(TEXT_VA + case(1))));
+    }
+
+    #[test]
+    fn a_place_whose_address_the_code_takes_ends_the_walk_back_from_a_jump() {
+        // The switch of `pic_switch` with two cases, and behind them an instruction that
+        // takes the address of the place where the entry is read. What goes on there by
+        // that address may have put the address of another table into the register.
+        let table_va = 0x2000u64;
+        let case = |n: u64| 16 + 8 * n;
+        let mut table = Vec::new();
+        for target in [TEXT_VA + case(0), TEXT_VA + case(1)] {
+            table.extend_from_slice(&((target as i64 - table_va as i64) as i32).to_le_bytes());
+        }
+        let image = FlatImage {
+            base: table_va,
+            bytes: table,
+        };
+        let (read, jump, behind) = (TEXT_VA + 7, TEXT_VA + 14, TEXT_VA + case(2));
+        let with = |taking: &[u8]| {
+            let mut code = pic_switch(table_va, 2);
+            code.extend_from_slice(taking);
+            code.push(0xC3);
+            code
+        };
+        // lea rcx, [rip + read]; mov ecx, read; and seven bytes that take nothing.
+        let rel = (read as i64 - (behind as i64 + 7)) as i32;
+        let lea = [&[0x48, 0x8D, 0x0D][..], &rel.to_le_bytes()].concat();
+        let number = [&[0xB9][..], &(read as u32).to_le_bytes()].concat();
+        let nothing = [0x0F, 0x1F, 0x80, 0, 0, 0, 0];
+
+        // What takes the address, whether the code of the file takes absolute addresses,
+        // whether that instruction is reached, and whether the jump has a table.
+        let rows: [(&[u8], bool, bool, bool); 6] = [
+            (&lea, false, true, false),
+            // It may be what it looks like where nothing that is known leads to it.
+            (&lea, false, false, false),
+            (&number, true, true, false),
+            (&number, true, false, false),
+            // A number is no address in a file that is position independent.
+            (&number, false, true, true),
+            (&nothing, false, true, true),
+        ];
+        for (taking, absolute, reached_too, has_a_table) in rows {
+            let what = format!("{taking:x?}, absolute: {absolute}, reached: {reached_too}");
+            let code = with(taking);
+            let known: &[u64] = if reached_too {
+                &[TEXT_VA, behind]
+            } else {
+                &[TEXT_VA]
+            };
+            let (_, reached) = emit_reached_as(&code, known, &[], &image, absolute);
+            if has_a_table {
+                assert_eq!(reached.tables.unresolved, NONE, "{what}");
+                assert_eq!(reached.tables.targets.len(), 2, "{what}");
+            } else {
+                assert_eq!(reached.tables.unresolved, [jump], "{what}");
+                assert!(reached.tables.targets.is_empty(), "{what}");
+            }
+        }
     }
 
     /// `lea rax, [rip+..]` at offset `at` of the text, which takes the address of offset

@@ -353,15 +353,15 @@ pub fn find_basic_blocks(
         ),
         None => {
             let mut entries = swept.entries.clone();
-            entries.extend(x86_blocks::code_pointer_targets(
-                &swept.instructions,
-                &region,
-                absolute_addresses,
-            ));
-            // (A place that code in another section enters or names is come to with
-            // values that are not known, like one that the file says is entered.)
-            let entered: BTreeSet<u64> =
+            let taken =
+                x86_blocks::code_pointer_targets(&swept.instructions, &region, absolute_addresses);
+            // (A place that code in another section enters or names, and one whose
+            // address the text itself takes, is come to with values that are not known,
+            // like one that the file says is entered.)
+            let mut entered: BTreeSet<u64> =
                 hints.seeds.union(&from_other_code.names).copied().collect();
+            entered.extend(taken.iter().copied());
+            entries.extend(taken);
             of_the_whole_sweep = x86_blocks::resolve_jump_tables(
                 &swept,
                 &entered,
