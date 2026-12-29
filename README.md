@@ -1287,6 +1287,16 @@ What is known not to work, or has not been run where it would have to run:
   which could only be read, can be run like the code behind them.
 - **Rewriting twice** is refused, but only the output of this version is recognised: do not feed
   the output of an older truant to a newer one.
+- **Code that checks itself.** The sum of a Go program's FIPS 140 self-check is made again when
+  the program is rewritten (see [Go programs](#go-programs)). The rewrite knows no other check
+  of that kind: a cryptographic module that compares its own code, or its own file, with a sum
+  that was made when it was built does not pass that check once it is rewritten, at its start or
+  when it is asked for its approved mode. Such modules are the FIPS modules of BoringSSL and
+  AWS-LC (a sum over the code of the module, kept in the library), of libgcrypt (a sum of the
+  library file), of NSS (the `.chk` files next to its libraries) and the FIPS provider of
+  OpenSSL (the sum that `openssl fipsinstall` writes into its configuration). None of them was
+  rewritten and run here. Where the sum stands outside the file, the tool that made it can make
+  it again for the rewritten file; where it stands in the file, nothing here does.
 
 ### ELF binary types tested
 
