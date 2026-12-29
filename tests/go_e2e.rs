@@ -795,3 +795,159 @@ int main(int argc, char **argv) { (void)argv; printf("%d\n", record.sum[argc]); 
         check(&file, &format!("{bits} bits, {itself}"), spoken_of);
     }
 }
+
+/// A routine written in assembly that keeps its pointer in the frame pointer register of
+/// x86 code, and what a nil pointer there does.
+#[cfg(target_arch = "x86_64")]
+mod frame_pointer_register {
+    use super::*;
+
+    const SRC: &str = include_str!("fixtures/go_base_pointer.go");
+    const LOAD_AMD64: &str = include_str!("fixtures/go_base_pointer_amd64.s");
+    const LOAD_386: &str = include_str!("fixtures/go_base_pointer_386.s");
+
+    /// What the program prints.
+    const SAYS: &str =
+        "42\nrecovered: runtime error: invalid memory address or nil pointer dereference\n";
+
+    /// The load of the routine for x86-64 and what follows it: `ADDQ (BP), AX`, `DECQ CX`,
+    /// `JNZ again`.
+    const LOAD_THROUGH_BP: [u8; 9] = [0x48, 0x03, 0x45, 0x00, 0x48, 0xFF, 0xC9, 0x75, 0xF7];
+
+    /// [`compile_go`] for a program of several files, which the Go toolchain builds as a
+    /// package in a directory of its own: `files` are their names and what stands in them.
+    fn compile_go_package(
+        dir: &Path,
+        name: &str,
+        files: &[(&str, &str)],
+        target: Option<(&str, &str)>,
+    ) -> std::path::PathBuf {
+        let package = dir.join(format!("{name}.package"));
+        std::fs::create_dir(&package).unwrap();
+        let module = format!("module {name}\n\ngo 1.18\n");
+        std::fs::write(package.join("go.mod"), module).unwrap();
+        for (file, contents) in files {
+            std::fs::write(package.join(file), contents).unwrap();
+        }
+        let bin = match target {
+            Some(("windows", _)) => dir.join(format!("{name}.exe")),
+            _ => dir.join(name),
+        };
+        let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let mut cmd = std::process::Command::new("go");
+        cmd.arg("build")
+            .arg("-o")
+            .arg(&bin)
+            .current_dir(&package)
+            .env("GOCACHE", scratch.join("go-build-cache"))
+            .env("GOPATH", scratch.join("go-path"))
+            .env("GOFLAGS", "-buildvcs=false")
+            .env("GOTOOLCHAIN", "local")
+            .env("CGO_ENABLED", "0");
+        if let Some((os, arch)) = target {
+            cmd.env("GOOS", os).env("GOARCH", arch);
+        }
+        let out = cmd.output().expect("go");
+        assert!(
+            out.status.success(),
+            "failed to build {name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        bin
+    }
+
+    /// The load is where it was in the rewritten file, and the patch of its block stands
+    /// behind it. (The file has those instructions once.)
+    fn assert_the_load_stays(original: &Path, rewritten: &Path, what: &str) {
+        let before = std::fs::read(original).unwrap();
+        let after = std::fs::read(rewritten).unwrap();
+        let found: Vec<usize> = before
+            .windows(LOAD_THROUGH_BP.len())
+            .enumerate()
+            .filter(|(_, bytes)| *bytes == LOAD_THROUGH_BP)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(found.len(), 1, "{what}: the load stands at {found:x?}");
+        let at = found[0];
+        assert_eq!(
+            before[at..at + 4],
+            after[at..at + 4],
+            "{what}: the load was moved"
+        );
+        assert_ne!(
+            before[at + 4..at + 9],
+            after[at + 4..at + 9],
+            "{what}: the instructions behind the load have no patch"
+        );
+    }
+
+    /// A routine written in assembly may keep any pointer in the frame pointer register:
+    /// for a routine with a frame the assembler saves the register and puts it back, and
+    /// the block function of MD5 in the Go library keeps its digest there. A load through
+    /// it with a nil pointer is a panic that the program recovers from, like any other.
+    /// The register counted as one that always holds an address: the load was moved, and
+    /// the program died of the fault.
+    #[test]
+    fn a_nil_pointer_there_is_recovered_from_as_before() {
+        if !require_go() {
+            return;
+        }
+        let dir = test_dir();
+        let files = [("main.go", SRC), ("load_amd64.s", LOAD_AMD64)];
+        let original = compile_go_package(dir.path(), "go_base_pointer", &files, None);
+        let want = run_capture_with_limit(&original, &[], LIMIT);
+        assert_eq!(
+            String::from_utf8_lossy(&want.stdout),
+            SAYS,
+            "{}",
+            want.describe()
+        );
+        let rewritten = dir.path().join("go_base_pointer.cov");
+        rewrite_coverage(&original, &rewritten);
+        assert_the_load_stays(&original, &rewritten, "linux");
+        assert_same(&original, &rewritten, &[], "linux");
+
+        // The same routine in a program for macOS, which is rewritten and not run.
+        let target = Some(("darwin", "amd64"));
+        let original = compile_go_package(dir.path(), "go_base_pointer_macos", &files, target);
+        let rewritten = dir.path().join("go_base_pointer_macos.cov");
+        truant::rewrite(&coverage_config(&original, &rewritten))
+            .unwrap_or_else(|e| panic!("macos: the program is not rewritten: {e:#}"));
+        assert_the_load_stays(&original, &rewritten, "macos");
+    }
+
+    /// The same in a program for 32-bit Windows. Code for 32-bit x86 has no frame
+    /// pointer: the register is one like the others in all of it, and the Go compiler
+    /// keeps pointers there as well.
+    #[test]
+    fn a_nil_pointer_there_is_recovered_from_on_32_bit_windows() {
+        if !require_go() {
+            return;
+        }
+        if !wine_available() {
+            eprintln!("SKIP: wine64 is not installed");
+            return;
+        }
+        let dir = test_dir();
+        let files = [("main.go", SRC), ("load_386.s", LOAD_386)];
+        let target = Some(("windows", "386"));
+        let original = compile_go_package(dir.path(), "go_base_pointer", &files, target);
+        let rewritten = dir.path().join("go_base_pointer.cov.exe");
+        let result = rewrite_pe(&original, &rewritten);
+        assert!(result.blocks_instrumented > 5000);
+        let want = run_wine_with_limit(&original, &[], &[], LIMIT);
+        assert_eq!(
+            String::from_utf8_lossy(&want.stdout).replace("\r\n", "\n"),
+            SAYS,
+            "the original: {}",
+            want.describe()
+        );
+        let got = run_wine_with_limit(&rewritten, &[], &[], LIMIT);
+        assert!(
+            got.code == want.code && got.stdout == want.stdout && !got.timed_out,
+            "the rewritten program behaves differently\n--- original:\n{}\n--- rewritten:\n{}",
+            want.describe(),
+            got.describe()
+        );
+    }
+}

@@ -590,8 +590,10 @@ pub fn find_basic_blocks(
     // of .NET does the same for a fault in one of its own helpers (a write barrier that is
     // handed a null reference stores through it, and the runtime makes a
     // `NullReferenceException` of the fault when it happened inside the helper).
-    let faults_in_place =
-        crate::detect::knows_faults_by_address(data) || elf_targets::is_dotnet_runtime(&elf);
+    let faults_in_place = crate::detect::knows_faults_by_address(data).or_else(|| {
+        elf_targets::is_dotnet_runtime(&elf)
+            .then(|| crate::detect::FaultsInPlace::of_dotnet(crate::detect::BinaryFormat::Elf))
+    });
 
     let mut result = x86_blocks::emit_blocks(
         &x86_blocks::EmitInput {

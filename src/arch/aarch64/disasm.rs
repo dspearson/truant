@@ -3,6 +3,7 @@ use capstone::prelude::*;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::detect::FaultsInPlace;
 use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason};
 use crate::traits::{BinaryContext, Disassembler};
 
@@ -187,14 +188,19 @@ fn literal_load(word: u32, va: u64) -> Option<(u64, u64)> {
 }
 
 /// True if `word` is a load or store through a register that can hold anything, so that
-/// it faults on a nil pointer. The stack pointer always holds an address, and in the code
-/// of a Go program so do the frame pointer (x29) and the register of the running
-/// goroutine (x28). A literal load reads at a fixed distance from itself.
-fn may_fault(word: u32) -> bool {
+/// it faults on a nil pointer. The stack pointer always holds an address, and so does the
+/// frame pointer (x29) in the code that this is asked of. x28 does where it is the
+/// register of the running goroutine, which `known` says: in a Go program. A literal load
+/// reads at a fixed distance from itself.
+fn may_fault(word: u32, known: FaultsInPlace) -> bool {
     // Loads and stores have bit 27 set and bit 25 clear; the base register is Rn.
     word & 0x0A00_0000 == 0x0800_0000
         && literal_load_class(word).is_none()
-        && !matches!((word >> 5) & 31, 28 | 29 | 31)
+        && match (word >> 5) & 31 {
+            29 | 31 => false,
+            28 => !known.goroutine,
+            _ => true,
+        }
 }
 
 /// Load register (literal), `opc 011 V 00 imm19 Rt`: Some(opc, V).
@@ -784,8 +790,11 @@ impl Disassembler for AArch64Disassembler {
                 }
             }
 
+            // Whether a word has to stay where it is because it can fault on a nil pointer.
+            let must_stay = |word: u32| faults_in_place.is_some_and(|known| may_fault(word, known));
+
             // What is displaced when the patch goes to `va`, in bytes, and whether any of
-            // it can fault on a nil pointer. An ADRP is displaced together with the
+            // it has to stay for a fault. An ADRP is displaced together with the
             // instruction after it (8 bytes): it computes a page address that the next
             // instruction consumes, so the two are relocated as a unit. The second word
             // has to be code of the same text: an ADRP at the end of a stretch of code is
@@ -815,9 +824,9 @@ impl Disassembler for AArch64Disassembler {
                     // What is read through the page address the ADRP computed is a
                     // variable of the program: no nil pointer there.
                     let through_page = (next >> 5) & 31 == raw & 31;
-                    (8, may_fault(next) && !through_page)
+                    (8, must_stay(next) && !through_page)
                 } else {
-                    (4, may_fault(raw))
+                    (4, must_stay(raw))
                 }
             };
 
@@ -831,8 +840,8 @@ impl Disassembler for AArch64Disassembler {
                 if word_at(patch_va).is_some_and(crate::disasm::aarch64_only_traps) {
                     break Err(SkipReason::TrapInWindow);
                 }
-                let (len, faults) = window(patch_va);
-                if !(faults_in_place && faults) {
+                let (len, stays) = window(patch_va);
+                if !stays {
                     break Ok(len);
                 }
                 patch_va += 4;
@@ -1273,6 +1282,16 @@ mod tests {
         assert_eq!(literal_load(0xD503_201F, 0x1000), None);
     }
 
+    /// What holds an address in a Go program, and in the runtime of .NET.
+    const GO: FaultsInPlace = FaultsInPlace {
+        goroutine: true,
+        frame: false,
+    };
+    const DOTNET: FaultsInPlace = FaultsInPlace {
+        goroutine: false,
+        frame: true,
+    };
+
     #[test]
     fn loads_and_stores_through_a_general_register_can_fault() {
         for (word, what) in [
@@ -1284,11 +1303,16 @@ mod tests {
             (0xC85F_7C20, "ldxr x0, [x1]"),
             (0x4C40_7020, "ld1 {v0.16b}, [x1]"),
         ] {
-            assert!(may_fault(word), "{what}");
+            assert!(may_fault(word, GO), "{what}");
+            assert!(may_fault(word, DOTNET), "{what}");
         }
+        // x28 is the running goroutine in a Go program, and a register like the others in
+        // other code.
+        let through_x28 = 0xF940_0B90u32; // ldr x16, [x28, #16]
+        assert!(!may_fault(through_x28, GO));
+        assert!(may_fault(through_x28, DOTNET));
         for (word, what) in [
-            (0xF940_0B90u32, "ldr x16, [x28, #16]"),
-            (0xF940_07E0, "ldr x0, [sp, #8]"),
+            (0xF940_07E0u32, "ldr x0, [sp, #8]"),
             (0xF85F_83FD, "ldur x29, [sp, #-8]"),
             (0xA941_07A0, "ldp x0, x1, [x29, #16]"),
             (0x5800_0101, "ldr x1, <literal>"),
@@ -1297,7 +1321,8 @@ mod tests {
             (0x9000_0002, "adrp x2, <page>"),
             (0xD63F_0020, "blr x1"),
         ] {
-            assert!(!may_fault(word), "{what}");
+            assert!(!may_fault(word, GO), "{what}");
+            assert!(!may_fault(word, DOTNET), "{what}");
         }
     }
 

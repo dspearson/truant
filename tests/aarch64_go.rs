@@ -175,7 +175,8 @@ fn a_load_that_can_fault_on_a_nil_pointer_stays_where_it_is_in_a_go_program() {
 /// address as well: a store through a null reference faults in a helper of the runtime,
 /// which throws an exception for it only at the addresses it knows (`dotnet_runtime_e2e`
 /// tells the story and runs such a program on x86-64). The program says what it is by a
-/// symbol that a debugger finds its runtime by.
+/// symbol that a debugger finds its runtime by. In its code x28 is a register like the
+/// others, which may hold anything: it is the running goroutine in a Go program only.
 #[test]
 fn an_instruction_that_can_fault_stays_where_it_is_in_a_dotnet_program_compiled_ahead() {
     let symbols = |told_by: &str| {
@@ -192,7 +193,11 @@ fn an_instruction_that_can_fault_stays_where_it_is_in_a_dotnet_program_compiled_
         &symbols("DotNetRuntimeDebugHeader"),
         b"no Go here",
     );
-    assert_eq!(patched_offsets(&ahead), FAULTS_STAY);
+    // As in a Go program, but for the first block: its load through x28 stays, and the
+    // patch stands behind it.
+    let mut stay = FAULTS_STAY;
+    stay[0] = 0x04;
+    assert_eq!(patched_offsets(&ahead), stay);
     // A symbol that only resembles it says nothing.
     let other = build_elf_with_data(
         &text,

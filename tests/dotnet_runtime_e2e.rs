@@ -547,6 +547,12 @@ fn a_program_compiled_ahead_of_time_still_throws_for_a_null_reference() {
 /// takes it for a null reference only at that address. The program says what a program
 /// compiled ahead of time from .NET code says of itself, and so no instruction of it that
 /// can fault is moved.
+///
+/// `store_through_r14` is the same helper with the reference in R14. In the code of such a
+/// runtime that is a register like the others (in a Go program it holds the running
+/// goroutine, and nothing read through it can fault): the store through it stays as well.
+/// `reads_its_frame` reads through the frame pointer, which holds a frame in every
+/// function of such a runtime as it is built for Linux: that holds no patch back.
 const KNOWS_ITS_FAULT: &str = r#"
 #define _GNU_SOURCE
 #include <signal.h>
@@ -559,7 +565,9 @@ __attribute__((visibility("default"), used))
 const void *DotNetRuntimeDebugHeader = &DotNetRuntimeDebugHeader;
 
 long store(long *place, long value);
-extern const char store_fault[];
+long store_through_r14(long *place, long value);
+long reads_its_frame(void);
+extern const char store_fault[], store_through_r14_fault[];
 __asm__(
     ".text\n"
     ".globl store, store_fault\n"
@@ -569,20 +577,51 @@ __asm__(
     "    movq %rsi, (%rdi)\n"
     "    movl $1, %eax\n"
     "    ret\n"
-    ".size store, . - store\n");
+    ".size store, . - store\n"
+    /* The store is where a jump leads: it begins a block. */
+    ".globl store_through_r14, store_through_r14_fault\n"
+    ".type store_through_r14, @function\n"
+    "store_through_r14:\n"
+    "    pushq %r14\n"
+    "    movq %rdi, %r14\n"
+    "    jmp 1f\n"
+    "1:\n"
+    "store_through_r14_fault:\n"
+    "    movq %rsi, (%r14)\n"
+    "    movl $1, %eax\n"
+    "    popq %r14\n"
+    "    ret\n"
+    ".size store_through_r14, . - store_through_r14\n"
+    /* It gives back the address that it returns to, which it reads from its frame. */
+    ".globl reads_its_frame, reads_its_frame_at\n"
+    ".type reads_its_frame, @function\n"
+    "reads_its_frame:\n"
+    "    pushq %rbp\n"
+    "    movq %rsp, %rbp\n"
+    "    jmp 2f\n"
+    "2:\n"
+    "reads_its_frame_at:\n"
+    "    movq 8(%rbp), %rax\n"
+    "    popq %rbp\n"
+    "    ret\n"
+    ".size reads_its_frame, . - reads_its_frame\n");
 
 static void on_fault(int sig, siginfo_t *info, void *context)
 {
     ucontext_t *uc = context;
+    const char *at = (const char *)uc->uc_mcontext.gregs[REG_RIP];
+    long *sp = (long *)uc->uc_mcontext.gregs[REG_RSP];
     (void)sig;
     (void)info;
-    if ((const char *)uc->uc_mcontext.gregs[REG_RIP] != store_fault) {
+    if (at == store_through_r14_fault) {
+        /* That helper has saved the register that it uses. */
+        uc->uc_mcontext.gregs[REG_R14] = *sp++;
+    } else if (at != store_fault) {
         static const char message[] = "a fault at an address that the runtime does not know\n";
         if (write(2, message, sizeof message - 1)) {}
         _exit(3);
     }
     /* A null reference: the helper returns to its caller and says so. */
-    long *sp = (long *)uc->uc_mcontext.gregs[REG_RSP];
     uc->uc_mcontext.gregs[REG_RIP] = sp[0];
     uc->uc_mcontext.gregs[REG_RSP] = (long)(sp + 1);
     uc->uc_mcontext.gregs[REG_RAX] = 0;
@@ -594,11 +633,17 @@ int main(void)
     sa.sa_sigaction = on_fault;
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, 0);
-    long cell = 0;
+    long cell = 0, other = 0;
     long stored = store(&cell, 7);
     long through_null = store(0, 7);
     printf("stored %ld (the cell holds %ld), through a null reference %ld\n",
            stored, cell, through_null);
+    stored = store_through_r14(&other, 9);
+    through_null = store_through_r14(0, 9);
+    printf("with the reference in r14: stored %ld (the cell holds %ld), "
+           "through a null reference %ld\n",
+           stored, other, through_null);
+    printf("a function reads its frame: %d\n", reads_its_frame() != 0);
     return 0;
 }
 "#;
@@ -622,7 +667,10 @@ fn a_runtime_that_knows_a_fault_by_its_address_still_finds_it() {
         let want = run_capture(&original, &[]);
         assert_eq!(
             String::from_utf8_lossy(&want.stdout),
-            "stored 1 (the cell holds 7), through a null reference 0\n",
+            "stored 1 (the cell holds 7), through a null reference 0\n\
+             with the reference in r14: stored 1 (the cell holds 9), \
+             through a null reference 0\n\
+             a function reads its frame: 1\n",
             "{name}: {}",
             want.describe()
         );
@@ -630,29 +678,40 @@ fn a_runtime_that_knows_a_fault_by_its_address_still_finds_it() {
         rewrite_coverage(&original, &rewritten);
         assert_same_behaviour(&original, &rewritten, &[]);
 
-        // The store is where it was, and the instruction behind it has the patch.
         let before = std::fs::read(&original).unwrap();
         let after = std::fs::read(&rewritten).unwrap();
         let elf = goblin::elf::Elf::parse(&before).unwrap();
-        let store = find_symbol_va(&original, "store").expect("the symbol store");
-        let offset = elf
-            .program_headers
-            .iter()
-            .find(|ph| {
-                ph.p_type == goblin::elf::program_header::PT_LOAD
-                    && (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&store)
-            })
-            .map(|ph| (store - ph.p_vaddr + ph.p_offset) as usize)
-            .expect("store is in a segment");
-        assert_eq!(
-            before[offset..offset + 3],
-            after[offset..offset + 3],
-            "{name}: the store was moved"
-        );
-        assert_ne!(
-            before[offset + 3..offset + 8],
-            after[offset + 3..offset + 8],
-            "{name}: the instruction behind the store has no patch"
+        // Whether the bytes of the file are as they were, from `from` up to `to` behind
+        // the place that `symbol` names.
+        let unchanged = |symbol: &str, from: usize, to: usize| {
+            let va = find_symbol_va(&original, symbol)
+                .unwrap_or_else(|| panic!("{name}: the symbol {symbol}"));
+            let offset = elf
+                .program_headers
+                .iter()
+                .find(|ph| {
+                    ph.p_type == goblin::elf::program_header::PT_LOAD
+                        && (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&va)
+                })
+                .map(|ph| (va - ph.p_vaddr + ph.p_offset) as usize)
+                .unwrap_or_else(|| panic!("{name}: {symbol} is in no segment"));
+            before[offset + from..offset + to] == after[offset + from..offset + to]
+        };
+        // Each store is where it was, and the instruction behind it has the patch.
+        for store in ["store", "store_through_r14_fault"] {
+            assert!(
+                unchanged(store, 0, 3),
+                "{name}: {store}: the store was moved"
+            );
+            assert!(
+                !unchanged(store, 3, 8),
+                "{name}: {store}: the instruction behind the store has no patch"
+            );
+        }
+        // What reads the frame has the patch itself.
+        assert!(
+            !unchanged("reads_its_frame_at", 0, 5),
+            "{name}: the read of the frame holds its patch back"
         );
     }
 }

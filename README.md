@@ -687,8 +687,11 @@ Things to know:
   instruction of the helper that ran in a trampoline was not inside it, and the program
   died of the fault. In a file that is the runtime, the functions that hold a placeholder
   or read the text at a distance are left as they are (15 in the runtime this was tried
-  with), no instruction that can fault is moved (which costs 7% of the blocks there), and a
-  hook into a template is refused. The runtime is the library that calls itself
+  with), no instruction that can fault is moved (which costs 8% of the blocks there), and a
+  hook into a template is refused. An instruction can fault when it addresses memory through
+  a register that may hold anything: the stack pointer never does, and neither does RBP in
+  this runtime, which is built with a frame in every function; R14 is a register like the
+  others in its code. The runtime is the library that calls itself
   `libcoreclr.so` or defines `coreclr_initialize`, and it is also every "single-file"
   application: there the runtime is linked into the program, which has no name of a library
   and offers no function to a host, and is known by the data that a debugger finds a
@@ -714,7 +717,9 @@ Things to know:
   into a trampoline, the rewritten program died of a segmentation fault where the original
   caught the exception. The program is known by the symbol that a debugger finds its runtime
   by (`DotNetRuntimeDebugHeader`), in ELF, PE and Mach-O files, and no instruction of it that
-  can fault is moved, as in a Go program. Tried on x86-64 Linux with the compiler of .NET
+  can fault is moved, as in a Go program. What a register holds is another matter than there:
+  R14 and x28 may hold anything in this code, and so may RBP in a file for Windows, where the
+  compiler uses it like any other register in a function that needs no frame pointer. Tried on x86-64 Linux with the compiler of .NET
   10.0.14: the test program gives the output it gave before. For AArch64, Windows and macOS
   the same rule is applied and nothing was run. What was compiled from the program itself
   lies in a section of its own (`__managedcode`) and is not instrumented (see below): the
@@ -994,15 +999,27 @@ Things to know:
 
 ### Go programs
 
-A program built by the Go toolchain is recognised by the build information that its linker puts
-into every file, and gets two things a C program does not need:
+A program built by the Go toolchain is recognised by the header of the build information that
+its linker puts into every file (the marker that the header begins with is not enough: a program
+that looks for such headers has the marker in its own data, and truant took itself for a Go
+program), and gets two things a C program does not need:
 
 - An instruction that can fault on a nil pointer stays where it is. The Go runtime turns such a
   fault into a panic that the program may recover from, and it has to find the faulting
   instruction in the tables of the program to do so. The patch of a block goes to the first place
   in the block where it moves no such instruction, and a block without such a place is not
   instrumented (3 to 7% of the blocks in the programs measured). A block that panics before its
-  patch is reached is not counted for that execution.
+  patch is reached is not counted for that execution. An instruction can fault when it
+  addresses memory through a register that may hold anything. The stack pointer never does,
+  and neither does the register in which compiled Go code keeps the running goroutine: x28 on
+  AArch64, and R14 on x86-64 from Go 1.17 on. truant knows Go 1.18 and later by the form of
+  the build information; in an older program R14 counts as a register like the others, which
+  costs a program of Go 1.17 patches at the start of its functions and nothing else. The frame
+  pointer of x86 code is a register like the others here: a routine written in assembly may
+  keep any pointer in it (the block function of MD5 in the Go library keeps its digest
+  there), and code for 32-bit x86 has no frame pointer at all. One thing is not told apart: a
+  routine written in assembly for x86-64 may use R14 as it likes, and a load through it there
+  is taken for one through the goroutine.
 - On AArch64 the coverage code steps over 64 bytes below the stack pointer before it saves its
   registers. Go code keeps live data there (the saved frame pointer of every function), which C
   code on Linux never does.
@@ -1401,7 +1418,7 @@ behind a pipe from being started.
 | `aarch64_fenced_code` | Code between two pages of the word `0xFFFFFFFF` in an ELF file for AArch64, as a tool of Valgrind has it: not a word of it changes in a rewrite, with names on the routines and stripped; with a fence that is a word short of a page, with one fence alone and with fences far apart the same code is instrumented as ever |
 | `tables_in_text_e2e` | A jump table and a table of constants inside the function that reads them through an address it takes, in a program that is loaded anywhere and in one that is not: the same results after the rewrite, and a hook over the table is refused |
 | `constants_in_code_e2e` | A function that reads a constant out of one of its own instructions, as the builtins of V8 do, and one with a constant behind its `ret`: the same results after the rewrite, natively and as a Windows program under Wine; a hook over such a constant is refused |
-| `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused; the same program published as a single file with the runtime linked into it, and compiled ahead of time (when the packs for that are in the package cache), gives the same output after the rewrite; a small C program that knows a fault by its address, as those runtimes do, still finds it |
+| `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused; the same program published as a single file with the runtime linked into it, and compiled ahead of time (when the packs for that are in the package cache), gives the same output after the rewrite; a small C program that knows a fault by its address, as those runtimes do, still finds it, also where the reference is in R14, and a read of its frame through RBP holds no patch back |
 | `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads; libraries with an entry point (a plug-in as older versions of GNU ld linked it, one that needs nothing, one that offers no function, one that can also be run) are rewritten as libraries, and a static PIE without the marks of a program as a program |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |
@@ -1421,7 +1438,7 @@ behind a pipe from being started.
 | `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so; the original is put at the output as a new file (a second name of the input keeps the input) with the permissions of an output |
 | `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes; the same where the code that takes them is in another section |
 | `own_address_e2e` | Code that takes the address of its own first instructions: a function that hands itself to another, and a program of the large position-independent model (which finds its GOT that way), built at three optimisation levels, behave as they did |
-| `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics, the self-check of FIPS 140 mode (also with C code, and for Windows; for macOS and for the other machine the sum is made again and nothing is run); a C program with a table and a string between its functions, stripped and not |
+| `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics (also one in a routine written in assembly that keeps its pointer in the frame pointer register, for x86-64 and for 32-bit Windows), the self-check of FIPS 140 mode (also with C code, and for Windows; for macOS and for the other machine the sum is made again and nothing is run); a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
 
 The suites that compile a program, rewrite it and run it do so on x86-64 and on AArch64 Linux.

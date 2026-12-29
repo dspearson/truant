@@ -777,30 +777,79 @@ fn an_instruction_whose_operand_the_code_reads_is_not_patched() {
     assert!(result.facts.expect("facts").read_as_data.is_empty());
 }
 
+/// `mov $1, %eax`: long enough for a patch.
+const MOV_EAX_1: [u8; 5] = [0xB8, 0x01, 0x00, 0x00, 0x00];
+
 /// A .NET program compiled ahead of time says what it is by a symbol that a debugger finds
 /// its runtime by, and that runtime knows a fault by its address (`dotnet_runtime_e2e` tells
-/// the story): no instruction that can fault is moved, as in a Go program.
+/// the story): no instruction that can fault is moved, as in a Go program. In the code of
+/// such a runtime R14 is a register like the others, and the frame pointer holds a frame
+/// in every function as the runtime is built for macOS.
 #[test]
 fn an_instruction_that_can_fault_stays_where_it_is_in_a_dotnet_program_compiled_ahead() {
-    // _main: mov %rsi, (%rdi); mov $1, %eax; ret
-    let function = [0x48, 0x89, 0x37, 0xB8, 0x01, 0x00, 0x00, 0x00, RET];
-    let b = exe(&function);
-    let t = b.text_va();
-    let (_, result) = analyse(&b.symbol("_main", t).build());
-    assert_eq!(block_vas(&result), [t]);
+    // _main: a store; mov $1, %eax; ret. With each store, whether it can fault.
+    let stores: [(&str, &[u8], bool); 3] = [
+        ("mov %rsi, (%rdi)", &[0x48, 0x89, 0x37], true),
+        ("mov %rsi, (%r14)", &[0x49, 0x89, 0x36], true),
+        ("mov %rsi, 8(%rbp)", &[0x48, 0x89, 0x75, 0x08], false),
+    ];
+    for (what, store, can_fault) in stores {
+        let function = code(&[store, &MOV_EAX_1, &[RET]]);
+        let b = exe(&function);
+        let t = b.text_va();
+        let (_, result) = analyse(&b.symbol("_main", t).build());
+        assert_eq!(block_vas(&result), [t], "{what}");
 
-    for (told_by, patch) in [
-        ("_DotNetRuntimeDebugHeader", t + 3),
-        // A symbol that only resembles it says nothing.
-        ("_DotNetRuntimeDebugHeaders", t),
-    ] {
-        let built = exe(&function).symbol("_main", t).symbol(told_by, t).build();
-        assert_eq!(
-            truant::detect::is_dotnet_compiled_ahead(&built.bytes),
-            patch != t,
-            "{told_by}"
-        );
-        let (_, result) = analyse(&built);
-        assert_eq!(block_vas(&result), [patch], "{told_by}");
+        let behind = t + store.len() as u64;
+        for (told_by, ahead) in [
+            ("_DotNetRuntimeDebugHeader", true),
+            // A symbol that only resembles it says nothing.
+            ("_DotNetRuntimeDebugHeaders", false),
+        ] {
+            let built = exe(&function).symbol("_main", t).symbol(told_by, t).build();
+            assert_eq!(
+                truant::detect::is_dotnet_compiled_ahead(&built.bytes),
+                ahead,
+                "{told_by}"
+            );
+            let (_, result) = analyse(&built);
+            let patch = if ahead && can_fault { behind } else { t };
+            assert_eq!(block_vas(&result), [patch], "{what}, {told_by}");
+        }
     }
+}
+
+/// A Go program says what it is by the header of its build information, which lies in its
+/// data. In its code for x86-64 R14 holds the running goroutine, from Go 1.18 on, which
+/// the header tells; the frame pointer may hold anything in a routine written in
+/// assembly.
+#[test]
+fn what_stays_in_a_go_program_depends_on_what_its_registers_hold() {
+    const THROUGH_R14: [u8; 3] = [0x49, 0x89, 0x36]; // mov %rsi, (%r14)
+    const THROUGH_RBP: [u8; 4] = [0x48, 0x89, 0x75, 0x08]; // mov %rsi, 8(%rbp)
+    // The header as the linker writes it from Go 1.18 on, as it wrote it before, and the
+    // marker as a program has it that looks for such headers.
+    const GO_1_18: &[u8; 16] = b"\xff Go buildinf:\x08\x02";
+    const GO_1_13: &[u8; 16] = b"\xff Go buildinf:\x08\x00";
+    const NO_HEADER: &[u8; 16] = b"\xff Go buildinf:\0\0";
+    // How far into `store; mov $1, %eax; ret` the patch is.
+    let patch = |store: &[u8], header: &[u8]| {
+        let function = code(&[store, &MOV_EAX_1, &[RET]]);
+        let mut b = exe(&function).with_data();
+        let t = b.text_va();
+        b.data_sections = vec![DataSection {
+            name: "__go_buildinfo".into(),
+            segname: "__DATA".into(),
+            flags: 0,
+            content: header.to_vec(),
+        }];
+        let (_, result) = analyse(&b.symbol("_main", t).build());
+        block_vas(&result).first().map(|va| va - t)
+    };
+    assert_eq!(patch(&THROUGH_R14, GO_1_18), Some(0));
+    assert_eq!(patch(&THROUGH_R14, GO_1_13), Some(3));
+    assert_eq!(patch(&THROUGH_R14, NO_HEADER), Some(0));
+    assert_eq!(patch(&THROUGH_RBP, GO_1_18), Some(4));
+    assert_eq!(patch(&THROUGH_RBP, GO_1_13), Some(4));
+    assert_eq!(patch(&THROUGH_RBP, NO_HEADER), Some(0));
 }

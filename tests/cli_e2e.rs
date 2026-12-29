@@ -301,20 +301,34 @@ fn a_return_hook_on_aarch64_code_comes_with_a_warning() {
 
 /// Hooks in a Go program come with a warning: the hook code needs more stack than a
 /// goroutine is sure to have left when a function is entered, and a return hook confuses
-/// the Go runtime's stack walks. A file is a Go program when it carries the build
-/// information marker of the Go linker, which is all this test gives it.
+/// the Go runtime's stack walks. A file is a Go program when it carries the header of the
+/// build information of the Go linker, which is all this test gives it: the marker, the
+/// size of a pointer and a byte of flags, at a multiple of 16. The marker alone makes no
+/// Go program: a program that looks for such headers has it as a text.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn hooks_in_a_go_program_come_with_a_warning() {
-    let source = |marker: &str| {
+    let source = |build_info: &str| {
         format!(
             "#include <stdio.h>\n\
-             __attribute__((used)) static const char build_info[] = \"{marker}\";\n\
+             __attribute__((used)) {build_info};\n\
              __attribute__((noinline)) int twice(int x) {{ return 2 * x; }}\n\
              int main(void) {{ printf(\"%d\\n\", twice(21)); return 0; }}\n"
         )
     };
-    for (marker, warned) in [("\\377 Go buildinf:", true), ("no such thing", false)] {
+    let cases = [
+        (
+            "__attribute__((aligned(16))) static const char build_info[32] = \
+             \"\\377 Go buildinf:\\010\\002\"",
+            true,
+        ),
+        (
+            "static const char build_info[] = \"\\377 Go buildinf:\"",
+            false,
+        ),
+        ("static const char build_info[] = \"no such thing\"", false),
+    ];
+    for (marker, warned) in cases {
         let dir = test_dir();
         let program = compile_bin(dir.path(), "marked", &source(marker));
         let hooks = write_hooks(
@@ -347,6 +361,15 @@ fn hooks_in_a_go_program_come_with_a_warning() {
         assert!(out.status.success());
         assert!(!String::from_utf8_lossy(&out.stderr).contains(truant::GO_HOOK_WARNING));
     }
+}
+
+/// This program looks for Go programs, and for that it has the marker of their build
+/// information in its own data. By the marker alone it took itself for one: rewritten by
+/// itself, it left its instructions that can fault where they were.
+#[test]
+fn truant_is_no_go_program() {
+    let own = std::fs::read(env!("CARGO_BIN_EXE_truant")).unwrap();
+    assert!(!truant::detect::is_go_program(&own));
 }
 
 /// Options that only mean something next to another one were accepted without it and did

@@ -300,7 +300,7 @@ mod tests {
             excluded: &[],
             tainted: &[],
             keep: None,
-            faults_in_place: false,
+            faults_in_place: None,
             reached: None,
             entered: None,
         };

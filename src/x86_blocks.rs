@@ -34,6 +34,7 @@ use iced_x86::{
     OpAccess, OpKind, Register,
 };
 
+use crate::detect::FaultsInPlace;
 use crate::disasm::{BasicBlock, DisassemblyResult, SkipReason, TrapRun, fnv_hash_u16};
 use crate::ranges::Ranges;
 use crate::x86_reloc::{CallShape, classify_window};
@@ -3040,10 +3041,11 @@ pub struct EmitInput<'a> {
     /// If set, only blocks starting where this returns true are emitted. It filters
     /// the output only; safety decisions use every leader.
     pub keep: Option<&'a dyn Fn(u64) -> bool>,
-    /// The program looks up the address of an instruction that faults (a Go program does,
-    /// to turn a nil pointer into a panic), so no instruction that can fault on a bad
-    /// pointer may be moved. The patch is then put further into the block where needed.
-    pub faults_in_place: bool,
+    /// If set, the program looks up the address of an instruction that faults (a Go
+    /// program does, to turn a nil pointer into a panic), so no instruction that can fault
+    /// on a bad pointer may be moved. The patch is then put further into the block where
+    /// needed. What is set says which registers always hold a good pointer.
+    pub faults_in_place: Option<FaultsInPlace>,
     /// If set, only what the known entries lead to is taken for code (see
     /// [`reached_from`]): a block that begins with an instruction that is not reached is
     /// not emitted, and no patch takes in such an instruction. For a file that does not
@@ -3061,25 +3063,20 @@ pub struct EmitInput<'a> {
     pub entered: Option<Entered<'a>>,
 }
 
-/// True if `instr` reads or writes memory at an address taken from a general register, so
-/// that it faults when the register holds no valid pointer. The stack and frame pointers
-/// always do, and so does R14 in the code of a Go program (the running goroutine).
-fn may_fault(instr: &Instruction) -> bool {
+/// True if `instr` reads or writes memory at an address taken from a register that may
+/// hold anything, so that it faults when the register holds no valid pointer. The stack
+/// pointer always holds one, and `known` says whether the frame pointer and R14 do. (A
+/// division is not asked about: the code that this is for tests a divisor itself and does
+/// not go by the trap.)
+fn may_fault(instr: &Instruction, known: FaultsInPlace) -> bool {
     if matches!(instr.mnemonic(), Mnemonic::Lea | Mnemonic::Nop) {
         return false;
     }
-    let always_valid = |r: Register| {
-        matches!(
-            r,
-            Register::None
-                | Register::RSP
-                | Register::ESP
-                | Register::RBP
-                | Register::EBP
-                | Register::RIP
-                | Register::EIP
-                | Register::R14
-        )
+    let always_valid = |r: Register| match r {
+        Register::None | Register::RSP | Register::ESP | Register::RIP | Register::EIP => true,
+        Register::RBP | Register::EBP => known.frame,
+        Register::R14 => known.goroutine,
+        _ => false,
     };
     (0..instr.op_count()).any(|i| match instr.op_kind(i) {
         OpKind::Memory => {
@@ -3164,7 +3161,9 @@ fn window_at(
         return Err(Some(SkipReason::OwnAddressInWindow));
     }
 
-    if input.faults_in_place && insns[at..idx].iter().any(may_fault) {
+    if let Some(known) = input.faults_in_place
+        && insns[at..idx].iter().any(|instr| may_fault(instr, known))
+    {
         return Err(Some(SkipReason::FaultInWindow));
     }
     Ok(total)
@@ -5375,7 +5374,7 @@ mod tests {
                 excluded,
                 tainted: &[],
                 keep: None,
-                faults_in_place: false,
+                faults_in_place: None,
                 reached: None,
                 entered: None,
             };
@@ -5439,7 +5438,7 @@ mod tests {
             excluded: &excluded,
             tainted: &tainted,
             keep: None,
-            faults_in_place: false,
+            faults_in_place: None,
             reached: None,
             entered: None,
         };
@@ -5464,7 +5463,7 @@ mod tests {
     }
 
     fn emit(code: &[u8], extra: &[u64], tainted: &[(u64, u64)]) -> DisassemblyResult {
-        emit_with(code, extra, tainted, false)
+        emit_with(code, extra, tainted, None)
     }
 
     /// The blocks of `code` for a caller that says what is entered: the entries of the
@@ -5489,7 +5488,7 @@ mod tests {
             excluded,
             tainted: &[],
             keep: None,
-            faults_in_place: false,
+            faults_in_place: None,
             reached: None,
             entered: Some(Entered {
                 places: &swept.entries,
@@ -5529,16 +5528,23 @@ mod tests {
         assert_eq!(blocks, [(TEXT_VA + 1, 7)]);
     }
 
+    /// What holds an address in a Go program for x86-64 (Go 1.18 and later): the running
+    /// goroutine in R14, and nothing in the frame pointer.
+    const GO: FaultsInPlace = FaultsInPlace {
+        goroutine: true,
+        frame: false,
+    };
+
     /// The blocks of a Go program: faults stay in place.
     fn emit_go(code: &[u8]) -> DisassemblyResult {
-        emit_with(code, &[], &[], true)
+        emit_with(code, &[], &[], Some(GO))
     }
 
     fn emit_with(
         code: &[u8],
         extra: &[u64],
         tainted: &[(u64, u64)],
-        faults_in_place: bool,
+        faults_in_place: Option<FaultsInPlace>,
     ) -> DisassemblyResult {
         let seeds: BTreeSet<u64> = extra.iter().copied().collect();
         let swept = sweep(code, TEXT_VA, 64, &seeds);
@@ -5647,7 +5653,7 @@ mod tests {
             excluded: &[],
             tainted: &tainted,
             keep: None,
-            faults_in_place: false,
+            faults_in_place: None,
             reached: Some(&reached),
             entered: None,
         };
@@ -7005,8 +7011,12 @@ mod tests {
                 &[0x49, 0x3B, 0x66, 0x10, 0x0F, 0x86, 0, 0, 0, 0],
             ),
             ("through rsp", &[0x48, 0x8B, 0x4C, 0x24, 0x08, RET]),
-            ("through rbp", &[0x48, 0x8B, 0x4D, 0x08, 0x90, RET]),
             ("relative to rip", &[0x48, 0x8B, 0x0D, 0x10, 0, 0, 0, RET]),
+            // A variable of the thread: mov rcx, fs:[0x28].
+            (
+                "at a fixed place of a segment",
+                &[0x64, 0x48, 0x8B, 0x0C, 0x25, 0x28, 0, 0, 0, RET],
+            ),
             // lea computes an address and reads nothing.
             ("lea", &[0x48, 0x8D, 0x48, 0x08, 0x90, RET]),
         ];
@@ -7018,6 +7028,114 @@ mod tests {
                 "{what}: {:?}",
                 go.skipped
             );
+        }
+    }
+
+    /// What R14 and the frame pointer hold depends on what made the code. R14 is the
+    /// running goroutine in the compiled code of a Go program and a register like the
+    /// others elsewhere; the frame pointer holds a frame where every function has one,
+    /// and in a Go program a routine written in assembly may keep any pointer in it.
+    #[test]
+    fn what_r14_and_the_frame_pointer_hold_depends_on_the_runtime() {
+        // cmp rsp, [r14+0x10]; jbe: the jump is long enough for a patch of its own.
+        const THROUGH_R14: &[u8] = &[0x49, 0x3B, 0x66, 0x10, 0x0F, 0x86, 0, 0, 0, 0];
+        // mov rcx, [rbp+8]; nop; ret: nothing behind the load is long enough.
+        const THROUGH_RBP: &[u8] = &[0x48, 0x8B, 0x4D, 0x08, 0x90, RET];
+        let first_patch = |code: &[u8], goroutine: bool, frame: bool| {
+            let known = FaultsInPlace { goroutine, frame };
+            let blocks = emit_with(code, &[], &[], Some(known)).blocks;
+            blocks.first().map(|b| b.va - TEXT_VA)
+        };
+        for frame in [false, true] {
+            assert_eq!(first_patch(THROUGH_R14, true, frame), Some(0));
+            assert_eq!(first_patch(THROUGH_R14, false, frame), Some(4));
+        }
+        for goroutine in [false, true] {
+            assert_eq!(first_patch(THROUGH_RBP, goroutine, true), Some(0));
+            assert_eq!(first_patch(THROUGH_RBP, goroutine, false), None);
+        }
+    }
+
+    /// The same for single instructions, in 64-bit and in 32-bit code: whether each can
+    /// fault when R14 is the running goroutine, and when the frame pointer holds a frame.
+    #[test]
+    fn an_instruction_can_fault_where_its_register_may_hold_anything() {
+        // Each row: the instruction, the bits of its code, its bytes, and whether it can
+        // fault where R14 may hold anything (and RBP holds a frame), where RBP may (and
+        // R14 is the goroutine), and where both hold an address.
+        const NEVER: [bool; 3] = [false; 3];
+        const ALWAYS: [bool; 3] = [true; 3];
+        let rows: [(&str, u32, &[u8], [bool; 3]); 12] = [
+            ("mov rcx, [rax+8]", 64, &[0x48, 0x8B, 0x48, 0x08], ALWAYS),
+            (
+                "cmp rsp, [r14+0x10]",
+                64,
+                &[0x49, 0x3B, 0x66, 0x10],
+                [true, false, false],
+            ),
+            (
+                "mov rcx, [rbp+8]",
+                64,
+                &[0x48, 0x8B, 0x4D, 0x08],
+                [false, true, false],
+            ),
+            (
+                "mov ecx, [ebp+8]",
+                32,
+                &[0x8B, 0x4D, 0x08],
+                [false, true, false],
+            ),
+            (
+                "mov rcx, [rsp+8]",
+                64,
+                &[0x48, 0x8B, 0x4C, 0x24, 0x08],
+                NEVER,
+            ),
+            ("mov ecx, [esp+8]", 32, &[0x8B, 0x4C, 0x24, 0x08], NEVER),
+            (
+                "mov rcx, [rip+0x10]",
+                64,
+                &[0x48, 0x8B, 0x0D, 0x10, 0, 0, 0],
+                NEVER,
+            ),
+            (
+                "mov ecx, [0x1000]",
+                32,
+                &[0x8B, 0x0D, 0x00, 0x10, 0, 0],
+                NEVER,
+            ),
+            // An index can be anything, whatever the base is.
+            (
+                "mov rcx, [rsp+rax*8]",
+                64,
+                &[0x48, 0x8B, 0x0C, 0xC4],
+                ALWAYS,
+            ),
+            (
+                "mov rcx, [r14+rax*8]",
+                64,
+                &[0x49, 0x8B, 0x0C, 0xC6],
+                ALWAYS,
+            ),
+            ("lea rcx, [rax+8]", 64, &[0x48, 0x8D, 0x48, 0x08], NEVER),
+            ("rep movsb", 64, &[0xF3, 0xA4], ALWAYS),
+        ];
+        for (what, bits, bytes, [any_r14, any_rbp, neither]) in rows {
+            let instr = Decoder::with_ip(bits, bytes, TEXT_VA, DecoderOptions::NONE).decode();
+            assert_eq!(instr.len(), bytes.len(), "{what}");
+            let faults = |goroutine, frame| may_fault(&instr, FaultsInPlace { goroutine, frame });
+            assert_eq!(
+                faults(false, true),
+                any_r14,
+                "{what}: R14 may hold anything"
+            );
+            assert_eq!(
+                faults(true, false),
+                any_rbp,
+                "{what}: RBP may hold anything"
+            );
+            assert_eq!(faults(true, true), neither, "{what}: both hold an address");
+            assert_eq!(faults(false, false), any_r14 || any_rbp, "{what}: both may");
         }
     }
 
@@ -7132,7 +7250,7 @@ mod tests {
             excluded: &[],
             tainted: &[],
             keep: Some(&keep),
-            faults_in_place: false,
+            faults_in_place: None,
             reached: None,
             entered: None,
         };
