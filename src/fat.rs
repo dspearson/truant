@@ -608,26 +608,26 @@ mod tests {
 
     #[test]
     fn test_companion_destination() {
+        // (A directory that is absolute on every system: on Windows `/out` has no drive,
+        // and the destination, which is absolute, gets one.)
+        let out = std::path::absolute("/out").unwrap();
         let dest = |arch| {
             companion_destination(
-                Path::new("/out/app"),
+                &out.join("app"),
                 Path::new("/work/slice1"),
                 Path::new("/work/slice1.hook_preload.dylib"),
                 arch,
             )
         };
-        assert_eq!(
-            dest(None),
-            Some(PathBuf::from("/out/app.hook_preload.dylib"))
-        );
+        assert_eq!(dest(None), Some(out.join("app.hook_preload.dylib")));
         assert_eq!(
             dest(Some("arm64")),
-            Some(PathBuf::from("/out/app.arm64.hook_preload.dylib"))
+            Some(out.join("app.arm64.hook_preload.dylib"))
         );
         // A library that is not named after the slice output is not ours to move.
         assert_eq!(
             companion_destination(
-                Path::new("/out/app"),
+                &out.join("app"),
                 Path::new("/work/slice1"),
                 Path::new("/elsewhere/libfoo.dylib"),
                 None
