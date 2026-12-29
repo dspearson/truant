@@ -341,7 +341,9 @@ fn run_windows(bits32: bool) {
             let output = td.path().join("cond_win_out.exe");
             let result = rewrite_pe_no_cov(&input, &output, &hooks);
             assert!(result.hooks_applied >= 1, "no hook applied");
-            let run = std::process::Command::new(if bits32 { "wine" } else { "wine64" })
+            // `wine64` is what the test asked for above, and it starts the 32-bit images
+            // as well (the other PE tests rely on it).
+            let run = std::process::Command::new("wine64")
                 .arg(&output)
                 .args(args.iter().map(|a| format!("{a:x}")))
                 .env("WINEDEBUG", "-all")
