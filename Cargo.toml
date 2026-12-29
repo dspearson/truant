@@ -20,13 +20,18 @@ iced-x86 = { version = "1.21", features = ["decoder", "block_encoder", "op_code_
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
-libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 toml = "1.0"
 capstone = { version = "0.14", optional = true }
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3"
+
+# The C library is called directly on Unix only (the shared memory of the fuzzer that
+# `--validate` stands in for, and what tests ask of the system): a build for Windows has
+# no use for the crate.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
