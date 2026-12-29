@@ -534,7 +534,10 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ musl-tools gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 wine64 afl++
+          # (The C++ compiler for Windows: the tests of C++ exceptions through
+          # instrumented frames of a Windows program are skipped without it.)
+          sudo apt-get install -y g++ musl-tools gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 g++-mingw-w64-x86-64 wine64 afl++
+          x86_64-w64-mingw32-g++ --version | head -n 1 || true
           wine64 --version || true
           afl-fuzz -h 2>&1 | head -n 1 || true
 

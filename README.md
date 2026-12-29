@@ -1516,8 +1516,8 @@ What each CI job does:
 - `macos-tests`, `windows-tests`: the unit and hook tests, live rewrites, and a hook that changes a
   return value.
 - `extended-tests`: everything including the `#[ignore]`d tests (Wine, the AFL++ campaign), with
-  Wine and AFL++ installed. It is best effort: a failure there is reported but does not fail the
-  workflow.
+  Wine, AFL++ and the MinGW compilers for C and C++ installed. It is best effort: a failure there is
+  reported but does not fail the workflow.
 - `lint`: `cargo clippy -- -D warnings` and `cargo fmt --check`.
 
 A second workflow, `nightly`, runs once a night and on request and is no part of a push: it
@@ -1533,10 +1533,11 @@ The workflow itself has not run yet. `tools/audit/README.md` describes the scrip
 
 ### Cross-compiling PE test binaries
 
-PE integration tests require MinGW cross-compilers:
+PE integration tests require MinGW cross-compilers (the C++ one for the tests of C++ exceptions
+in a Windows program):
 
 ```sh
-sudo apt install gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+sudo apt install gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 g++-mingw-w64-x86-64
 ```
 
 Tests skip gracefully if cross-compilers are not available.
