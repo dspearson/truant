@@ -348,6 +348,82 @@ fn a_code_pointer_in_the_packed_relocations_is_not_clobbered() {
     }
 }
 
+/// A function that is chosen when the program starts (an IFUNC), local to the file. The
+/// loader calls the routine that chooses, which one relocation names: one of the PLT,
+/// since the function is called through it.
+#[cfg(target_arch = "x86_64")]
+const LOCAL_IFUNC_SRC: &str = r#"
+static int forty_two(void) { return 42; }
+static int (*choose(void))(void) { return forty_two; }
+static int answer(void) __attribute__((ifunc("choose")));
+int main(void) { return answer() == 42 ? 0 : 1; }
+"#;
+
+/// The relocations of the PLT were not read. In a stripped file without unwind tables
+/// nothing else names the routine that chooses: it was not among the entries of the file,
+/// and where only what the known entries lead to is taken for code, it and the function
+/// it chooses reported no coverage.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_routine_that_a_relocation_of_the_plt_names_is_an_entry() {
+    if !require_tools(&["gcc", "strip", "nm"]) {
+        return;
+    }
+    let dir = test_dir();
+    let linked = compile_bin_flags(
+        dir.path(),
+        "ifunc",
+        LOCAL_IFUNC_SRC,
+        &[
+            "-O1",
+            "-pie",
+            "-fPIE",
+            "-fno-asynchronous-unwind-tables",
+            "-fno-unwind-tables",
+        ],
+    );
+    let choose = address_of(&linked, "choose");
+    let chosen = address_of(&linked, "forty_two");
+    // The fixture is what it says: the relocation is one of the PLT, and no other names
+    // the routine.
+    let image = std::fs::read(&linked).unwrap();
+    let elf = goblin::elf::Elf::parse(&image).unwrap();
+    let names = |relocs: &goblin::elf::RelocSection| {
+        relocs
+            .iter()
+            .any(|reloc| reloc.r_addend == Some(choose as i64))
+    };
+    if !names(&elf.pltrelocs) {
+        eprintln!("SKIP: this linker does not put the relocation among those of the PLT");
+        return;
+    }
+    assert!(
+        !names(&elf.dynrelas),
+        "another relocation names the routine"
+    );
+
+    let original = dir.path().join("ifunc.stripped");
+    let strip = std::process::Command::new("strip")
+        .arg("-o")
+        .arg(&original)
+        .arg(&linked)
+        .status()
+        .expect("strip");
+    assert!(strip.success());
+    let rewritten = dir.path().join("ifunc.cov");
+    let result = rewrite_coverage(&original, &rewritten);
+    for (what, va) in [
+        ("the routine that chooses", choose),
+        ("the function it chooses", chosen),
+    ] {
+        assert!(
+            result.patch_plan.iter().any(|patch| patch.va == va),
+            "{what} has no patch"
+        );
+    }
+    assert_same_behaviour(&original, &rewritten, &[]);
+}
+
 /// True if `section` of `file` lies in a segment that may be run.
 #[cfg(target_arch = "x86_64")]
 fn in_a_segment_of_code(file: &std::path::Path, section: &str) -> bool {

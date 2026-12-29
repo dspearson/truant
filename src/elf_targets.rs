@@ -605,8 +605,11 @@ fn collect_in(
         }
     }
 
-    // Code pointers named by relocations (PIE, shared objects, static-PIE).
-    for r in elf.dynrelas.iter() {
+    // Code pointers named by relocations (PIE, shared objects, static-PIE). Those of the
+    // PLT are read as well: the relocation of a function that is chosen when the program
+    // starts (an IFUNC) names the routine that chooses, which the loader calls, and it
+    // stands there when the function is called through the PLT.
+    for r in elf.dynrelas.iter().chain(elf.pltrelocs.iter()) {
         let addend = r.r_addend.unwrap_or(0) as u64;
         let target = match r.r_type {
             R_X86_64_RELATIVE | R_X86_64_IRELATIVE => Some(addend),
