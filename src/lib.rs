@@ -1768,6 +1768,25 @@ fn codesign(program: &Path, file: &Path, identifier: &std::ffi::OsStr) -> Result
 
 #[cfg(test)]
 mod tests {
+    /// A release build stops at an arithmetic overflow, as a debug build does, and as the
+    /// builds do that the tests and the fuzz targets run.
+    #[test]
+    fn a_release_build_keeps_the_overflow_checks() {
+        let manifest = include_str!("../Cargo.toml");
+        let release = manifest
+            .split("\n[")
+            .find_map(|table| table.strip_prefix("profile.release]"))
+            .expect("the manifest has a release profile");
+        let settings: Vec<String> = release
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or("").replace(' ', ""))
+            .collect();
+        assert!(
+            settings.iter().any(|line| line == "overflow-checks=true"),
+            "{settings:?}"
+        );
+    }
+
     /// The plan that a result carries is in address order, whatever order the blocks were
     /// found in: `--bisect` halves it by position.
     #[test]

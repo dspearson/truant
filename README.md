@@ -1401,6 +1401,12 @@ cargo test -- --test-threads=1   # everything; ten to fifteen minutes
 cargo build --release    # optimised build
 ```
 
+A release build keeps the checks for arithmetic overflow that a debug build has
+(`overflow-checks` in `Cargo.toml`). They cost two to four per cent of the time of a rewrite
+(0.39 s to 0.40 s for /usr/bin/git, 10.4 s to 10.7 s for a library of 155 MB). With them a sum
+that does not fit stops the program with a message; without them it wraps around, and what is
+made of it is wrong without a word.
+
 The suite crashes some forty programs on purpose (the sanitiser tests, hooks that go wrong, a
 crash a fuzzer has to find). Where the kernel hands a crash to a helper, as it does on a system
 with systemd-coredump, every one of them is recorded, and a desktop's crash reporter may show

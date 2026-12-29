@@ -38,3 +38,9 @@ harness = false
 [[bin]]
 name = "truant"
 path = "src/main.rs"
+
+# A release build keeps the checks for arithmetic overflow that a debug build has. They
+# cost two to four per cent of the time of a rewrite. Without them a sum that does not
+# fit wraps around, and what is made of it is wrong without a word.
+[profile.release]
+overflow-checks = true
