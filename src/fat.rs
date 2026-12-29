@@ -17,6 +17,10 @@ const MAX_FAT_ARCHS: u32 = 16;
 const CPU_TYPE_X86_64: u32 = 0x0100_0007;
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 
+/// The largest alignment of a slice, as a power of two: `lipo` writes none above it and
+/// takes none.
+const MAX_SLICE_ALIGN: u32 = 15;
+
 /// A single slice in a fat binary.
 #[derive(Debug)]
 struct FatSlice {
@@ -116,6 +120,12 @@ fn parse_fat_header(data: &[u8]) -> Result<Vec<FatSlice>> {
             bail!(
                 "fat slice {i} starts at offset {offset}, inside the fat header (which ends at \
                  {table_end})"
+            );
+        }
+        if align > MAX_SLICE_ALIGN {
+            bail!(
+                "fat slice {i}: its alignment is 2^{align}, and no universal binary has one \
+                 above 2^{MAX_SLICE_ALIGN}"
             );
         }
         // Both are below data.len() now.
@@ -402,7 +412,8 @@ fn build_fat_binary(slices: &[(u32, u32, u32, Vec<u8>)]) -> Result<Vec<u8>> {
     let mut offsets = Vec::new();
 
     for (_, _, align, data) in slices {
-        let alignment = 1u64 << (*align).min(14); // cap at 16KB
+        // (No alignment above 2^15 gets here: `parse_fat_header` refuses it.)
+        let alignment = 1u64 << *align;
         current_offset = current_offset.div_ceil(alignment) * alignment;
         offsets.push(u32::try_from(current_offset).context(
             "a rewritten slice would start beyond 4 GiB, which a 32-bit fat header cannot hold",
@@ -447,6 +458,47 @@ mod tests {
 
         data[0..4].copy_from_slice(&0xFEEDFACFu32.to_le_bytes());
         assert!(!is_fat_binary(&data));
+    }
+
+    /// A slice lies at a multiple of its own alignment, which is what its entry in the
+    /// header says of it. An alignment of 2^15 was written into the entry as it came, and
+    /// the slice was put at a multiple of 2^14.
+    #[test]
+    fn a_slice_lies_at_a_multiple_of_the_alignment_its_entry_names() {
+        let slices = [
+            (CPU_TYPE_X86_64, 3, 12, vec![1u8; 10]),
+            (CPU_TYPE_ARM64, 0, 15, vec![2u8; 10]),
+            (CPU_TYPE_ARM64, 2, 14, vec![3u8; 10]),
+        ];
+        let fat = build_fat_binary(&slices).unwrap();
+        let read = parse_fat_header(&fat).unwrap();
+        let places: Vec<(usize, u32)> = read.iter().map(|s| (s.offset, s.align)).collect();
+        assert_eq!(places, [(0x1000, 12), (0x8000, 15), (0xC000, 14)]);
+        for (slice, (.., data)) in read.iter().zip(&slices) {
+            assert_eq!(fat[slice.offset..slice.offset + slice.size], data[..]);
+        }
+    }
+
+    /// `lipo` writes no alignment above 2^15 and takes none, and a file that names a
+    /// larger one would be padded by as much: by gigabytes, for a number in a header.
+    #[test]
+    fn an_alignment_above_what_a_universal_binary_has_is_refused() {
+        let with_align = |align: u32| {
+            let mut data = vec![0u8; 48];
+            data[0..4].copy_from_slice(&0xCAFEBABEu32.to_be_bytes());
+            data[4..8].copy_from_slice(&1u32.to_be_bytes());
+            data[8..12].copy_from_slice(&0x01000007u32.to_be_bytes());
+            data[12..16].copy_from_slice(&3u32.to_be_bytes());
+            data[16..20].copy_from_slice(&28u32.to_be_bytes());
+            data[20..24].copy_from_slice(&16u32.to_be_bytes());
+            data[24..28].copy_from_slice(&align.to_be_bytes());
+            parse_fat_header(&data)
+        };
+        assert_eq!(with_align(15).unwrap()[0].align, 15);
+        for align in [16, 31, 64, u32::MAX] {
+            let refused = with_align(align).unwrap_err().to_string();
+            assert!(refused.contains("alignment"), "{align}: {refused}");
+        }
     }
 
     #[test]
