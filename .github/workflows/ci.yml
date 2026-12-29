@@ -314,7 +314,14 @@ jobs:
       # collector, a nil-pointer panic that is recovered from (the Go runtime knows such a
       # fault by the address of the instruction), and the self-check of FIPS 140 mode,
       # whose sum the rewrite makes again. The test suite rewrites Go programs for macOS
-      # and reads them again; this is where one is run.
+      # and reads them again; this is where one is run. The image has no Go on its path,
+      # so one is set up first.
+      - uses: actions/setup-go@v7
+        if: ${{ !cancelled() }}
+        with:
+          go-version: stable
+          cache: false
+
       - name: "Mach-O: a Go program runs after the rewrite"
         if: ${{ !cancelled() }}
         run: |
