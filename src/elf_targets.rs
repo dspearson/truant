@@ -587,6 +587,15 @@ fn collect_in(
             }
         }
     }
+    // The record of a signal frame names code, but not where its routine begins (see
+    // `UnwindInfo::signal_frames`). Its start is a place that no patch reaches over, like
+    // the start of any record, and nothing more: the code is not followed from there, and
+    // no function is taken to begin there.
+    for &(start, _end) in &unwind.signal_frames {
+        if add_seed(&mut hints, start) {
+            hints.stats.fde_starts += 1;
+        }
+    }
     for &pad in &unwind.landing_pads {
         if text.contains(pad) {
             hints.certain.insert(pad);
@@ -921,6 +930,7 @@ fn function_ranges(
             (start, end)
         })
         .chain(unwind.functions.iter().copied())
+        .chain(unwind.signal_frames.iter().copied())
         .chain(go.iter().copied())
         .filter_map(|range| clip(range, text))
         .collect()
@@ -1164,12 +1174,23 @@ struct Cie {
     fde_enc: u8,
     lsda_enc: u8,
     has_aug_data: bool,
+    /// The records under it describe a signal frame (`S`).
+    signal_frame: bool,
 }
 
 #[derive(Default)]
 struct UnwindInfo {
     /// (start, end) of every function with an FDE.
     functions: Vec<(u64, u64)>,
+    /// (start, end) of every FDE that describes a signal frame (a CIE with `S`): the
+    /// routine that a signal handler returns into. Such a record may begin in front of
+    /// its routine. The return address of the handler is the first byte of the routine,
+    /// and an unwinder that does not know the mark looks a return address up one byte in
+    /// front of it, where a call would stand; so that it finds the record, glibc begins
+    /// the one of `__restore_rt` one byte early, in the padding. The range is code that
+    /// the file names. Its start is no start of a function, and no place where an
+    /// instruction is known to begin.
+    signal_frames: Vec<(u64, u64)>,
     landing_pads: Vec<u64>,
 }
 
@@ -1193,6 +1214,7 @@ fn parse_cie(rec: &[u8]) -> Option<Cie> {
         fde_enc: 0x00,
         lsda_enc: DW_EH_PE_OMIT,
         has_aug_data: false,
+        signal_frame: false,
     };
     if aug.first() == Some(&b'z') {
         cie.has_aug_data = true;
@@ -1205,7 +1227,8 @@ fn parse_cie(rec: &[u8]) -> Option<Cie> {
                     let enc = r.u8()?;
                     read_encoded(&mut r, enc); // personality pointer: advance only
                 }
-                b'S' | b'B' => {}
+                b'S' => cie.signal_frame = true,
+                b'B' => {}
                 _ => break,
             }
         }
@@ -1281,7 +1304,12 @@ fn parse_fde(rec: &[u8], rec_va: u64, cie: Cie, image: &dyn ImageView, out: &mut
     let Some(range) = read_encoded(&mut r, cie.fde_enc & 0x0f) else {
         return;
     };
-    out.functions.push((start, start.wrapping_add(range)));
+    let covered = (start, start.wrapping_add(range));
+    if cie.signal_frame {
+        out.signal_frames.push(covered);
+    } else {
+        out.functions.push(covered);
+    }
 
     if cie.has_aug_data
         && r.uleb().is_some()
@@ -1620,6 +1648,7 @@ mod tests {
             fde_enc: 0x1b,
             lsda_enc: 0x1b,
             has_aug_data: true,
+            signal_frame: false,
         };
         let mut out = UnwindInfo::default();
         parse_fde(&rec, rec_va, cie, &image, &mut out);
@@ -1669,13 +1698,20 @@ mod tests {
     /// An .eh_frame section placed at `sec_va`: one CIE ("zR": FDE encoding pcrel|sdata4) and one
     /// FDE with no LSDA, for a function at 0x401000 that is 0x40 bytes long.
     fn sample_eh_frame(sec_va: u64) -> Vec<u8> {
+        eh_frame_under(sec_va, b"zR")
+    }
+
+    /// [`sample_eh_frame`] with the augmentation string `augmentation` in its CIE: "zR", and
+    /// behind it letters that take no data.
+    fn eh_frame_under(sec_va: u64, augmentation: &[u8]) -> Vec<u8> {
         let mut sec = Vec::new();
         // CIE
         let cie_body: Vec<u8> = {
             let mut b = Vec::new();
             b.extend_from_slice(&0u32.to_le_bytes()); // id = 0
             b.push(1); // version
-            b.extend_from_slice(b"zR\0");
+            b.extend_from_slice(augmentation);
+            b.push(0);
             b.push(1); // code align
             b.push(0x78); // data align -8
             b.push(16); // return address register
@@ -1718,7 +1754,24 @@ mod tests {
         let mut out = UnwindInfo::default();
         parse_eh_frame(&sec, sec_va, &image, &mut out);
         assert_eq!(out.functions, vec![(0x401000, 0x401040)]);
+        assert!(out.signal_frames.is_empty());
         assert!(out.landing_pads.is_empty());
+    }
+
+    #[test]
+    fn the_record_of_a_signal_frame_is_not_among_the_functions() {
+        // What glibc writes for `__restore_rt`: a CIE "zRS", and under it a record that
+        // begins one byte in front of the routine.
+        let sec_va = 0x402000u64;
+        let sec = eh_frame_under(sec_va, b"zRS");
+        let image = Flat {
+            base: 0,
+            bytes: Vec::new(),
+        };
+        let mut out = UnwindInfo::default();
+        parse_eh_frame(&sec, sec_va, &image, &mut out);
+        assert!(out.functions.is_empty(), "{:x?}", out.functions);
+        assert_eq!(out.signal_frames, [(0x401000, 0x401040)]);
     }
 
     #[test]

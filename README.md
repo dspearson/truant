@@ -559,6 +559,11 @@ Things to know:
   signal frame by exactly those nine bytes when nothing else tells them (a stripped file;
   musl has no unwind information for the routine). With the patch that used to go over them, a
   debugger's backtrace out of a signal handler of a stripped static program went astray.
+  The unwind record of such a routine (one under a CIE with `S`) may begin in front of it:
+  glibc begins the record of `__restore_rt` one byte early, in the padding, for unwinders that
+  look a return address up one byte in front of it. What the record covers is code, and no
+  patch reaches over its start, but no function is taken to begin there and the code is not
+  followed from there.
 - An instruction that the loader relocates stays where it is. Code that is not
   position-independent has addresses in its instructions (`movabs $table, %rdx`). A library or
   a position-independent program made of such code carries the mark `DT_TEXTREL`, and the
@@ -1436,7 +1441,7 @@ behind a pipe from being started.
 | `tables_in_text_e2e` | A jump table and a table of constants inside the function that reads them through an address it takes, in a program that is loaded anywhere and in one that is not: the same results after the rewrite, and a hook over the table is refused |
 | `constants_in_code_e2e` | A function that reads a constant out of one of its own instructions, as the builtins of V8 do, and one with a constant behind its `ret`: the same results after the rewrite, natively and as a Windows program under Wine; a hook over such a constant is refused |
 | `dotnet_runtime_e2e` | The runtime of .NET, when one of the version this was tried with and its SDK are installed: a C# program gives the same output on a private copy of the runtime before and after the rewrite of `libcoreclr.so`, `libclrjit.so` and `libSystem.Native.so` (also for null references that are found by a fault inside a helper of the runtime); a hook into a write barrier template is refused; the same program published as a single file with the runtime linked into it, and compiled ahead of time (when the packs for that are in the package cache), gives the same output after the rewrite; a small C program that knows a fault by its address, as those runtimes do, still finds it, also where the reference is in R14, and a read of its frame through RBP holds no patch back |
-| `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed) |
+| `signal_frame_e2e` | The signal return trampoline of a statically linked glibc and musl keeps its bytes and handlers still return through it; a debugger's backtrace out of a signal handler of a stripped static program is the same before and after (when gdb and musl-gcc are installed); a return routine of the program's own, with an unwind record that begins one byte in front of it as the one of glibc does, has its patch and handlers return through it |
 | `persistent_e2e`, `forkserver_e2e`, `shared_object_init_e2e`, `afl_compat_e2e` | Persistent mode and the forkserver, driven by a stand-in for afl-fuzz and (when installed) by real AFL++; the init code of a library, wherever the map's variable is in the environment and whichever dynamic section the loader reads; libraries with an entry point (a plug-in as older versions of GNU ld linked it, one that needs nothing, one that offers no function, one that can also be run) are rewritten as libraries, and a static PIE without the marks of a program as a program |
 | `shared_object_unload_e2e` | A rewritten library that a program loads and unloads in a loop: the coverage map goes away with it every time, also a map bigger than 64 KiB, also after `strip` |
 | `validate_e2e` | `--validate`: the time limit, the shared-memory segment being removed after a normal exit, a crash and a timeout, and a program with a handler from a library |
