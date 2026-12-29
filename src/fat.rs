@@ -185,7 +185,10 @@ struct Companions {
 }
 
 /// The name a slice's companion library gets next to `final_output`: the library was
-/// created as `<slice output><suffix>` and becomes `<final output>[.<arch>]<suffix>`.
+/// created as `<slice output><suffix>` and becomes `<final output>[.<arch>]<suffix>`, as an
+/// absolute path like that of every other companion (the loader looks a bare file name up
+/// in the library path and a relative directory in the working directory: a path that is
+/// only right from one directory is a trap for the user who copies the hint).
 fn companion_destination(
     final_output: &Path,
     slice_output: &Path,
@@ -201,7 +204,8 @@ fn companion_destination(
         name.push(arch);
     }
     name.push(suffix);
-    Some(final_output.with_file_name(name))
+    let destination = final_output.with_file_name(name);
+    Some(std::path::absolute(&destination).unwrap_or(destination))
 }
 
 impl Companions {
@@ -245,12 +249,15 @@ impl Companions {
         }
     }
 
-    /// Copy the libraries to their final places.
+    /// Put the libraries in their final places, each whole or not at all: a library that
+    /// had the name stays as it is until the new one is complete, and is not written into.
     fn install(&self) -> Result<()> {
         for (from, to) in &self.keep {
-            std::fs::copy(from, to).with_context(|| {
+            let library = std::fs::read(from)
+                .with_context(|| format!("failed to read companion library {}", from.display()))?;
+            crate::write_output(to, &library).with_context(|| {
                 format!(
-                    "failed to copy companion library {} to {}",
+                    "failed to put companion library {} in place at {}",
                     from.display(),
                     to.display()
                 )
@@ -627,6 +634,70 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// The library of an output that is named by a relative path is named by an absolute
+    /// one: the hint that is printed with it has to hold from every directory.
+    #[test]
+    fn a_companion_of_a_universal_binary_is_named_by_an_absolute_path() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            companion_destination(
+                Path::new("app.out"),
+                Path::new("/work/slice0"),
+                Path::new("/work/slice0.heap_san.dylib"),
+                None
+            ),
+            Some(here.join("app.out.heap_san.dylib"))
+        );
+        assert_eq!(
+            companion_destination(
+                Path::new("to/app.out"),
+                Path::new("/work/slice1"),
+                Path::new("/work/slice1.hook_preload.dylib"),
+                Some("arm64")
+            ),
+            Some(here.join("to/app.out.arm64.hook_preload.dylib"))
+        );
+    }
+
+    /// A library takes its place whole: the one that had the name is replaced, not written
+    /// into. (Its other name, here a hard link, keeps what it had.)
+    #[test]
+    fn a_companion_of_a_universal_binary_takes_its_place_whole() {
+        let work = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let final_output = out_dir.path().join("app");
+        let before = out_dir.path().join("app.heap_san.dylib");
+        let other_name = out_dir.path().join("the library before");
+        std::fs::write(&before, "the library before").unwrap();
+        std::fs::hard_link(&before, &other_name).unwrap();
+
+        let slice = FatSlice {
+            cpu_type: CPU_TYPE_ARM64,
+            cpu_subtype: 0,
+            offset: 0,
+            size: 0,
+            align: 14,
+        };
+        let slice_output = work.path().join("slice0");
+        let result = slice_result(&slice_output, false, true);
+        std::fs::write(result.preload_lib_path.as_ref().unwrap(), "a new library").unwrap();
+        let mut companions = Companions::default();
+        companions.record(&result, &slice_output, &final_output, &slice);
+        companions.install().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&before).unwrap(), "a new library");
+        assert_eq!(
+            std::fs::read_to_string(&other_name).unwrap(),
+            "the library before"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(out_dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["app.heap_san.dylib", "the library before"]);
     }
 
     fn slice_result(slice_output: &Path, hook: bool, heap: bool) -> RewriteResult {
