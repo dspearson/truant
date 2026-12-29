@@ -20,6 +20,8 @@
 //! passes on the same file cannot be searched with.
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 use crate::{CpuArchitecture, PatchFilter, PlannedPatch};
 
@@ -331,6 +333,36 @@ impl<E, F: FnMut(&Trial) -> Result<bool, E>> Asked<'_, F> {
     }
 }
 
+/// The shell that runs the test line of a search, as it is named to the user.
+pub const TEST_SHELL: &str = if cfg!(windows) { "cmd /S /C" } else { "sh -c" };
+
+/// The command that runs the test line `command` of a search on the program at `file`:
+/// the shell with the line, the path of the program in `TRUANT_REWRITTEN`, and nothing to
+/// read.
+///
+/// On Windows the shell is `cmd`, which reads its command line itself. An argument is
+/// handed to a program with a backslash in front of every quote in it, which a program
+/// written in C takes off again and `cmd` does not: a line with a quote in it would not
+/// reach `cmd` as it was written. So the line is put on the command line as it is,
+/// between one pair of quotes, and `/S` has `cmd` take off exactly that pair.
+pub fn test_command(command: &str, file: &Path) -> Command {
+    #[cfg(windows)]
+    let mut test = {
+        use std::os::windows::process::CommandExt;
+        let mut test = Command::new("cmd");
+        test.args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
+        test
+    };
+    #[cfg(not(windows))]
+    let mut test = {
+        let mut test = Command::new("sh");
+        test.arg("-c").arg(command);
+        test
+    };
+    test.env("TRUANT_REWRITTEN", file).stdin(Stdio::null());
+    test
+}
+
 /// The bytes of the original program that `patch` replaces, and the instructions they
 /// are: one line with the address and the bytes, and one line for every instruction.
 /// `image` is the input file.
@@ -421,6 +453,55 @@ fn aarch64_instructions(_bytes: &[u8], _va: u64) -> Vec<(u64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How the test line `command` ends on the program at `file`.
+    fn status_of(command: &str, file: &Path) -> Option<i32> {
+        test_command(command, file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("the shell runs")
+            .code()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_test_line_is_run_by_the_shell_as_it_was_written() {
+        let line = r#"test "$TRUANT_REWRITTEN" = "a program" || exit 7"#;
+        assert_eq!(status_of(line, Path::new("a program")), Some(0));
+        assert_eq!(status_of(line, Path::new("another")), Some(7));
+    }
+
+    /// `cmd` reads its command line itself. It knows nothing of the `\"` that stands for
+    /// a quote in the command line of a program written in C, which is how an argument
+    /// with a quote in it is handed to a program: a line with a quote in it reached `cmd`
+    /// with a backslash in front of each, and what stood between the quotes was no path
+    /// any more. A path with a space in it has to stand between quotes.
+    #[cfg(windows)]
+    #[test]
+    fn a_test_line_is_run_by_the_shell_as_it_was_written() {
+        // A program that is there, and that ends well when it is asked for its tests:
+        // this one.
+        let me = std::env::current_exe().expect("the program of the tests");
+        assert_eq!(status_of(r#""%TRUANT_REWRITTEN%" --list"#, &me), Some(0));
+        // The status of the line is the status of what it runs.
+        assert_eq!(status_of(r#""%ComSpec%" /C exit 5"#, &me), Some(5));
+        // And what stands between quotes is compared as it stands.
+        let line = r#"if "%TRUANT_REWRITTEN%"=="a program" (exit /B 0) else (exit /B 7)"#;
+        assert_eq!(status_of(line, Path::new("a program")), Some(0));
+        assert_eq!(status_of(line, Path::new("another")), Some(7));
+        // The line is read as one that is typed: a program at a path with a space in it
+        // runs when the path stands between quotes, and is not found when it does not.
+        // (Without `/S`, `cmd` keeps the quotes around a line that is nothing but the
+        // name of a program, and runs it.)
+        let shell = std::env::var_os("ComSpec").expect("ComSpec");
+        let dir = tempfile::tempdir().expect("a directory");
+        let spaced = dir.path().join("a shell.exe");
+        std::fs::copy(&shell, &spaced).expect("a copy of the shell");
+        let spaced = spaced.to_str().expect("a path in UTF-8");
+        assert_eq!(status_of(&format!(r#""{spaced}" /C exit 5"#), &me), Some(5));
+        assert_ne!(status_of(spaced, &me), Some(0));
+    }
 
     /// A program with `blocks` that fails as `breaks` says of the blocks that are patched.
     /// Every trial is checked: its filter lets through blocks of the plan only, and as

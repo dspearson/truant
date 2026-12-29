@@ -391,10 +391,11 @@ left.
 truant target -o target.cov --only 0x401000-0x420000 --exclude 0x40a3f0
 ```
 
-`--bisect COMMAND` does that halving. COMMAND is a line for the shell (`sh -c`) that says with
-its exit status whether the program at the path of `--output` works (0) or does not; the path
-is in `TRUANT_REWRITTEN` as well. truant puts the original there first (as a rewrite is put
-there: a new file in place of what the name stood for, with the permissions of an output),
+`--bisect COMMAND` does that halving. COMMAND is a line for the shell (`sh -c`; on Windows
+`cmd /S /C`, which reads the line as one that is typed) that says with its exit status whether
+the program at the path of `--output` works (0) or does not; the path is in `TRUANT_REWRITTEN`
+as well (`%TRUANT_REWRITTEN%` for `cmd`). truant puts the original there first (as a rewrite is
+put there: a new file in place of what the name stood for, with the permissions of an output),
 which has to pass, then
 the rewrite with every block patched, which has to fail, and after that rewrites with ever fewer
 blocks patched: it looks for the shortest run of blocks from the first one on with which the

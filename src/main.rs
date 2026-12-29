@@ -486,21 +486,16 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
 /// What the command prints is shown only when `show` is set.
 fn run_test(command: &str, file: &Path, show: bool) -> Result<std::process::ExitStatus> {
     use std::process::Stdio;
-    let (shell, flag) = if cfg!(windows) {
-        ("cmd", "/C")
-    } else {
-        ("sh", "-c")
-    };
-    let mut test = std::process::Command::new(shell);
-    test.arg(flag)
-        .arg(command)
-        .env("TRUANT_REWRITTEN", file)
-        .stdin(Stdio::null());
+    let mut test = truant::bisect::test_command(command, file);
     if !show {
         test.stdout(Stdio::null()).stderr(Stdio::null());
     }
-    test.status()
-        .with_context(|| format!("failed to run the test command with `{shell} {flag}`"))
+    test.status().with_context(|| {
+        format!(
+            "failed to run the test command with `{}`",
+            truant::bisect::TEST_SHELL
+        )
+    })
 }
 
 /// Find the coverage patch with which the program at `config.input` fails the test
