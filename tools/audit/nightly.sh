@@ -13,6 +13,8 @@
 #                    --version and --help (default 250; 0 leaves the check out, which is
 #                    right wherever starting any program of /usr/bin is not harmless)
 #   NIGHTLY_TIMEOUT  seconds one run of a runtime may take (default 300)
+#   NIGHTLY_SEEDS    "FIRST COUNT": the programs that the differential check makes at
+#                    random (default: 50 from a number of the day on, others every night)
 #   NIGHTLY_ONLY     names of the checks to run, separated by spaces (default: all)
 here=$(dirname "$(readlink -f "$0")")
 . "$here/lib.sh"
@@ -92,6 +94,26 @@ if wanted sweeps; then
         say PASS sweeps "a hook on every function of ls and sort, three kinds: 0 behave differently, $refused hooks refused"
     else
         say FAIL sweeps "$wrong hooked programs behave differently: see $W/sweeps.txt"
+    fi
+fi
+
+# Programs made at random, each built several ways, rewritten and compared with the
+# original: checks/differential.py. They are other programs every night; the line says
+# from which seed on, and with that the same programs are made again.
+if wanted differential; then
+    if command -v gcc > /dev/null; then
+        read -r first count <<< "${NIGHTLY_SEEDS:-$(($(date -u +%s) / 86400 * 1000)) 50}"
+        DIFF_OUT="$W/differential" python3 -I "$here/checks/differential.py" "$T" "$first" "$count" 4 \
+            > "$W/differential.txt" 2>&1
+        status=$?
+        last=$(tail -n 1 "$W/differential.txt")
+        if [ "$status" = 0 ]; then
+            say PASS differential "$count programs made at random, seeds from $first on: $last"
+        else
+            say FAIL differential "seeds $first to $((first + count - 1)): $last: see $W/differential.txt"
+        fi
+    else
+        say SKIP differential "gcc is not installed"
     fi
 fi
 

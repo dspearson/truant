@@ -34,8 +34,10 @@ them inside `capped.sh`, with a release build of truant.
 | `workloads.py TRUANT WORKDIR` | 51 deterministic jobs through 47 rewritten system programs (interpreters running scripts, compressors, git, openssl): status, stdout and stderr must be the bytes of the original. |
 | `bulk.py TRUANT [N]` | Rewrites N programs of `/usr/bin` and compares `--version` / `--help`. Only on a machine where running every program of `/usr/bin` is harmless: on a desktop, programs that abort without a display each raise a crash report unless the core limit is one byte. |
 | `run-sweeps.sh TRUANT WORKDIR` | A do-nothing hook on every function of `ls` and `sort` (`fde_funcs.py` lists them, `sweep.py` runs them), in the three hook modes, without and with coverage. Refusals with a reason are counted apart from programs that behave differently. |
+| `differential.py TRUANT [FIRST] [COUNT] [BUILDS]` | No real programs, but programs made at random: every seed gives one C program (switches, loops, calls through tables, computed gotos, `setjmp`, a signal, threads in a third of them; what it prints is defined), which is built BUILDS ways out of gcc and clang, `-O0` to `-O3` and `-Os`, the four kinds of link, with and without unwind tables, stripped, with link-time optimisation, with musl. Each build is rewritten with coverage and has to end and print as the original does; on x86-64, one with symbols is rewritten once more with a do-nothing hook in front of every function that takes one. What differs is kept under `$DIFF_OUT`. During the audit, 860 programs in 3,692 builds showed no difference. |
 
-`nightly.sh TRUANT [WORKDIR]` runs the three of them and, with a fixed script each
+`nightly.sh TRUANT [WORKDIR]` runs the four of them (the last over 50 programs that are
+others every night: the line of the check names the first seed) and, with a fixed script each
 (`checks/runtimes/`), the language runtimes that are installed: Node, Ruby and LuaJIT
 (the library of each is rewritten), bun, and SBCL (the runtime; the Lisp it runs is in a
 core file). It prints one line for every check, `PASS`, `FAIL`, or `SKIP` when what the check

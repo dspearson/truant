@@ -1,9 +1,10 @@
 name: nightly
 
 # The checks on real programs (tools/audit/nightly.sh): system programs, a hook on every
-# function of two of them, and the language runtimes that are installed, each rewritten
-# and compared with the original. They take longer than the test suite and depend on what
-# the runner has installed, so they run on a schedule and by hand, not for every push.
+# function of two of them, the language runtimes that are installed, and programs made at
+# random, each rewritten and compared with the original. They take longer than the test
+# suite and depend on what the runner has installed, so they run on a schedule and by
+# hand, not for every push.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -22,8 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Runtimes to rewrite
-        run: sudo apt-get update && sudo apt-get install -y nodejs ruby sbcl
+      - name: Runtimes to rewrite, and a second C library to build with
+        run: sudo apt-get update && sudo apt-get install -y nodejs ruby sbcl musl-tools
       - run: cargo build --release
       - name: The checks
         run: |
