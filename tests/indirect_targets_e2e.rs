@@ -350,13 +350,19 @@ fn a_code_pointer_in_the_packed_relocations_is_not_clobbered() {
 
 /// A function that is chosen when the program starts (an IFUNC), local to the file. The
 /// loader calls the routine that chooses, which one relocation names: one of the PLT,
-/// since the function is called through it.
+/// since the function is called through it. (`stir` is there for its size: stripped, and
+/// without unwind tables, the file names less than half of its text, whatever the start
+/// files of the C library bring.)
 #[cfg(target_arch = "x86_64")]
 const LOCAL_IFUNC_SRC: &str = r#"
 static int forty_two(void) { return 42; }
 static int (*choose(void))(void) { return forty_two; }
 static int answer(void) __attribute__((ifunc("choose")));
-int main(void) { return answer() == 42 ? 0 : 1; }
+volatile unsigned v = 1;
+#define S v = v * 31u + 7u;
+#define S8 S S S S S S S S
+__attribute__((noinline)) static unsigned stir(void) { S8 S8 S8 S8 S8 S8 S8 S8 return v; }
+int main(void) { return answer() == 42 && stir() != 0 ? 0 : 1; }
 "#;
 
 /// The relocations of the PLT were not read. In a stripped file without unwind tables
@@ -410,6 +416,21 @@ fn a_routine_that_a_relocation_of_the_plt_names_is_an_entry() {
         .status()
         .expect("strip");
     assert!(strip.success());
+    // And it names few of its functions: where a file names most of them, what lies
+    // between them is left alone, whether something is known to enter it or not.
+    let image = std::fs::read(&original).unwrap();
+    let elf = goblin::elf::Elf::parse(&image).unwrap();
+    let text = elf
+        .section_headers
+        .iter()
+        .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".text"))
+        .expect("a .text section");
+    let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
+    let named = truant::elf_targets::named_function_ranges(&image, start, end);
+    assert!(
+        truant::elf_targets::between_functions(named, start, end).is_none(),
+        "the file names half of its text or more"
+    );
     let rewritten = dir.path().join("ifunc.cov");
     let result = rewrite_coverage(&original, &rewritten);
     for (what, va) in [
