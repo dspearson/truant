@@ -34,6 +34,7 @@ use common::*;
 
 const RUNTIME_SRC: &str = include_str!("fixtures/go_runtime.go");
 const NIL_SRC: &str = include_str!("fixtures/go_nil_recover.go");
+const FIPS_SRC: &str = include_str!("fixtures/go_fips.go");
 
 /// Go programs start threads and collect garbage; on a loaded machine that takes a while.
 const LIMIT: Duration = Duration::from_secs(180);
@@ -550,5 +551,247 @@ fn a_go_program_for_macos_is_rewritten() {
             );
             assert!(output[range.clone()] == data[range], "{arch}: its contents");
         }
+    }
+}
+
+/// The same program as `fixtures/go_fips.go` with a call into C code, which makes the system
+/// linker put it together: the Go linker makes the sum once more behind that linker, from
+/// the file.
+const FIPS_WITH_C_SRC: &str = r#"//go:debug fips140=on
+package main
+
+/*
+static int twice(int x) { return 2 * x; }
+*/
+import "C"
+
+import (
+	"crypto/fips140"
+	"crypto/sha256"
+	"fmt"
+	"os"
+)
+
+func main() {
+	text := "truant"
+	if len(os.Args) > 1 {
+		text = os.Args[1]
+	}
+	fmt.Printf("fips140 %v %x %d\n", fips140.Enabled(), sha256.Sum256([]byte(text)), int(C.twice(21)))
+}
+"#;
+
+/// True if the Go toolchain knows FIPS 140 mode, which came with Go 1.24; prints a note
+/// otherwise.
+fn go_has_fips_mode() -> bool {
+    let version = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    // "go version go1.27.4 linux/amd64"
+    let release = version
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("go1."))
+        .and_then(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse::<u32>()
+                .ok()
+        });
+    let has = release.is_some_and(|minor| minor >= 24);
+    if !has {
+        eprintln!(
+            "SKIP: FIPS 140 mode came with Go 1.24, and this is `{}`",
+            version.trim()
+        );
+    }
+    has
+}
+
+/// The program says that it runs in FIPS 140 mode: otherwise the test would show nothing.
+fn assert_in_fips_mode(original: &Outcome, what: &str) {
+    assert!(
+        original.code == Some(0)
+            && String::from_utf8_lossy(&original.stdout).starts_with("fips140 true "),
+        "{what}: the original does not run in FIPS 140 mode: {}",
+        original.describe()
+    );
+}
+
+/// A Go program in FIPS 140 mode checks the code and the data of its cryptographic module
+/// at its start, against a sum that its linker made. A patch in that code changes the sum:
+/// the rewritten program ended there with `fips140: verification mismatch`. The rewrite
+/// makes the sum again when it has written its patches, as the linker does.
+#[test]
+fn a_go_program_in_fips_mode_runs_as_before() {
+    if !require_go() || !go_has_fips_mode() {
+        return;
+    }
+    for (name, flags) in BUILDS {
+        let dir = test_dir();
+        let original = compile_go(dir.path(), "go_fips", FIPS_SRC, None, flags);
+        assert_in_fips_mode(&run_capture_with_limit(&original, &[], LIMIT), name);
+        let rewritten = dir.path().join("go_fips.cov");
+        let result = rewrite_coverage(&original, &rewritten);
+        assert!(result.blocks_instrumented > 5000, "{name}");
+        assert_same(&original, &rewritten, &[], name);
+        assert_same(&original, &rewritten, &["another text"], name);
+
+        // The image that is handed back in memory has the sum made again as well.
+        let config = coverage_config(Path::new(""), Path::new(""));
+        let image = truant::rewrite_bytes(std::fs::read(&original).unwrap(), &config).unwrap();
+        let in_memory = dir.path().join("go_fips.mem");
+        std::fs::write(&in_memory, &image.data).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&in_memory, mode).unwrap();
+        assert_same(&original, &in_memory, &[], name);
+    }
+}
+
+/// The same for a program that the system linker put together, at a fixed address and as
+/// a position-independent program.
+#[test]
+fn a_go_program_in_fips_mode_that_calls_c_runs_as_before() {
+    if !require_go() || !go_has_fips_mode() || !require_tools(&["gcc"]) {
+        return;
+    }
+    for (name, flags) in [("plain", &[][..]), ("pie", &["-buildmode=pie"])] {
+        let dir = test_dir();
+        let original = compile_go_with_c(dir.path(), "go_fips_c", FIPS_WITH_C_SRC, flags);
+        assert_in_fips_mode(&run_capture_with_limit(&original, &[], LIMIT), name);
+        let rewritten = dir.path().join("go_fips_c.cov");
+        let result = rewrite_coverage(&original, &rewritten);
+        assert!(result.blocks_instrumented > 5000, "{name}");
+        assert_same(&original, &rewritten, &[], name);
+    }
+}
+
+/// The same for Windows: the record lies in the data of the program there, with addresses
+/// that count from where the image is meant to be loaded.
+#[test]
+fn a_go_program_for_windows_in_fips_mode_runs_as_before() {
+    if !require_go() || !go_has_fips_mode() {
+        return;
+    }
+    if !wine_available() {
+        eprintln!("SKIP: wine64 is not installed");
+        return;
+    }
+    let dir = test_dir();
+    let target = Some(("windows", "amd64"));
+    let original = compile_go(dir.path(), "go_fips", FIPS_SRC, target, &[]);
+    let rewritten = dir.path().join("go_fips.cov.exe");
+    let result = rewrite_pe(&original, &rewritten);
+    assert!(result.blocks_instrumented > 5000);
+    let want = run_wine_with_limit(&original, &[], &[], LIMIT);
+    assert_in_fips_mode(&want, "windows");
+    let got = run_wine_with_limit(&rewritten, &[], &[], LIMIT);
+    assert!(
+        got.code == want.code && got.stdout == want.stdout && !got.timed_out,
+        "the rewritten program behaves differently\n--- original:\n{}\n--- rewritten:\n{}",
+        want.describe(),
+        got.describe()
+    );
+}
+
+/// What the command-line tool says of `file` when it rewrites it.
+fn said_of(file: &Path, what: &str) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_truant"))
+        .arg(file)
+        .arg("-o")
+        .arg(file.with_extension("cov"))
+        .env("NO_COLOR", "1")
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("run truant");
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{what}: {said}");
+    said
+}
+
+/// What the rewrite says of the self-check: that it made the sum again. It says so only
+/// where it reads the record as the Go linker wrote it, which is where the sum that it makes
+/// of the file as it came is the one in the record. That is so in a file of every kind that
+/// the Go toolchain builds and that is rewritten here, also in those that the tests above
+/// cannot run: for macOS, and for the other machine.
+#[test]
+fn the_sum_of_a_go_program_in_fips_mode_is_made_again_in_a_file_of_every_kind() {
+    if !require_go() || !go_has_fips_mode() {
+        return;
+    }
+    let targets = [
+        ("linux", "amd64"),
+        ("linux", "arm64"),
+        ("windows", "amd64"),
+        ("darwin", "amd64"),
+        ("darwin", "arm64"),
+    ];
+    for target in targets {
+        let what = format!("{}/{}", target.0, target.1);
+        let dir = test_dir();
+        let original = compile_go(dir.path(), "go_fips", FIPS_SRC, Some(target), &[]);
+        let said = said_of(&original, &what);
+        assert!(
+            said.contains("the sum was made again for the rewritten code"),
+            "{what}: {said}"
+        );
+        assert!(!said.contains("not understood"), "{what}: {said}");
+        assert!(!said.contains("could not be made again"), "{what}: {said}");
+    }
+}
+
+/// A file that holds a record which is not understood: the sixteen bytes that begin one, a
+/// sum that is not the one of the file, and the pointer of a record to itself. The rewrite
+/// says so, because a Go program would end at its start in FIPS 140 mode then. Without that
+/// pointer the bytes are no record (a program that deals with such records has them in its
+/// data), and nothing is said. Nor is it of a program for 32-bit Windows, which has no such
+/// record at all: the Go toolchain makes none there.
+#[test]
+fn a_record_that_is_not_understood_is_spoken_of() {
+    // The magic, a sum that is not empty, and the nine pointers: the first is `SELF`.
+    const SRC: &str = r#"
+#include <stdio.h>
+struct record { unsigned char magic[16]; unsigned char sum[32]; const void *pointers[9]; };
+extern const struct record record;
+const struct record record = {
+    "\xff Go fipsinfo \xff", "0123456789abcdef0123456789abcde", { SELF }
+};
+int main(int argc, char **argv) { (void)argv; printf("%d\n", record.sum[argc]); return 0; }
+"#;
+    const ITSELF: &str = "-DSELF=&record";
+    const NOTHING: &str = "-DSELF=0";
+    let check = |file: &Path, what: &str, spoken_of: bool| {
+        let said = said_of(file, what);
+        assert_eq!(
+            said.contains("the record of that sum is not understood"),
+            spoken_of,
+            "{what}: {said}"
+        );
+        assert_eq!(said.contains("FIPS 140"), spoken_of, "{what}: {said}");
+    };
+    // For this machine, at a fixed address: the pointer stands in the file as it is.
+    if require_tools(&["gcc"]) {
+        for (itself, spoken_of) in [(ITSELF, true), (NOTHING, false)] {
+            let dir = test_dir();
+            let flags = ["-O0", "-no-pie", itself];
+            let file = compile_bin_flags(dir.path(), "record", SRC, &flags);
+            check(&file, itself, spoken_of);
+        }
+    }
+    let cases = [
+        (64, ITSELF, true, mingw_available()),
+        (64, NOTHING, false, mingw_available()),
+        (32, ITSELF, false, mingw32_available()),
+    ];
+    for (bits, itself, spoken_of, have) in cases {
+        if !have {
+            eprintln!("SKIP: the MinGW compiler for {bits}-bit Windows is not installed");
+            continue;
+        }
+        let dir = test_dir();
+        let flags = ["-O0", itself];
+        let file = compile_pe_with(dir.path(), "record", SRC, bits, &flags).expect("MinGW");
+        check(&file, &format!("{bits} bits, {itself}"), spoken_of);
     }
 }

@@ -1051,6 +1051,20 @@ What to expect:
 - `--heap-san` and `--sidecar-san` have nothing to work on: a Go program does not allocate
   with `malloc`. On a statically linked Go program, which is what the Go toolchain builds
   without cgo, both are refused.
+- A Go program in FIPS 140 mode (`GODEBUG=fips140=on`, or built to run that way; Go 1.24 and
+  later) checks itself at its start. It makes a sum over the code and the data of its
+  cryptographic module, from its memory, compares it with the one that its linker stored, and
+  ends with `fips140: verification mismatch` if the two differ. A patch in that code changes
+  the sum, and a rewritten program ended there. The Go linker makes the sum when it has
+  written the file, from the file. The rewrite is one more step that changes the code, and it
+  makes the sum again in the same way when its patches are written, and says so. It does that
+  only where it reads the record as the linker wrote it: where the sum of the file as it came,
+  made that way, is the one in the record. That was so in every Go program that was looked
+  at (eight for Linux, with and without C code, and builds for Windows and macOS for both
+  machines). Where it is not, the rewrite warns, and the program ends at its start in that
+  mode as before. Mind what this means: the rewritten program passes its own check with code
+  that its linker did not make. The check then says that the file is as the last tool left
+  it, not that it holds the module that was validated.
 
 ### Heap sanitiser
 
@@ -1407,7 +1421,7 @@ behind a pipe from being started.
 | `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so; the original is put at the output as a new file (a second name of the input keeps the input) with the permissions of an output |
 | `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes; the same where the code that takes them is in another section |
 | `own_address_e2e` | Code that takes the address of its own first instructions: a function that hands itself to another, and a program of the large position-independent model (which finds its GOT that way), built at three optimisation levels, behave as they did |
-| `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics; a C program with a table and a string between its functions, stripped and not |
+| `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics, the self-check of FIPS 140 mode (also with C code, and for Windows; for macOS and for the other machine the sum is made again and nothing is run); a C program with a table and a string between its functions, stripped and not |
 | `rewrite_bytes_e2e`, `persistent_addr_checks` | Damaged ELF, PE and Mach-O input and the replay of fuzzer findings; persistent addresses that must be refused |
 
 The suites that compile a program, rewrite it and run it do so on x86-64 and on AArch64 Linux.

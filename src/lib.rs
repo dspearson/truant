@@ -19,6 +19,7 @@ pub mod elf_targets;
 pub mod error;
 pub mod fat;
 mod fenced;
+mod go_fips;
 mod go_functions;
 pub mod hook_preload;
 pub mod hook_trampoline;
@@ -1231,13 +1232,18 @@ fn rewrite_impl(
         needed_library: elf_hook_companion.as_deref().map(path_bytes),
     };
 
+    // What a Go program checks of its own code when it runs in FIPS 140 mode, as the file
+    // has it now: the sum is made again behind the last change to the image.
+    let go_self_check = go_fips::self_check(&data);
+
     // Data that was appended to the file: see `repeat_appended_data`.
     let appended = ctx
         .appended_data()
         .and_then(|(start, end)| data.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?))
         .map(<[u8]>::to_vec);
 
-    // Only the appended data and the PE companion-DLL step below change the patched image.
+    // Only the appended data, the PE companion-DLL step and the sum of a Go program's
+    // self-check below change the patched image.
     let mut patch_result = patcher
         .patch(&*ctx, &blocks, data, &instrumentation_opts, &resolved_hooks)
         .context("patching failed")?;
@@ -1245,6 +1251,7 @@ fn rewrite_impl(
     // In memory: the validated image is the result.
     if let Some(capture) = capture {
         repeat_appended_data(&mut patch_result.data, appended.as_deref());
+        settle_go_self_check(go_self_check, &mut patch_result.data);
         validate_image(binary_format, &patch_result.data).map_err(TruantError::InvalidOutput)?;
         let result = RewriteResult {
             blocks_instrumented: patch_result.blocks_instrumented,
@@ -1296,6 +1303,7 @@ fn rewrite_impl(
     };
 
     repeat_appended_data(&mut patch_result.data, appended.as_deref());
+    settle_go_self_check(go_self_check, &mut patch_result.data);
 
     // Nothing is built or written for an image that is not sound.
     validate_image(binary_format, &patch_result.data).map_err(TruantError::InvalidOutput)?;
@@ -1442,6 +1450,30 @@ fn path_bytes(path: &Path) -> Vec<u8> {
     #[cfg(not(unix))]
     {
         path.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// Make the sum of a Go program's self-check again for the rewritten image, where the
+/// record of it was understood in the file as it came, and say what was done (see
+/// [`go_fips`]).
+fn settle_go_self_check(known: go_fips::SelfCheck, image: &mut [u8]) {
+    const WHAT: &str = "this Go program checks the code of its cryptographic module against a \
+                        sum when it runs in FIPS 140 mode";
+    const ENDS: &str = "in that mode (`GODEBUG=fips140=on`) the rewritten program ends at its \
+                        start with `fips140: verification mismatch`";
+    match known {
+        go_fips::SelfCheck::Absent => {}
+        go_fips::SelfCheck::Understood { record } => match go_fips::renew(image, record) {
+            Ok(true) => tracing::info!("{WHAT}: the sum was made again for the rewritten code"),
+            Ok(false) => {}
+            Err(why) => tracing::warn!(
+                "{WHAT}, and the sum could not be made again for the rewritten code ({why}): {ENDS}"
+            ),
+        },
+        go_fips::SelfCheck::NotUnderstood(why) => tracing::warn!(
+            "{WHAT}, and the record of that sum is not understood ({why}): {ENDS} if a patch \
+             lies in that code"
+        ),
     }
 }
 
