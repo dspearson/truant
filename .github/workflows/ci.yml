@@ -310,6 +310,86 @@ jobs:
           test "$OUTPUT" = "mac ok"
           echo "PASS: coverage-rewritten Mach-O output correct"
 
+      # A program built by the Go toolchain, rewritten and run: goroutines, the garbage
+      # collector, a nil-pointer panic that is recovered from (the Go runtime knows such a
+      # fault by the address of the instruction), and the self-check of FIPS 140 mode,
+      # whose sum the rewrite makes again. The test suite rewrites Go programs for macOS
+      # and reads them again; this is where one is run.
+      - name: "Mach-O: a Go program runs after the rewrite"
+        if: ${{ !cancelled() }}
+        run: |
+          go version
+          mkdir -p /tmp/go_mac && cd /tmp/go_mac
+          cat > main.go << 'EOF'
+          package main
+
+          import (
+              "crypto/sha256"
+              "fmt"
+              "runtime"
+              "sync"
+          )
+
+          type node struct {
+              next *node
+              v    int
+          }
+
+          func value(p *node) (v int, recovered bool) {
+              defer func() {
+                  if recover() != nil {
+                      recovered = true
+                  }
+              }()
+              return p.v, false
+          }
+
+          func main() {
+              var wg sync.WaitGroup
+              sums := make([]int, 8)
+              for i := range sums {
+                  wg.Add(1)
+                  go func(i int) {
+                      defer wg.Done()
+                      var head *node
+                      for j := 0; j < 20000; j++ {
+                          head = &node{head, j}
+                      }
+                      for n := head; n != nil; n = n.next {
+                          sums[i] += n.v % 7
+                      }
+                  }(i)
+              }
+              wg.Wait()
+              runtime.GC()
+              _, recovered := value(nil)
+              sum := sha256.Sum256([]byte("truant"))
+              fmt.Printf("%d %v %x\n", sums[3], recovered, sum[:4])
+          }
+          EOF
+          printf 'module gomac\n\ngo 1.21\n' > go.mod
+          go build -o gomac .
+          WANT=$(./gomac)
+          "$GITHUB_WORKSPACE/target/debug/truant" gomac -o gomac.out
+          chmod +x gomac.out
+          GOT=$(./gomac.out)
+          test "$GOT" = "$WANT"
+          echo "PASS: the rewritten Go program prints what the original prints: $GOT"
+          # FIPS 140 mode (Go 1.24 and later): the program checks its own code at its
+          # start, and ends there when the sum is not the one in the file.
+          if GODEBUG=fips140=on ./gomac > fips.want 2>&1; then
+            if ! GODEBUG=fips140=on ./gomac.out > fips.got 2>&1; then
+              cat fips.got
+              echo "FAIL: the rewritten Go program does not pass its self-check"
+              exit 1
+            fi
+            cmp fips.want fips.got
+            echo "PASS: the rewritten Go program passes its FIPS 140 self-check"
+          else
+            cat fips.want
+            echo "SKIP: this Go does not run the program in FIPS 140 mode"
+          fi
+
       - name: "Mach-O: replace hook changes the return value"
         if: ${{ !cancelled() }}
         run: |

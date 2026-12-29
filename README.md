@@ -1524,7 +1524,8 @@ What each CI job does:
   programs and compare what they print and return with the originals (a system `ls`, hooks on
   PIE, static and musl binaries, a shared object that is `dlopen`ed).
 - `macos-tests`, `windows-tests`: the unit and hook tests, live rewrites, and a hook that changes a
-  return value.
+  return value. On macOS a program built by the Go toolchain is rewritten and run as well
+  (goroutines, the garbage collector, a recovered nil-pointer panic, FIPS 140 mode).
 - `extended-tests`: everything including the `#[ignore]`d tests (Wine, the AFL++ campaign), with
   Wine, AFL++ and the MinGW compilers for C and C++ installed. It is best effort: a failure there is
   reported but does not fail the workflow.
