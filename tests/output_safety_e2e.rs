@@ -116,7 +116,30 @@ fn entries_behind_the_end_of_a_dynamic_section_stay_dead() {
     );
 }
 
-/// The counts in the result describe what was patched.
+/// Where the branch that stands at `va` goes, if `bytes` begin with the branch of a
+/// coverage patch.
+fn patch_branch_target(bytes: &[u8], va: u64) -> Option<u64> {
+    if cfg!(target_arch = "x86_64") {
+        // jmp rel32, from the end of the instruction
+        let (&opcode, rest) = bytes.split_first()?;
+        let rel = i32::from_le_bytes(*rest.first_chunk()?);
+        (opcode == 0xE9).then(|| (va + 5).wrapping_add_signed(rel.into()))
+    } else {
+        // b imm26, in words from the instruction itself
+        let word = u32::from_le_bytes(*bytes.first_chunk()?);
+        let words = ((word << 6) as i32) >> 6;
+        (word >> 26 == 0b00_0101).then(|| va.wrapping_add_signed(i64::from(words) * 4))
+    }
+}
+
+/// The counts in the result describe what was patched: the plan has one patch for each
+/// block that the result counts, each of them is a branch into the new segment where the
+/// plan says it stands, and no byte of the text changed outside them.
+///
+/// (The bytes that differ between the two files do not count the patches. A branch holds
+/// bytes that the code it replaces holds as well, at places that the layout of the
+/// program decides: one patch is then two stretches of changed bytes, and a patch that
+/// reaches up to the next one is one stretch with it.)
 #[test]
 fn reported_block_counts_match_the_patched_sites() {
     if !require_tools(&["gcc"]) {
@@ -126,32 +149,47 @@ fn reported_block_counts_match_the_patched_sites() {
     let original = compile_bin(dir.path(), "counts", "int main(void) { return 0; }\n");
     let mut dry = coverage_config(&original, &dir.path().join("dry.out"));
     dry.dry_run = true;
-    let detected = truant::rewrite(&dry).unwrap().blocks_instrumented;
+    let planned = truant::rewrite(&dry).unwrap();
 
     let result = rewrite_coverage(&original, &dir.path().join("counts.out"));
     assert_eq!(result.blocks_skipped, 0);
-    assert_eq!(result.blocks_instrumented, detected);
+    assert_eq!(result.blocks_instrumented, planned.blocks_instrumented);
+    assert_eq!(result.patch_plan, planned.patch_plan);
+    assert_eq!(result.patch_plan.len(), result.blocks_instrumented);
 
-    // Count the patched sites in the output: each is a JMP rel32 over a former block.
     let before = std::fs::read(&original).unwrap();
     let after = std::fs::read(dir.path().join("counts.out")).unwrap();
     let ctx = truant::elf::ElfContext::parse(&before).unwrap();
     let text = ctx.text.offset as usize..(ctx.text.offset + ctx.text.size) as usize;
-    let changed_runs = before[text.clone()]
-        .iter()
-        .zip(&after[text])
-        .fold((0usize, false), |(runs, inside), (a, b)| {
-            match (a != b, inside) {
-                (true, false) => (runs + 1, true),
-                (false, _) => (runs, false),
-                (true, true) => (runs, true),
-            }
-        })
-        .0;
+    let segment = result.segment_va..result.segment_va + result.segment_size;
+    let mut patched = vec![false; before.len()];
+    for patch in &result.patch_plan {
+        let at = patch.file_offset as usize..patch.file_offset as usize + patch.len;
+        assert!(
+            text.start <= at.start && at.end <= text.end,
+            "the patch at {:#x} is not in the text",
+            patch.va
+        );
+        assert!(
+            !patched[at.clone()].contains(&true),
+            "the patch at {:#x} shares bytes with the one in front of it",
+            patch.va
+        );
+        let target = patch_branch_target(&after[at.clone()], patch.va);
+        assert!(
+            target.is_some_and(|target| segment.contains(&target)),
+            "the patch at {:#x}: {:x?} is no branch into the new segment (it goes to {target:x?})",
+            patch.va,
+            &after[at.clone()]
+        );
+        patched[at].fill(true);
+    }
+    let strays: Vec<usize> = text
+        .filter(|&at| !patched[at] && before[at] != after[at])
+        .collect();
     assert!(
-        changed_runs <= result.blocks_instrumented,
-        "{changed_runs} patched runs for {} instrumented blocks",
-        result.blocks_instrumented
+        strays.is_empty(),
+        "bytes of the text changed outside every patch, at the file offsets {strays:x?}"
     );
 }
 
