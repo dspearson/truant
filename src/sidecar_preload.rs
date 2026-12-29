@@ -12,9 +12,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
-use crate::preload::{absolute_path, compile_shared_library};
+use crate::companion::{PendingCompanion, absolute_path};
 
 /// C source for the LD_PRELOAD sidecar memory sanitiser (Linux/ELF).
 const SIDECAR_SOURCE: &str = r#"/* truant sidecar memory sanitiser -- LD_PRELOAD ring-buffer logger.
@@ -770,43 +770,27 @@ __attribute__((used)) static const interpose_t interpose_strncpy   __attribute__
 #endif
 "#;
 
-/// Generate the sidecar memory sanitiser preload library.
-///
-/// Writes a C source file next to `output_path`, compiles it with `cc`, and
-/// returns the path to the resulting `.so` (Linux) or `.dylib` (macOS).
-pub fn generate_sidecar_preload_lib(output_path: &Path, is_macho: bool) -> Result<PathBuf> {
+/// Build the sidecar memory sanitiser preload library that is going to stand next to
+/// `output_path`: a `.so` (Linux) or a `.dylib` (macOS). It waits under another name
+/// until it is put in place.
+pub fn build_sidecar_preload_lib(output_path: &Path, is_macho: bool) -> Result<PendingCompanion> {
     let lib_path = absolute_path(&sidecar_preload_lib_path(output_path, is_macho))?;
-    let src_path = lib_path.with_extension("c");
-
     let source = if is_macho {
         SIDECAR_SOURCE_MACOS
     } else {
         SIDECAR_SOURCE
     };
-    std::fs::write(&src_path, source)
-        .with_context(|| format!("failed to write {}", src_path.display()))?;
+    let pending = PendingCompanion::begin("sidecar san preload library", &lib_path)?;
+    pending.compile(source, is_macho)?;
+    Ok(pending)
+}
 
-    let compile_args: &[&str] = if is_macho {
-        &["-dynamiclib", "-O2"]
-    } else {
-        &["-shared", "-fPIC", "-O2"]
-    };
-    // dlsym lives in libdl on older glibc; a library only counts when it follows the source.
-    let compiled = compile_shared_library(
-        "sidecar san preload library",
-        compile_args,
-        &["-ldl"],
-        &lib_path,
-        &src_path,
-    );
-    let _ = std::fs::remove_file(&src_path);
-    compiled?;
-    tracing::info!(
-        "sidecar san: compiled preload library {} ({} bytes)",
-        lib_path.display(),
-        std::fs::metadata(&lib_path).map(|m| m.len()).unwrap_or(0),
-    );
-    Ok(lib_path)
+/// Generate the sidecar memory sanitiser preload library.
+///
+/// Builds it ([`build_sidecar_preload_lib`]) and puts it in place at once. Returns the
+/// path to the resulting `.so` (Linux) or `.dylib` (macOS).
+pub fn generate_sidecar_preload_lib(output_path: &Path, is_macho: bool) -> Result<PathBuf> {
+    build_sidecar_preload_lib(output_path, is_macho)?.put_in_place()
 }
 
 /// Compute the path for the sidecar preload library based on the rewritten binary path.

@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::companion::{PendingCompanion, absolute_path};
+
 /// C source for the LD_PRELOAD heap sanitiser (Linux/ELF).
 ///
 /// Uses raw syscalls via `syscall()` — the libc wrapper is a thin shim that
@@ -905,98 +907,27 @@ __attribute__((used)) static const interpose_t interpose_posix_memalign
 #endif
 "#;
 
-/// Generate the heap sanitiser shared library (preload-based).
-///
-/// Writes a C source file next to `output_path`, compiles it with `cc`, and
-/// returns the path to the resulting `.so` (Linux) or `.dylib` (macOS).
-pub fn generate_preload_lib(output_path: &Path, is_macho: bool) -> Result<PathBuf> {
+/// Build the heap sanitiser shared library (preload-based) that is going to stand next to
+/// `output_path`: a `.so` (Linux) or a `.dylib` (macOS). It waits under another name
+/// until it is put in place.
+pub fn build_preload_lib(output_path: &Path, is_macho: bool) -> Result<PendingCompanion> {
     let lib_path = absolute_path(&preload_lib_path(output_path, is_macho))?;
-    let src_path = lib_path.with_extension("c");
-
     let source = if is_macho {
         PRELOAD_SOURCE_MACOS
     } else {
         PRELOAD_SOURCE
     };
-    std::fs::write(&src_path, source)
-        .with_context(|| format!("failed to write {}", src_path.display()))?;
-
-    let compile_args: &[&str] = if is_macho {
-        &["-dynamiclib", "-O2"]
-    } else {
-        &["-shared", "-fPIC", "-O2"]
-    };
-    // dlsym lives in libdl on older glibc; a library only counts when it follows the source.
-    let compiled = compile_shared_library(
-        "heap san preload library",
-        compile_args,
-        &["-ldl"],
-        &lib_path,
-        &src_path,
-    );
-    let _ = std::fs::remove_file(&src_path);
-    compiled?;
-    tracing::info!(
-        "heap san: compiled preload library {} ({} bytes)",
-        lib_path.display(),
-        std::fs::metadata(&lib_path).map(|m| m.len()).unwrap_or(0),
-    );
-    Ok(lib_path)
+    let pending = PendingCompanion::begin("heap san preload library", &lib_path)?;
+    pending.compile(source, is_macho)?;
+    Ok(pending)
 }
 
-/// `path` made absolute against the current directory (symbolic links are left alone).
+/// Generate the heap sanitiser shared library (preload-based).
 ///
-/// The generated libraries are used through `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`, and the
-/// loader looks a bare file name up in the library path and a relative directory in the
-/// working directory, so a path that is only right from one directory is a trap for the
-/// user who copies the hint truant prints.
-pub(crate) fn absolute_path(path: &Path) -> Result<PathBuf> {
-    std::path::absolute(path).with_context(|| format!("cannot make {} absolute", path.display()))
-}
-
-/// The C compilers tried for a preload library, in order.
-const C_COMPILERS: [&str; 3] = ["cc", "gcc", "clang"];
-
-/// Compile `src_path` into the shared library `lib_path` with the first of `cc`, `gcc` and
-/// `clang` that works. `before` goes in front of `-o <lib> <source>` and `after` behind the
-/// source (libraries have to follow the code that uses them). When no compiler works the error
-/// says what every one of them reported, so that a compiler that is not installed can be told
-/// apart from a source that does not compile.
-pub(crate) fn compile_shared_library(
-    what: &str,
-    before: &[&str],
-    after: &[&str],
-    lib_path: &Path,
-    src_path: &Path,
-) -> Result<()> {
-    let mut failures = Vec::new();
-    for compiler in C_COMPILERS {
-        let result = std::process::Command::new(compiler)
-            .args(before)
-            .arg("-o")
-            .arg(lib_path)
-            .arg(src_path)
-            .args(after)
-            .output();
-        match result {
-            Ok(output) if output.status.success() => return Ok(()),
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let said = if stderr.trim().is_empty() {
-                    format!("exited with {}", output.status)
-                } else {
-                    // Keep a multi-line diagnostic readable under the compiler's name.
-                    stderr.trim_end().replace('\n', "\n    ")
-                };
-                failures.push(format!("{compiler}: {said}"));
-            }
-            Err(e) => failures.push(format!("{compiler}: {e}")),
-        }
-    }
-    bail!(
-        "failed to compile the {what}; no C compiler worked:\n  {}",
-        failures.join("\n  ")
-    );
+/// Builds it ([`build_preload_lib`]) and puts it in place at once. Returns the path to
+/// the resulting `.so` (Linux) or `.dylib` (macOS).
+pub fn generate_preload_lib(output_path: &Path, is_macho: bool) -> Result<PathBuf> {
+    build_preload_lib(output_path, is_macho)?.put_in_place()
 }
 
 /// Compute the path for the preload library based on the rewritten binary path.
@@ -1463,14 +1394,14 @@ BOOL WINAPI DllMain(HINSTANCE hDll, DWORD reason, LPVOID reserved) {
 }
 "#;
 
-/// Generate the heap sanitiser DLL for Windows PE targets.
+/// Build the heap sanitiser DLL for a Windows PE target that is going to stand next to
+/// `output_path`. It waits under another name until it is put in place.
 ///
 /// Cross-compiles a C source into a `.dll` using `x86_64-w64-mingw32-gcc`
-/// (or `i686-w64-mingw32-gcc` for 32-bit PE). Returns the path to the DLL.
-pub fn generate_preload_dll(output_path: &Path, is_32bit: bool) -> Result<PathBuf> {
-    let dll_path = preload_dll_path(output_path);
-    let src_path = dll_path.with_extension("c");
-
+/// (or `i686-w64-mingw32-gcc` for 32-bit PE).
+pub fn build_preload_dll(output_path: &Path, is_32bit: bool) -> Result<PendingCompanion> {
+    let pending = PendingCompanion::begin("heap san DLL", &preload_dll_path(output_path))?;
+    let src_path = pending.source();
     std::fs::write(&src_path, PRELOAD_SOURCE_WINDOWS)
         .with_context(|| format!("failed to write {}", src_path.display()))?;
 
@@ -1485,31 +1416,22 @@ pub fn generate_preload_dll(output_path: &Path, is_32bit: bool) -> Result<PathBu
     // loader then refuses to start the rewritten program at all (STATUS_DLL_NOT_FOUND).
     let result = std::process::Command::new(compiler)
         .args(["-shared", "-O2", "-static-libgcc", "-o"])
-        .arg(dll_path.to_str().unwrap_or(""))
-        .arg(src_path.to_str().unwrap_or(""))
+        .arg(pending.built())
+        .arg(&src_path)
         .output();
 
     match result {
-        Ok(output) if output.status.success() => {
-            let _ = std::fs::remove_file(&src_path);
-            tracing::info!(
-                "heap san: compiled companion DLL {} ({} bytes)",
-                dll_path.display(),
-                std::fs::metadata(&dll_path).map(|m| m.len()).unwrap_or(0),
-            );
-            Ok(dll_path)
-        }
+        Ok(output) if output.status.success() => Ok(pending),
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let _ = std::fs::remove_file(&src_path);
             bail!(
-                "failed to compile heap san DLL with {}: {}",
+                "failed to compile the {} with {}: {}",
+                pending.what(),
                 compiler,
                 stderr,
             );
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&src_path);
             bail!(
                 "mingw cross-compiler {} not found: {} (install with: apt install gcc-mingw-w64)",
                 compiler,
@@ -1517,6 +1439,14 @@ pub fn generate_preload_dll(output_path: &Path, is_32bit: bool) -> Result<PathBu
             );
         }
     }
+}
+
+/// Generate the heap sanitiser DLL for Windows PE targets.
+///
+/// Builds it ([`build_preload_dll`]) and puts it in place at once. Returns the path to the
+/// DLL.
+pub fn generate_preload_dll(output_path: &Path, is_32bit: bool) -> Result<PathBuf> {
+    build_preload_dll(output_path, is_32bit)?.put_in_place()
 }
 
 /// Compute the path for the Windows heap sanitiser DLL.

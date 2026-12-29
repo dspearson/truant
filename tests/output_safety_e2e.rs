@@ -193,6 +193,191 @@ fn reported_block_counts_match_the_patched_sites() {
     );
 }
 
+/// A directory to find programs in that holds no C compiler, or one that does not work.
+#[cfg(feature = "coverage")]
+fn programs_without_a_compiler(dir: &std::path::Path, a_broken_one: bool) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let programs = dir.join("programs");
+    std::fs::create_dir(&programs).unwrap();
+    if a_broken_one {
+        let cc = programs.join("cc");
+        std::fs::write(&cc, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    programs
+}
+
+/// The libraries that go with an output are built before the output is put in place, each
+/// under another name. When one cannot be built (there is no C compiler, or the one there
+/// is fails), the rewrite fails and everything stays as it was: a previous output, the
+/// library that went with it, and a file of the user's that has the name the source of the
+/// library once had.
+///
+/// (The output was put in place first: the rewrite then failed behind a new output that had
+/// no library. And the source was written next to the output and removed again, over
+/// whatever had its name.)
+#[cfg(feature = "coverage")]
+#[test]
+fn a_companion_that_cannot_be_built_leaves_everything_as_it_was() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let elf = compile_bin(dir.path(), "plain", "int main(void) { return 0; }\n");
+    let macho = dir.path().join("plain.macho");
+    let builder = MachoBuilder::exe_x86_64();
+    let text = builder.text_va();
+    std::fs::write(&macho, builder.symbol("_main", text).build().bytes).unwrap();
+    let hooks = write_hooks(
+        dir.path(),
+        "library",
+        "[hooks]\nlibrary = \"/nonexistent/handlers.dylib\"\n\n\
+         [[hook]]\ntarget = \"_main\"\nmode = \"pre\"\nhandler = \"on_main\"\n",
+    );
+    let hooks = hooks.to_str().unwrap();
+
+    let cases: [(&str, &std::path::Path, &[&str], &str); 3] = [
+        (
+            "the heap sanitiser",
+            &elf,
+            &["--heap-san"],
+            "out.heap_san.so",
+        ),
+        (
+            "the sidecar sanitiser",
+            &elf,
+            &["--sidecar-san"],
+            "out.sidecar_san.so",
+        ),
+        (
+            "the companion of the hooks of a Mach-O file",
+            &macho,
+            &["--hooks", hooks],
+            "out.hook_preload.dylib",
+        ),
+    ];
+    for (n, (what, input, flags, library)) in cases.into_iter().enumerate() {
+        for a_broken_one in [false, true] {
+            let work = dir.path().join(format!("work-{n}-{a_broken_one}"));
+            std::fs::create_dir(&work).unwrap();
+            let programs = programs_without_a_compiler(&work, a_broken_one);
+            let out = work.join("out");
+            let library = work.join(library);
+            let source = library.with_extension("c");
+            std::fs::write(&out, b"the output before").unwrap();
+            std::fs::write(&library, b"the library before").unwrap();
+            std::fs::write(&source, b"a file of the user's").unwrap();
+            let before = dir_entries(&work);
+
+            let run = std::process::Command::new(env!("CARGO_BIN_EXE_truant"))
+                .arg(input)
+                .arg("-o")
+                .arg(&out)
+                .arg("--no-forkserver")
+                .args(flags)
+                .env("PATH", &programs)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success(), "{what}: the rewrite went through");
+            assert!(said.contains("no C compiler worked"), "{what}: {said}");
+            assert_eq!(
+                std::fs::read(&out).unwrap(),
+                b"the output before",
+                "{what}: {said}"
+            );
+            assert_eq!(
+                std::fs::read(&library).unwrap(),
+                b"the library before",
+                "{what}"
+            );
+            assert_eq!(
+                std::fs::read(&source).unwrap(),
+                b"a file of the user's",
+                "{what}"
+            );
+            assert_eq!(dir_entries(&work), before, "{what}: nothing is left behind");
+        }
+    }
+}
+
+/// A rewrite that goes through writes the output and its library, and nothing else: the
+/// source of the library is not written next to the output, where a file of the user's
+/// can have its name.
+#[cfg(feature = "coverage")]
+#[test]
+fn the_source_of_a_companion_is_not_written_next_to_the_output() {
+    if !require_tools(&["gcc"]) {
+        return;
+    }
+    let dir = test_dir();
+    let original = compile_bin(dir.path(), "plain", "int main(void) { return 0; }\n");
+    // (One sanitiser to a rewrite: the two exclude each other.)
+    for kind in ["heap_san", "sidecar_san"] {
+        let work = dir.path().join(kind);
+        std::fs::create_dir(&work).unwrap();
+        let (library, source) = (format!("out.{kind}.so"), format!("out.{kind}.c"));
+        std::fs::write(work.join(&source), b"a file of the user's").unwrap();
+
+        let mut config = coverage_config(&original, &work.join("out"));
+        config.heap_san = kind == "heap_san";
+        config.sidecar_san = kind == "sidecar_san";
+        let result = truant::rewrite(&config).unwrap_or_else(|e| panic!("{kind}: {e:#}"));
+        let built = if config.heap_san {
+            result.preload_lib_path
+        } else {
+            result.sidecar_san_lib_path
+        };
+        assert_eq!(built, Some(work.join(&library)), "{kind}");
+        assert_eq!(
+            dir_entries(&work),
+            ["out", source.as_str(), library.as_str()],
+            "{kind}"
+        );
+        assert_eq!(
+            std::fs::read(work.join(&source)).unwrap(),
+            b"a file of the user's",
+            "{kind}"
+        );
+    }
+}
+
+/// The DLL of the heap sanitiser waits like the other libraries. A rewrite of a Windows
+/// program that fails behind the build of the DLL (here the output cannot be put in place:
+/// its name is a directory's) leaves the DLL that a previous output imports as it was, and
+/// so it leaves a file that has the name the source of the DLL once had.
+#[cfg(feature = "coverage")]
+#[test]
+fn the_dll_of_a_previous_output_stays_when_the_rewrite_fails() {
+    if !mingw_available() {
+        eprintln!("SKIP: x86_64-w64-mingw32-gcc is not installed");
+        return;
+    }
+    let dir = test_dir();
+    let Some(original) = compile_pe(dir.path(), "plain", "int main(void) { return 0; }\n") else {
+        panic!("the MinGW compiler could not build the program");
+    };
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(work.join("out.exe")).unwrap();
+    std::fs::write(work.join("out.exe.heap_san.dll"), b"the DLL before").unwrap();
+    std::fs::write(work.join("out.exe.heap_san.c"), b"a file of the user's").unwrap();
+    let before = dir_entries(&work);
+
+    let mut config = coverage_config(&original, &work.join("out.exe"));
+    config.heap_san = true;
+    truant::rewrite(&config).expect_err("the output is a directory");
+    assert_eq!(dir_entries(&work), before, "nothing is left behind");
+    assert_eq!(
+        std::fs::read(work.join("out.exe.heap_san.dll")).unwrap(),
+        b"the DLL before"
+    );
+    assert_eq!(
+        std::fs::read(work.join("out.exe.heap_san.c")).unwrap(),
+        b"a file of the user's"
+    );
+}
+
 /// Every field of a dynamic section, of the program header that names it and of its
 /// section header, set to values that are wrong in different ways; then a rewrite that
 /// has to change the section (init code for coverage, and a companion library to name).

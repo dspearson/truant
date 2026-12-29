@@ -17,11 +17,11 @@
 //! (`system()`, `fork` + `exec`), so its constructor first looks for the rewritten
 //! object in the process and does nothing when there is none.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
+use crate::companion::PendingCompanion;
 use crate::hooks::{HookSource, ResolvedHook};
 
 /// Information needed to generate the companion .so.
@@ -373,124 +373,78 @@ static int truant_find_cb(struct dl_phdr_info *info, size_t size, void *data) {{
     src
 }
 
-/// The compiler arguments that turn `source` into the companion library `lib`.
+/// Generate the companion preload library next to `output_path`.
 ///
-/// `-ldl` comes after the source: with `--as-needed`, which many toolchains default to,
-/// a library named before the objects that use it is dropped and `dlopen` stays
-/// undefined (on glibc before 2.34, where `dlopen` is in libdl).
-fn compiler_args(is_macho: bool, lib: &Path, source: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = if is_macho {
-        vec!["-dynamiclib".into(), "-O2".into()]
-    } else {
-        vec!["-shared".into(), "-fPIC".into(), "-O2".into()]
-    };
-    args.push("-o".into());
-    args.push(lib.into());
-    args.push(source.into());
-    args.push("-ldl".into());
-    args
-}
-
-/// Removes the generated source file when it goes out of scope, whether or not the
-/// compile succeeded.
-struct RemoveOnDrop<'a>(&'a Path);
-
-impl Drop for RemoveOnDrop<'_> {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0);
-    }
-}
-
-/// Generate the companion preload .so.
-///
-/// Writes a C source file next to `output_path`, compiles it (and removes the source
-/// again), and returns the absolute path to the resulting `.so`.
+/// Builds it ([`build_hook_preload_lib`]) and puts it in place at once. Returns the
+/// absolute path to the resulting `.so` (or `.dylib`).
 pub fn generate_hook_preload_lib(
     output_path: &Path,
     spec: &HookPreloadSpec,
     is_macho: bool,
 ) -> Result<PathBuf> {
+    build_hook_preload_lib(output_path, spec, is_macho)?.put_in_place()
+}
+
+/// Build the companion preload library that is going to stand next to `output_path`. It
+/// waits under another name until it is put in place.
+pub fn build_hook_preload_lib(
+    output_path: &Path,
+    spec: &HookPreloadSpec,
+    is_macho: bool,
+) -> Result<PendingCompanion> {
     let lib_path = hook_preload_lib_path(output_path, is_macho);
     let lib_path = std::path::absolute(&lib_path).unwrap_or(lib_path);
-    let src_path = lib_path.with_extension("c");
-    compile(spec, &src_path, &lib_path, is_macho)?;
-    tracing::info!(
-        "hook preload: compiled companion library {} ({} bytes)",
-        lib_path.display(),
-        std::fs::metadata(&lib_path).map(|m| m.len()).unwrap_or(0),
-    );
-    Ok(lib_path)
+    build_at(&lib_path, spec, is_macho)
 }
 
-/// A companion library that is built and waits, under another name, to take its place.
+/// Build the companion library that an ELF file names as a library it needs, and that is
+/// going to be at `lib_path`.
 ///
-/// An ELF file names its companion, so the companion has to exist before the file is
-/// written; and a rewrite that fails has to leave a previous output, with its companion,
-/// as it was. The library is therefore built in a directory of its own next to where it
-/// is going to be, and [`put_in_place`](Self::put_in_place) renames it. Dropped before
-/// that, it leaves nothing behind.
-pub struct PendingHookPreloadLib {
-    /// Holds the built library; removed, with whatever is left in it, when this is dropped.
-    dir: tempfile::TempDir,
-    built: PathBuf,
-    path: PathBuf,
+/// An ELF file names its companion, so the companion has to exist when the file is
+/// loaded; and a rewrite that fails has to leave a previous output, with its companion,
+/// as it was. Like every companion it is built under another name
+/// ([`PendingCompanion`]).
+pub fn build_named_hook_preload_lib(
+    lib_path: &Path,
+    spec: &HookPreloadSpec,
+) -> Result<PendingCompanion> {
+    // The rewritten file names the companion by this path, and the companion hands
+    // the path of the handler library to `dlopen`.
+    for (what, path) in [
+        (
+            "the companion library of the hooks",
+            lib_path.as_os_str().as_encoded_bytes(),
+        ),
+        ("the handler library", spec.library_path.as_bytes()),
+    ] {
+        if let Some(token) = loader_token(path) {
+            bail!(
+                "the path of {what}, {}, contains `${token}`: the dynamic loader puts \
+                 something else in its place when it is given the path, and looks for \
+                 another file. Use a path without `$ORIGIN`, `$LIB` and `$PLATFORM`",
+                String::from_utf8_lossy(path)
+            );
+        }
+    }
+    build_at(lib_path, spec, false)
 }
 
-impl PendingHookPreloadLib {
-    /// Build the companion library that is going to be at `lib_path` (ELF).
-    pub fn build(lib_path: &Path, spec: &HookPreloadSpec) -> Result<Self> {
-        // The rewritten file names the companion by this path, and the companion hands
-        // the path of the handler library to `dlopen`.
-        for (what, path) in [
-            (
-                "the companion library of the hooks",
-                lib_path.as_os_str().as_encoded_bytes(),
-            ),
-            ("the handler library", spec.library_path.as_bytes()),
-        ] {
-            if let Some(token) = loader_token(path) {
-                bail!(
-                    "the path of {what}, {}, contains `${token}`: the dynamic loader puts \
-                     something else in its place when it is given the path, and looks for \
-                     another file. Use a path without `$ORIGIN`, `$LIB` and `$PLATFORM`",
-                    String::from_utf8_lossy(path)
-                );
-            }
+/// Build the companion library of `spec` that is going to be at `lib_path`.
+fn build_at(lib_path: &Path, spec: &HookPreloadSpec, is_macho: bool) -> Result<PendingCompanion> {
+    // Handler names are pasted into C source; refuse anything that is not an identifier
+    // (before anything is written).
+    for (name, _) in &spec.handlers {
+        if !is_c_identifier(name) {
+            bail!(
+                "hook handler name {name:?} is not a C identifier \
+                 ([A-Za-z_][A-Za-z0-9_]*)"
+            );
         }
-
-        let parent = lib_path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let dir = tempfile::Builder::new()
-            .prefix(".truant-")
-            .tempdir_in(parent)
-            .with_context(|| format!("failed to create a directory in {}", parent.display()))?;
-        let built = dir.path().join("hook_preload.so");
-        compile(spec, &dir.path().join("hook_preload.c"), &built, false)?;
-        Ok(Self {
-            dir,
-            built,
-            path: lib_path.to_path_buf(),
-        })
     }
-
-    /// Give the library its name; a library that had it is replaced in one step.
-    pub fn put_in_place(self) -> Result<PathBuf> {
-        std::fs::rename(&self.built, &self.path).with_context(|| {
-            format!(
-                "failed to put the hook companion library in place at {}",
-                self.path.display()
-            )
-        })?;
-        tracing::info!(
-            "hook preload: compiled companion library {} ({} bytes)",
-            self.path.display(),
-            std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0),
-        );
-        drop(self.dir);
-        Ok(self.path)
-    }
+    let source = generate_source(spec);
+    let pending = PendingCompanion::begin("hook companion preload library", lib_path)?;
+    pending.compile(&source, is_macho)?;
+    Ok(pending)
 }
 
 /// The dynamic string token of the GNU loader that the path `name` contains, if any.
@@ -524,45 +478,6 @@ pub fn loader_token(name: &[u8]) -> Option<&'static str> {
         }
     }
     None
-}
-
-/// Write the companion's C source to `src_path`, compile it to `lib_path`, and remove the
-/// source again.
-fn compile(spec: &HookPreloadSpec, src_path: &Path, lib_path: &Path, is_macho: bool) -> Result<()> {
-    // Handler names are pasted into C source; refuse anything that is not an identifier.
-    for (name, _) in &spec.handlers {
-        if !is_c_identifier(name) {
-            bail!(
-                "hook handler name {name:?} is not a C identifier \
-                 ([A-Za-z_][A-Za-z0-9_]*)"
-            );
-        }
-    }
-
-    let source = generate_source(spec);
-    std::fs::write(src_path, &source)
-        .with_context(|| format!("failed to write {}", src_path.display()))?;
-    let _remove_source = RemoveOnDrop(src_path);
-
-    let compilers = ["cc", "gcc", "clang"];
-    let mut errors = Vec::new();
-    let args = compiler_args(is_macho, lib_path, src_path);
-
-    for compiler in &compilers {
-        match std::process::Command::new(compiler).args(&args).output() {
-            Ok(output) if output.status.success() => return Ok(()),
-            Ok(output) => errors.push(format!(
-                "{compiler}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )),
-            Err(e) => errors.push(format!("{compiler}: {e}")),
-        }
-    }
-
-    bail!(
-        "failed to compile hook companion preload library:\n  {}",
-        errors.join("\n  "),
-    );
 }
 
 /// Compute the path for the hook preload library.
@@ -848,16 +763,6 @@ mod tests {
     fn test_elf_is_pie() {
         assert!(elf_is_pie(goblin::elf::header::ET_DYN));
         assert!(!elf_is_pie(goblin::elf::header::ET_EXEC));
-    }
-
-    #[test]
-    fn test_compiler_args_put_ldl_after_the_source() {
-        for macho in [false, true] {
-            let args = compiler_args(macho, Path::new("/o/lib.so"), Path::new("/o/lib.c"));
-            let pos = |what: &str| args.iter().position(|a| a == what).unwrap();
-            assert!(pos("-ldl") > pos("/o/lib.c"), "{args:?}");
-            assert_eq!(args[pos("-o") + 1], "/o/lib.so");
-        }
     }
 
     #[test]

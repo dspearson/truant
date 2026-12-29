@@ -11,6 +11,7 @@ pub mod addr;
 pub mod arch;
 pub mod binary_patch;
 pub mod bisect;
+pub mod companion;
 pub mod detect;
 pub mod disasm;
 pub mod elf;
@@ -1274,29 +1275,28 @@ fn rewrite_impl(
 
     // The PE heap sanitiser is a companion DLL that the loader pulls in through an import.
     // Build it and add the import to the image in memory, so that the output file is written
-    // once, and only if everything worked.
+    // once, and only if everything worked. The DLL waits under another name: the one that a
+    // previous output imports stays as it is until this output is in place.
     #[cfg(feature = "coverage")]
-    let pe_heap_san_dll = if binary_format == BinaryFormat::Pe && config.heap_san {
+    let pending_pe_heap_san = if binary_format == BinaryFormat::Pe && config.heap_san {
         let is_32bit = ctx
             .as_any()
             .downcast_ref::<PeBinaryContext>()
             .map(|c| !c.inner().is_64bit)
             .unwrap_or(false);
-        let dll = preload::generate_preload_dll(&config.output, is_32bit)
+        let dll = preload::build_preload_dll(&config.output, is_32bit)
             .context("failed to generate heap sanitiser companion DLL")?;
-        let name = dll.file_name().unwrap_or_default().to_string_lossy();
-        match pe::inject_imports(
+        let name = dll
+            .path()
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        patch_result.data = pe::inject_imports(
             std::mem::take(&mut patch_result.data),
             &[(&name, "truant_heap_san_init")],
-        ) {
-            Ok(image) => patch_result.data = image,
-            Err(e) => {
-                let _ = std::fs::remove_file(&dll);
-                return Err(e
-                    .context("failed to inject the heap sanitiser import")
-                    .into());
-            }
-        }
+        )
+        .context("failed to inject the heap sanitiser import")?;
         Some(dll)
     } else {
         None
@@ -1342,13 +1342,14 @@ fn rewrite_impl(
         None
     };
 
-    // An ELF file names its companion as a library it needs, and cannot be loaded without
-    // it: the companion is built before the file is put in place. It is built under another
-    // name, so that a rewrite that fails from here on leaves a previous output and that
-    // output's companion as they were.
+    // Every companion library is built before the file is put in place, under another name:
+    // a rewrite that fails from here on (no C compiler, a source that does not compile)
+    // leaves a previous output and that output's companions as they were. An ELF file names
+    // the companion of its hooks as a library it needs, and cannot be loaded without it; a
+    // file of another format has its companion preloaded.
     let pending_hook_companion = match (&elf_hook_companion, &hook_companion_spec) {
         (Some(path), Some(spec)) => Some(
-            hook_preload::PendingHookPreloadLib::build(path, spec)
+            hook_preload::build_named_hook_preload_lib(path, spec)
                 .context("failed to generate hook companion library")?,
         ),
         (Some(path), None) => {
@@ -1359,16 +1360,43 @@ fn rewrite_impl(
             )
             .into());
         }
-        (None, _) => None,
+        (None, Some(spec)) => Some(
+            hook_preload::build_hook_preload_lib(&config.output, spec, is_macho)
+                .context("failed to generate hook companion preload library")?,
+        ),
+        (None, None) => None,
+    };
+
+    // The heap sanitiser library (for PE it was built, and imported, above).
+    #[cfg(feature = "coverage")]
+    let pending_heap_san = match pending_pe_heap_san {
+        Some(dll) => Some(dll),
+        None if use_preload => Some(
+            preload::build_preload_lib(&config.output, is_macho)
+                .context("failed to generate heap sanitiser preload library")?,
+        ),
+        None => None,
+    };
+
+    // The sidecar sanitiser library. (What the sanitiser cannot be loaded into was refused
+    // before anything was written.)
+    #[cfg(feature = "coverage")]
+    let pending_sidecar_san = if config.sidecar_san {
+        Some(
+            sidecar_preload::build_sidecar_preload_lib(&config.output, is_macho)
+                .context("failed to generate sidecar sanitiser preload library")?,
+        )
+    } else {
+        None
     };
 
     // The image is validated (above, before anything was built for it), and only now put
     // in place (atomically), so that a failed rewrite never leaves a corrupt file behind or
     // destroys a previous output. A Mach-O file is signed on the way (required on Apple
-    // Silicon, helpful on x86_64).
+    // Silicon, helpful on x86_64). The companions take their names behind it.
     put_in_place(&config.output, binary_format, &patch_result.data)?;
-    let placed_hook_companion = pending_hook_companion
-        .map(hook_preload::PendingHookPreloadLib::put_in_place)
+    let hook_preload_lib_path = pending_hook_companion
+        .map(companion::PendingCompanion::put_in_place)
         .transpose()?;
 
     tracing::info!(
@@ -1379,49 +1407,26 @@ fn rewrite_impl(
         patch_result.hooks_applied,
     );
 
-    // Generate heap sanitiser companion library (for PE it was built, and imported, above).
     #[cfg(feature = "coverage")]
-    let preload_lib_path = if let Some(dll_path) = pe_heap_san_dll {
+    let preload_lib_path = pending_heap_san
+        .map(companion::PendingCompanion::put_in_place)
+        .transpose()?;
+    #[cfg(feature = "coverage")]
+    if binary_format == BinaryFormat::Pe && preload_lib_path.is_some() {
         tracing::info!(
             "injected heap sanitiser import into {}",
             config.output.display()
         );
-        Some(dll_path)
-    } else if use_preload {
-        let is_macho = binary_format == BinaryFormat::MachO;
-        let so_path = preload::generate_preload_lib(&config.output, is_macho)
-            .context("failed to generate heap sanitiser preload library")?;
-        Some(so_path)
-    } else {
-        None
-    };
+    }
     #[cfg(not(feature = "coverage"))]
     let preload_lib_path: Option<PathBuf> = None;
 
-    // Generate sidecar sanitiser companion library.
     #[cfg(feature = "coverage")]
-    let sidecar_san_lib_path = if config.sidecar_san {
-        // (What the sanitiser cannot be loaded into was refused before anything was written.)
-        let is_macho = binary_format == BinaryFormat::MachO;
-        let so_path = sidecar_preload::generate_sidecar_preload_lib(&config.output, is_macho)
-            .context("failed to generate sidecar sanitiser preload library")?;
-        Some(so_path)
-    } else {
-        None
-    };
+    let sidecar_san_lib_path = pending_sidecar_san
+        .map(companion::PendingCompanion::put_in_place)
+        .transpose()?;
     #[cfg(not(feature = "coverage"))]
     let sidecar_san_lib_path: Option<PathBuf> = None;
-
-    // The companion library of library hooks: an ELF file's is in place with the file; any
-    // other is built now.
-    let hook_preload_lib_path = match (placed_hook_companion, &hook_companion_spec) {
-        (Some(path), _) => Some(path),
-        (None, Some(spec)) => Some(
-            hook_preload::generate_hook_preload_lib(&config.output, spec, is_macho)
-                .context("failed to generate hook companion preload library")?,
-        ),
-        (None, None) => None,
-    };
 
     Ok(RewriteResult {
         blocks_instrumented: patch_result.blocks_instrumented,
