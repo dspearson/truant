@@ -375,74 +375,86 @@ fn a_routine_that_a_relocation_of_the_plt_names_is_an_entry() {
     if !require_tools(&["gcc", "strip", "nm"]) {
         return;
     }
-    let dir = test_dir();
-    let linked = compile_bin_flags(
-        dir.path(),
-        "ifunc",
-        LOCAL_IFUNC_SRC,
-        &[
-            "-O1",
-            "-pie",
-            "-fPIE",
-            "-fno-asynchronous-unwind-tables",
-            "-fno-unwind-tables",
-        ],
-    );
-    let choose = address_of(&linked, "choose");
-    let chosen = address_of(&linked, "forty_two");
-    // The fixture is what it says: the relocation is one of the PLT, and no other names
-    // the routine.
-    let image = std::fs::read(&linked).unwrap();
-    let elf = goblin::elf::Elf::parse(&image).unwrap();
-    let names = |relocs: &goblin::elf::RelocSection| {
-        relocs
-            .iter()
-            .any(|reloc| reloc.r_addend == Some(choose as i64))
-    };
-    if !names(&elf.pltrelocs) {
-        eprintln!("SKIP: this linker does not put the relocation among those of the PLT");
-        return;
-    }
-    assert!(
-        !names(&elf.dynrelas),
-        "another relocation names the routine"
-    );
-
-    let original = dir.path().join("ifunc.stripped");
-    let strip = std::process::Command::new("strip")
-        .arg("-o")
-        .arg(&original)
-        .arg(&linked)
-        .status()
-        .expect("strip");
-    assert!(strip.success());
-    // And it names few of its functions: where a file names most of them, what lies
-    // between them is left alone, whether something is known to enter it or not.
-    let image = std::fs::read(&original).unwrap();
-    let elf = goblin::elf::Elf::parse(&image).unwrap();
-    let text = elf
-        .section_headers
-        .iter()
-        .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".text"))
-        .expect("a .text section");
-    let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
-    let named = truant::elf_targets::named_function_ranges(&image, start, end);
-    assert!(
-        truant::elf_targets::between_functions(named, start, end).is_none(),
-        "the file names half of its text or more"
-    );
-    let rewritten = dir.path().join("ifunc.cov");
-    let result = rewrite_coverage(&original, &rewritten);
-    for (what, va) in [
-        ("the routine that chooses", choose),
-        ("the function it chooses", chosen),
-    ] {
-        assert!(
-            result.patch_plan.iter().any(|patch| patch.va == va),
-            "{what} has no patch"
+    // Built without and with landing pads (`endbr64`), which a compiler puts in front of
+    // every function that may be called through a pointer where the system asks for it.
+    for landing_pads in ["-fcf-protection=none", "-fcf-protection=full"] {
+        let dir = test_dir();
+        let linked = compile_bin_flags(
+            dir.path(),
+            "ifunc",
+            LOCAL_IFUNC_SRC,
+            &[
+                "-O1",
+                "-pie",
+                "-fPIE",
+                "-fno-asynchronous-unwind-tables",
+                "-fno-unwind-tables",
+                landing_pads,
+            ],
         );
+        let choose = address_of(&linked, "choose");
+        let chosen = address_of(&linked, "forty_two");
+        // The fixture is what it says: the relocation is one of the PLT, and no other names
+        // the routine.
+        let image = std::fs::read(&linked).unwrap();
+        let elf = goblin::elf::Elf::parse(&image).unwrap();
+        let names = |relocs: &goblin::elf::RelocSection| {
+            relocs
+                .iter()
+                .any(|reloc| reloc.r_addend == Some(choose as i64))
+        };
+        if !names(&elf.pltrelocs) {
+            eprintln!("SKIP: this linker does not put the relocation among those of the PLT");
+            continue;
+        }
+        assert!(
+            !names(&elf.dynrelas),
+            "another relocation names the routine"
+        );
+
+        let original = dir.path().join("ifunc.stripped");
+        let strip = std::process::Command::new("strip")
+            .arg("-o")
+            .arg(&original)
+            .arg(&linked)
+            .status()
+            .expect("strip");
+        assert!(strip.success());
+        // And it names few of its functions: where a file names most of them, what lies
+        // between them is left alone, whether something is known to enter it or not.
+        let image = std::fs::read(&original).unwrap();
+        let elf = goblin::elf::Elf::parse(&image).unwrap();
+        let text = elf
+            .section_headers
+            .iter()
+            .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".text"))
+            .expect("a .text section");
+        let (start, end) = (text.sh_addr, text.sh_addr + text.sh_size);
+        let named = truant::elf_targets::named_function_ranges(&image, start, end);
+        assert!(
+            truant::elf_targets::between_functions(named, start, end).is_none(),
+            "the file names half of its text or more"
+        );
+        let rewritten = dir.path().join("ifunc.cov");
+        let result = rewrite_coverage(&original, &rewritten);
+        for (what, va) in [
+            ("the routine that chooses", choose),
+            ("the function it chooses", chosen),
+        ] {
+            // A landing pad stays where it is: the patch stands behind it.
+            let at = (text.sh_offset + (va - text.sh_addr)) as usize;
+            let behind = if image[at..at + 4] == [0xf3, 0x0f, 0x1e, 0xfa] {
+                va + 4
+            } else {
+                va
+            };
+            assert!(
+                result.patch_plan.iter().any(|patch| patch.va == behind),
+                "{what} has no patch ({landing_pads})"
+            );
+        }
+        assert_same_behaviour(&original, &rewritten, &[]);
     }
-    assert_same_behaviour(&original, &rewritten, &[]);
 }
 
 /// True if `section` of `file` lies in a segment that may be run.
