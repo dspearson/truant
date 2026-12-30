@@ -252,8 +252,10 @@ fn a_code_signature_anywhere_in_the_list_is_removed_and_nothing_else_is_lost() {
 // E3: only informational commands may be stripped to make room
 // ---------------------------------------------------------------------------------------
 
-/// Every command a loader needs is kept when the header is short of room.
-const REQUIRED: [u32; 3] = [lc::LOAD_DYLINKER, lc::BUILD_VERSION, lc::MAIN];
+/// Every command a loader needs is kept when the header is short of room. The UUID is one
+/// of them: the dyld of macOS 15 and later does not start a program that was built for it
+/// and has none ("missing LC_UUID load command").
+const REQUIRED: [u32; 4] = [lc::LOAD_DYLINKER, lc::BUILD_VERSION, lc::MAIN, lc::UUID];
 
 /// An executable of each architecture whose header is just short enough that informational
 /// commands have to go: (name, builder, free bytes, the commands that are stripped). Sizes:
@@ -261,27 +263,22 @@ const REQUIRED: [u32; 3] = [lc::LOAD_DYLINKER, lc::BUILD_VERSION, lc::MAIN];
 /// version 24, dylinker 32.
 fn tight_headers() -> Vec<(&'static str, MachoBuilder, usize, Vec<u32>)> {
     let mut v = vec![
-        // 72 needed: 0 free + signature 16 + UUID 24 + source version 16 + data-in-code 16.
+        // 72 needed: 24 free + signature 16 + source version 16 + data-in-code 16.
         (
             "x86_64",
             MachoBuilder::exe_x86_64(),
-            0,
-            vec![lc::UUID, lc::SOURCE_VERSION, lc::DATA_IN_CODE],
+            24,
+            vec![lc::SOURCE_VERSION, lc::DATA_IN_CODE],
         ),
     ];
     if cfg!(feature = "aarch64") {
-        // 144 needed: 56 free + signature 16 + all four informational commands (72). The
-        // build version (24) and the dylinker (32) would also have fitted.
+        // 144 needed: 80 free + signature 16 + the three informational commands (48). The
+        // UUID (24), the build version (24) and the dylinker (32) would also have fitted.
         v.push((
             "arm64",
             MachoBuilder::exe_arm64(),
-            56,
-            vec![
-                lc::UUID,
-                lc::SOURCE_VERSION,
-                lc::DATA_IN_CODE,
-                lc::FUNCTION_STARTS,
-            ],
+            80,
+            vec![lc::SOURCE_VERSION, lc::DATA_IN_CODE, lc::FUNCTION_STARTS],
         ));
     }
     v
@@ -300,12 +297,7 @@ fn stripping_stops_at_the_informational_commands() {
             assert!(p.has(cmd), "{arch}: command 0x{cmd:x} was stripped");
         }
         // Exactly the commands that were needed went, and no more.
-        for cmd in [
-            lc::UUID,
-            lc::SOURCE_VERSION,
-            lc::DATA_IN_CODE,
-            lc::FUNCTION_STARTS,
-        ] {
+        for cmd in [lc::SOURCE_VERSION, lc::DATA_IN_CODE, lc::FUNCTION_STARTS] {
             assert_eq!(p.has(cmd), !stripped.contains(&cmd), "{arch}: 0x{cmd:x}");
         }
         assert!(!p.has(lc::CODE_SIGNATURE));
@@ -315,13 +307,36 @@ fn stripping_stops_at_the_informational_commands() {
 #[test]
 fn not_enough_strippable_commands_is_an_error_not_a_broken_binary() {
     // 8 bytes less than the arm64 case above, and nothing is left that may go: the rewrite
-    // fails instead of removing the build version or the dylinker, and writes nothing.
+    // fails instead of removing the UUID, the build version or the dylinker, and writes
+    // nothing.
     #[cfg(feature = "aarch64")]
     {
-        let built = MachoBuilder::exe_arm64().slack(48).build();
+        let built = MachoBuilder::exe_arm64().slack(72).build();
         let err = run(&built.bytes).expect_err("the arm64 rewrite must not succeed");
         assert!(err.contains("load command space"), "{err}");
     }
+}
+
+#[test]
+fn the_uuid_is_never_traded_for_room() {
+    // 72 needed: nothing free, the signature (16) and the three informational commands
+    // (48) make 64. The UUID (24) would make it up, and the program would not start:
+    // "dyld: missing LC_UUID load command".
+    let built = MachoBuilder::exe_x86_64().slack(0).build();
+    assert!(Parsed::parse(&built.bytes).unwrap().has(lc::UUID));
+    let err = run(&built.bytes).expect_err("the rewrite must not succeed by dropping the UUID");
+    assert!(err.contains("load command space"), "{err}");
+
+    // With the eight bytes that were missing, the rewrite is made and the UUID is the one
+    // of the input.
+    let built = MachoBuilder::exe_x86_64().slack(8).build();
+    let out = run(&built.bytes).expect("72 bytes can be made free");
+    let uuid = |d: &[u8]| {
+        let p = Parsed::parse(d).unwrap();
+        let command = p.find(lc::UUID)[0];
+        d[command.off..command.off + command.size].to_vec()
+    };
+    assert_eq!(uuid(&out), uuid(&built.bytes));
 }
 
 #[test]

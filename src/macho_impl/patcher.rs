@@ -171,7 +171,6 @@ struct FileLayout {
     new_linkedit_filesize: u64,
 }
 
-const LC_UUID: u32 = 0x1B;
 const LC_CODE_SIGNATURE: u32 = 0x1D;
 const LC_SOURCE_VERSION: u32 = 0x2A;
 const LC_MAIN: u32 = 0x80000028;
@@ -184,10 +183,11 @@ const LC_UNIXTHREAD: u32 = 0x05;
 /// This is an allowlist on purpose. Commands the loader needs must never be on it:
 /// `LC_LOAD_DYLINKER` (without it the kernel does not know which dyld to start),
 /// `LC_BUILD_VERSION` (the platform and minimum OS; arm64 binaries without it are rejected),
-/// `LC_MAIN`/`LC_UNIXTHREAD`, the dylib list, the symbol and fixup tables. If stripping these
+/// `LC_MAIN`/`LC_UNIXTHREAD`, the dylib list, the symbol and fixup tables. Nor `LC_UUID`:
+/// it only names the file, but the dyld of macOS 15 and later does not start a program
+/// that was built for it and has none ("missing LC_UUID load command"). If stripping these
 /// is still not enough, the rewrite fails and says how much header space is missing.
 const STRIPPABLE_LCS: &[u32] = &[
-    LC_UUID,            // 24 bytes — binary identity, not needed for execution
     LC_SOURCE_VERSION,  // 16 bytes — source version info
     LC_DATA_IN_CODE,    // 16 bytes — marks non-code regions, rarely populated
     LC_FUNCTION_STARTS, // 16 bytes — function boundary hints for stack traces
