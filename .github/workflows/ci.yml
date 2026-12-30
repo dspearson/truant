@@ -9,6 +9,12 @@ on:
   # `main` and has no pull request is otherwise tested only where its author works, and
   # never on the other platforms of the matrix.
   workflow_dispatch:
+    inputs:
+      seeds:
+        description: >-
+          "FIRST COUNT": the programs that the Linux and macOS jobs make at random,
+          rewrite and compare with the originals (empty: the fifteen of every run)
+        default: ""
 
 env:
   CARGO_TERM_COLOR: always
@@ -275,6 +281,29 @@ jobs:
           test "$OUTPUT" = "15"
           echo "rewritten .so loads and so_func(5) = $OUTPUT"
 
+      # ── Live ELF: programs made at random ────────────────────
+      # tools/audit/checks/differential.py: every seed gives a C program, which is built
+      # four ways, rewritten, and compared with the original (and once more with a hook
+      # in front of every function). The test suite does that with two programs; here it
+      # is fifteen, or the ones that a run started by hand asks for.
+      - name: "ELF: programs made at random behave alike after a rewrite"
+        if: ${{ !cancelled() }}
+        env:
+          SEEDS: ${{ inputs.seeds }}
+        run: |
+          # A rewritten program that crashes is a finding, not a core file.
+          ulimit -c 0
+          DIFF_OUT="$RUNNER_TEMP/differential" python3 -I tools/audit/checks/differential.py \
+            target/debug/truant ${SEEDS:-101 15} 4
+
+      - name: Keep the programs that differ
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: differential-linux-${{ matrix.name }}
+          path: ${{ runner.temp }}/differential
+          if-no-files-found: ignore
+
   # ── macOS: live Mach-O verification (ARM64) ──────────────────
   macos-tests:
     runs-on: macos-latest
@@ -286,10 +315,24 @@ jobs:
       - name: Build
         run: cargo build
 
-      - name: Unit + feature parity + hook + corpus tests
+      # A program for x86-64 runs on this runner through Rosetta, and that is the only
+      # place where a rewritten Mach-O file for x86-64 is run at all. Without it the
+      # steps below go on with the programs for arm64, and the run says so.
+      - name: Rosetta
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2> /dev/null; then
+            softwareupdate --install-rosetta --agree-to-license || true
+          fi
+          if arch -x86_64 /usr/bin/true; then
+            echo "programs for x86-64 run here"
+          else
+            echo "::warning::programs for x86-64 do not run on this runner: no rewritten Mach-O file for x86-64 is run"
+          fi
+
+      - name: Unit + feature parity + hook + corpus + differential tests
         run: >
           cargo test --no-fail-fast --lib --test feature_parity --test hook_e2e
-          --test corpus_e2e -- --test-threads=1
+          --test corpus_e2e --test differential_e2e -- --test-threads=1
 
       - name: "Mach-O: info on system binary"
         if: ${{ !cancelled() }}
@@ -396,6 +439,28 @@ jobs:
             cat fips.want
             echo "SKIP: this Go does not run the program in FIPS 140 mode"
           fi
+
+      # ── Live Mach-O: programs made at random ─────────────────
+      # As in the Linux job: every seed gives a C program, built four ways for arm64 and
+      # for x86-64 (other optimisation, with and without the linker's lists of functions
+      # and of data in the code, without symbols, for an older system), rewritten and
+      # compared with the original, and once more with a hook in front of every function.
+      - name: "Mach-O: programs made at random behave alike after a rewrite"
+        if: ${{ !cancelled() }}
+        env:
+          SEEDS: ${{ inputs.seeds }}
+        run: |
+          ulimit -c 0
+          DIFF_OUT="$RUNNER_TEMP/differential" python3 -I tools/audit/checks/differential.py \
+            target/debug/truant ${SEEDS:-101 15} 4
+
+      - name: Keep the programs that differ
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: differential-macos
+          path: ${{ runner.temp }}/differential
+          if-no-files-found: ignore
 
       - name: "Mach-O: replace hook changes the return value"
         if: ${{ !cancelled() }}

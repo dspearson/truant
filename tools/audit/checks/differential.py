@@ -6,9 +6,14 @@ Every seed gives one C program (switches, loops, calls through pointers, compute
 prints is defined). The program is built several ways (compiler, optimisation, kind of
 link, with and without unwind tables, stripped), each build is rewritten with coverage,
 and the original and the rewritten program are run: exit status, stdout and stderr have to
-be the same. On x86-64, a build that has its symbols is rewritten a second time, with a
-hook in front of every function of the program that takes one (a handler that returns at
-once), and has to behave the same again.
+be the same. A build that has its symbols is rewritten a second time, with a hook in front
+of every function of the program that takes one (a handler that returns at once), and has
+to behave the same again.
+
+On Linux the programs are ELF files for the processor of the machine, built with gcc and
+clang. On macOS they are Mach-O files built with clang, for Apple's processors and for
+x86-64 alike where a program for x86-64 runs (Rosetta); a line that begins with NOTE says
+when one of the two does not.
 
 Usage: differential.py <truant> [first seed] [number of seeds] [builds per seed]
 The output directory is $DIFF_OUT (default ./differential-out); what differs is kept there.
@@ -31,10 +36,15 @@ BUILDS = int(sys.argv[4]) if len(sys.argv) > 4 else 4
 OUT = os.environ.get("DIFF_OUT", os.path.join(os.getcwd(), "differential-out"))
 os.makedirs(OUT, exist_ok=True)
 ENV = {"LC_ALL": "C", "PATH": os.environ["PATH"]}
+# (On macOS the compiler is found through these two when they are set.)
+ENV.update({name: os.environ[name] for name in ("DEVELOPER_DIR", "SDKROOT") if name in os.environ})
 # What one call of a function may cost, in statements run: a program ends in good time.
 BUDGET = 3000
-# The handler of the hooks is one instruction of this machine.
-HOOKS = platform.machine() in ("x86_64", "AMD64")
+SYSTEM = platform.system()
+# The processor of this machine, by one name on every system.
+MACHINE = {"AMD64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
+# The handler of the hooks is one instruction, a return, for each kind of processor.
+RETURNS = {"x86_64": "[0xC3]", "aarch64": "[0xC0, 0x03, 0x5F, 0xD6]"}
 
 
 class Program:
@@ -178,8 +188,64 @@ def have(tool):
     return shutil.which(tool) is not None
 
 
+def runs_here(arch):
+    """Whether a program that clang builds for `arch` on this Mac also runs on it."""
+    probe = os.path.join(OUT, f"probe-{arch}")
+    try:
+        built = subprocess.run(["clang", "-arch", arch, "-x", "c", "-o", probe, "-"],
+                               input=b"int main(void) { return 0; }\n", capture_output=True, env=ENV)
+        return built.returncode == 0 and subprocess.run(
+            [probe], capture_output=True, timeout=120, stdin=subprocess.DEVNULL, env=ENV).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        if os.path.exists(probe):
+            os.remove(probe)
+
+
+# The processors for which the programs of a Mac are built, as clang names them.
+MAC_PROCESSORS = []
+if SYSTEM == "Darwin":
+    for arch in ("arm64", "x86_64"):
+        if runs_here(arch):
+            MAC_PROCESSORS.append(arch)
+        else:
+            print(f"NOTE a program built for {arch} does not run here: none is made", flush=True)
+
+
+def mach_o_builds(rng, threads):
+    """Ways to build a program on macOS. `STRIP` is no flag of the compiler: the symbols
+    are taken out of the program when it is built."""
+    ways = []
+    for arch in MAC_PROCESSORS:
+        for opt in ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"):
+            ways.append((arch, ["-arch", arch, opt]))
+    # What the linker writes besides the code is what a rewrite goes by: the list of the
+    # functions, the list of the data in the code (the tables of `switch` statements are
+    # in the text on x86-64), the symbols, the room in the header, the kind of fixups.
+    extras = [[], ["-Wl,-headerpad_max_install_names"], ["-Wl,-x"], ["-Wl,-dead_strip"], ["STRIP"],
+              ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"], ["-flto"], ["-fomit-frame-pointer"],
+              ["-Wl,-no_function_starts"], ["-Wl,-no_data_in_code_info"], ["-Wl,-no_fixup_chains"],
+              ["-Wl,-no_function_starts", "STRIP"],
+              ["-Wl,-no_function_starts", "-Wl,-no_data_in_code_info", "STRIP"]]
+    # An older system as the target: other load commands, lazy binding through stubs; and
+    # a program that is loaded where it was linked, which only x86-64 can be.
+    old = ["-mmacosx-version-min=10.13"]
+    for_one = {"x86_64": [old, old + ["-Wl,-no_pie"], old + ["-Wl,-no_pie", "-mdynamic-no-pic"]]}
+    chosen = []
+    for arch, flags in rng.sample(ways, min(BUILDS, len(ways))):
+        flags = flags + rng.choice(extras + for_one.get(arch, []))
+        if threads:
+            flags.append("-pthread")
+        chosen.append(("clang", flags, {"arm64": "aarch64"}.get(arch, arch)))
+    return chosen
+
+
 def builds_of(rng, threads):
-    """Ways to build a program: a name and the command line without the files."""
+    """Ways to build a program: the compiler, the command line without the files, and the
+    processor that the program is for."""
+    if SYSTEM == "Darwin":
+        return mach_o_builds(rng, threads)
     ways = []
     compilers = [c for c in ("gcc", "clang") if have(c)]
     for compiler in compilers:
@@ -189,6 +255,10 @@ def builds_of(rng, threads):
     extras = [[], ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"], ["-fcf-protection=none"],
               ["-s"], ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-s"], ["-fomit-frame-pointer"],
               ["-fno-plt"], ["-fPIC"]]
+    if MACHINE == "aarch64":
+        # Landing pads and signed return addresses: the default of some systems, and not
+        # of others.
+        extras += [["-mbranch-protection=standard"], ["-mbranch-protection=none"]]
     chosen = []
     for compiler, flags in rng.sample(ways, min(BUILDS, len(ways))):
         flags = flags + rng.choice(extras)
@@ -198,11 +268,25 @@ def builds_of(rng, threads):
             flags.append("-fPIE")
         if threads:
             flags.append("-pthread")
-        chosen.append((compiler, flags))
+        chosen.append((compiler, flags, MACHINE))
     if have("musl-gcc") and rng.random() < 0.3:
         flags = [rng.choice(["-O1", "-O2", "-Os"]), "-static"] + (["-pthread"] if threads else [])
-        chosen.append(("musl-gcc", flags))
+        chosen.append(("musl-gcc", flags, MACHINE))
     return chosen
+
+
+def build(compiler, flags, source, exe):
+    """Builds `source` into `exe`; whether that worked."""
+    line = [compiler, "-w", *[f for f in flags if f != "STRIP"], "-o", exe, source]
+    if subprocess.run(line, capture_output=True, env=ENV).returncode != 0:
+        return False
+    if "STRIP" in flags:
+        # (Taking the symbols out changes the file: its signature is made again, since a
+        # Mac with Apple's processor runs no program whose signature does not fit.)
+        for after in (["strip", exe], ["codesign", "-f", "-s", "-", exe]):
+            if subprocess.run(after, capture_output=True, env=ENV).returncode != 0:
+                return False
+    return True
 
 
 def run(path):
@@ -219,31 +303,32 @@ def functions_of(exe):
     found = []
     for line in names.splitlines():
         parts = line.split()
-        if len(parts) == 3 and parts[1] in "tT" and re.fullmatch(r"(f\d+|leap|fall|worker|main)(\..*)?", parts[2]):
+        # (A Mach-O file has an underscore in front of every name of C.)
+        if len(parts) == 3 and parts[1] in "tT" and re.fullmatch(r"_?(f\d+|leap|fall|worker|main)(\..*)?", parts[2]):
             found.append(int(parts[0], 16))
     return sorted(set(found))
 
 
-def hook_file(path, addresses):
+def hook_file(path, addresses, returns):
     with open(path, "w") as f:
         for va in addresses:
-            f.write(f'[[hook]]\ntarget = "{va:#x}"\nmode = "pre"\nshellcode = [0xC3]\n\n')
+            f.write(f'[[hook]]\ntarget = "{va:#x}"\nmode = "pre"\nshellcode = {returns}\n\n')
 
 
-def with_hooks(exe, d, want):
+def with_hooks(exe, d, want, returns):
     """Rewrites `exe` with coverage and a hook in front of every function that takes one,
     and compares. Returns a verdict and a detail, or None where there is nothing to hook."""
     spec, hooked = os.path.join(d, "hooks.toml"), os.path.join(d, "p.hooked")
     lands = []
     for va in functions_of(exe):
-        hook_file(spec, [va])
+        hook_file(spec, [va], returns)
         dry = subprocess.run([T, exe, "-o", hooked, "--dry-run", "--hooks", spec, "--no-forkserver"],
                              capture_output=True, timeout=300)
         if dry.returncode == 0:
             lands.append(va)
     if not lands:
         return None
-    hook_file(spec, lands)
+    hook_file(spec, lands, returns)
     r = subprocess.run([T, exe, "-o", hooked, "--hooks", spec, "--no-forkserver"], capture_output=True, timeout=300)
     if r.returncode != 0:
         last = r.stderr.decode("latin1").replace("\x1b", "").strip().splitlines()[-1:]
@@ -260,15 +345,14 @@ def one(seed):
     source = program.source()
     rng = random.Random(seed * 7919 + 1)
     results = []
-    for number, (compiler, flags) in enumerate(builds_of(rng, program.threads)):
+    for number, (compiler, flags, processor) in enumerate(builds_of(rng, program.threads)):
         name = f"{seed}-{number}"
         what = f"{compiler} {' '.join(flags)}"
         d = os.path.join(OUT, name)
         os.makedirs(d, exist_ok=True)
         c, exe, cov = (os.path.join(d, f) for f in ("p.c", "p", "p.cov"))
         open(c, "w").write(source)
-        built = subprocess.run([compiler, "-w", *flags, "-o", exe, c], capture_output=True, env=ENV)
-        if built.returncode != 0:
+        if not build(compiler, flags, c, exe):
             results.append((name, "SKIP", f"{what}: does not build"))
             shutil.rmtree(d)
             continue
@@ -288,7 +372,8 @@ def one(seed):
             open(os.path.join(d, "how.txt"), "w").write(what + "\n")
             results.append((name, "MISMATCH", f"{what}: status {want[0]} -> {got[0]}"))
             continue
-        hooks = None if "-s" in flags or not HOOKS else with_hooks(exe, d, want)
+        returns = RETURNS.get(processor)
+        hooks = None if "-s" in flags or not returns else with_hooks(exe, d, want, returns)
         if hooks and hooks[0] != "OK":
             open(os.path.join(d, "want.txt"), "wb").write(repr(want).encode())
             open(os.path.join(d, "how.txt"), "w").write(what + "\n")

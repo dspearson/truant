@@ -1465,7 +1465,7 @@ behind a pipe from being started.
 | `trap_e2e` | A program that traps on purpose in five functions (`ud2`, `int3`, `hlt`), keeps a byte or two behind each trap that its handler reads, and goes on behind them: in one function the code decodes out of step from the byte on, in another the byte decodes as a `nop`. The same results and the same five bytes after the rewrite, linked three ways; a hook whose patch would carry such a trap off is refused, and one on the function that calls them works |
 | `data_in_function_e2e` | A function with a byte of data in it that the code jumps over: the patch that the sweep, out of step behind that byte, plans in the middle of an instruction is withdrawn, and the program computes what it computed |
 | `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so; the original is put at the output as a new file (a second name of the input keeps the input) with the permissions of an output |
-| `differential_e2e` | Programs made at random (`tools/audit/checks/differential.py`: switches, loops, calls through tables, computed gotos, `setjmp`, a signal, threads), built two ways each, behave the same after a rewrite with coverage and after one with a hook in front of every function; and the check notices a rewrite that changes a program, one that changes it only with hooks, and one that fails (needs python3 and gcc) |
+| `differential_e2e` | Programs made at random (`tools/audit/checks/differential.py`: switches, loops, calls through tables, computed gotos, `setjmp`, a signal, threads), built two ways each, behave the same after a rewrite with coverage and after one with a hook in front of every function; and the check notices a rewrite that changes a program, one that changes it only with hooks, and one that fails. The programs are ELF files for the processor of the machine on Linux, and Mach-O files on macOS: for arm64 and, where Rosetta runs them, for x86-64 (needs python3 and gcc, on macOS clang) |
 | `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes; the same where the code that takes them is in another section |
 | `own_address_e2e` | Code that takes the address of its own first instructions: a function that hands itself to another, and a program of the large position-independent model (which finds its GOT that way), built at three optimisation levels, behave as they did |
 | `go_e2e`, `data_in_text_e2e` | Programs built by the Go toolchain (natively, and for Windows under Wine; for macOS they are rewritten and read again, not run): goroutines, garbage collection, recovered nil-pointer panics (also one in a routine written in assembly that keeps its pointer in the frame pointer register, for x86-64 and for 32-bit Windows), the self-check of FIPS 140 mode (also with C code, and for Windows; for macOS and for the other machine the sum is made again and nothing is run); a C program with a table and a string between its functions, stripped and not |
@@ -1527,7 +1527,8 @@ header, which the step counts and does not take for a failure.
 The workflow runs on a push to `main`, on a pull request to `main`, and by hand on any
 branch (`gh workflow run ci.yml --ref BRANCH`). A branch that is neither of the first two is
 tested only on the machine of whoever works on it, so start it by hand before the branch is
-merged.
+merged. A run that is started by hand can be given other programs to make at random than
+the fifteen of every run: `-f seeds="FIRST COUNT"`.
 
 What each CI job does:
 
@@ -1535,10 +1536,14 @@ What each CI job does:
 - `msrv`: the same on the minimum supported Rust version (1.88).
 - `linux-tests`: the whole test suite on x86_64 and AArch64, then live checks that rewrite real
   programs and compare what they print and return with the originals (a system `ls`, hooks on
-  PIE, static and musl binaries, a shared object that is `dlopen`ed).
+  PIE, static and musl binaries, a shared object that is `dlopen`ed), and fifteen programs made
+  at random, four builds of each (`tools/audit/checks/differential.py`).
 - `macos-tests`, `windows-tests`: the unit and hook tests, live rewrites, and a hook that changes a
   return value. On macOS a program built by the Go toolchain is rewritten and run as well
-  (goroutines, the garbage collector, a recovered nil-pointer panic, FIPS 140 mode).
+  (goroutines, the garbage collector, a recovered nil-pointer panic, FIPS 140 mode), and so are
+  fifteen programs made at random, built four ways each for arm64 and for x86-64: the runner
+  runs a program for x86-64 through Rosetta, and that is where a rewritten Mach-O file for
+  x86-64 is run.
 - `extended-tests`: everything including the `#[ignore]`d tests (Wine, the AFL++ campaign), with
   Wine, AFL++ and the MinGW compilers for C and C++ installed. It is best effort: a failure there is
   reported but does not fail the workflow.

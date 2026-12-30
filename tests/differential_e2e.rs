@@ -7,20 +7,27 @@
 //! that is always the same goes through it with the build under test, and the check is
 //! checked itself: it has to notice a rewrite that changes what a program does, and one
 //! that fails.
+//!
+//! The programs are for the system and the processor the test runs on: ELF files on
+//! Linux, Mach-O files on macOS (there also for x86-64, where such a program runs).
+
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
 
-#[allow(unused_imports)]
 use common::*;
-#[allow(unused_imports)]
 use std::path::{Path, PathBuf};
-#[allow(unused_imports)]
 use std::process::Command;
+
+/// What the check needs here. (On macOS the compiler is clang, and `nm` comes with it.)
+#[cfg(target_os = "macos")]
+const TOOLS: [&str; 2] = ["python3", "clang"];
+#[cfg(not(target_os = "macos"))]
+const TOOLS: [&str; 3] = ["python3", "gcc", "nm"];
 
 /// What the check says about `count` programs from the seed `first` on, two builds each,
 /// with `rewriter` in the place of truant: its exit status, and its lines. What differs
 /// is kept in `kept`.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn differential(
     rewriter: &Path,
     first: u32,
@@ -49,7 +56,6 @@ fn differential(
 }
 
 /// How many builds the last line of the check counts under `verdict`.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn counted(lines: &[String], verdict: &str) -> usize {
     let words: Vec<&str> = lines.last().map_or("", String::as_str).split(' ').collect();
     words
@@ -61,7 +67,6 @@ fn counted(lines: &[String], verdict: &str) -> usize {
 
 /// A program for the place of truant: a shell script that is called as truant is
 /// (`INPUT -o OUTPUT ...`).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn stand_in(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
@@ -70,10 +75,9 @@ fn stand_in(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn programs_made_at_random_behave_alike_after_a_rewrite() {
-    if !require_tools(&["python3", "gcc", "nm"]) {
+    if !require_tools(&TOOLS) {
         return;
     }
     let dir = test_dir();
@@ -85,8 +89,9 @@ fn programs_made_at_random_behave_alike_after_a_rewrite() {
     }
     assert_eq!(status, Some(0), "{said}");
     assert!(counted(&lines, "OK") > 0, "{said}");
-    // (The first build of each of the two programs is one with symbols that is linked
-    // dynamically, whichever of the compilers are installed.)
+    // (On Linux the first build of each of the two programs is one with symbols that is
+    // linked dynamically, whichever of the compilers are installed; on macOS every build
+    // has the name of `main` at least.)
     assert!(counted(&lines, "OK-HOOKED") > 0, "{said}");
     for verdict in ["MISMATCH", "REWRITE-FAIL", "GENERATOR"] {
         assert_eq!(counted(&lines, verdict), 0, "{said}");
@@ -96,10 +101,9 @@ fn programs_made_at_random_behave_alike_after_a_rewrite() {
     assert!(kept.is_empty(), "{kept:?}");
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn the_check_notices_a_program_that_was_changed_and_a_rewrite_that_fails() {
-    if !require_tools(&["python3", "gcc", "nm"]) {
+    if !require_tools(&TOOLS) {
         return;
     }
     let dir = test_dir();
