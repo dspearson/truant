@@ -377,3 +377,236 @@ fn the_build_version_and_dylinker_are_never_traded_for_room() {
         run(&built.bytes).expect_err("the rewrite must not succeed by dropping required commands");
     assert!(err.contains("load command space"), "{err}");
 }
+
+// ── arm64 without room for two commands ─────────────────────────────────────────────────
+//
+// A rewrite for arm64 keeps its data and its code apart: a page of data, and the code
+// behind it. Each has a load command of its own where the header has room for two (and
+// for the one of the signature): 160 bytes. A program that was linked without asking for
+// room has less. The page of data lies where `__LINKEDIT` began, which is where the
+// segment in front of it ends; when that is a segment the program may write to, the page
+// becomes more of its end (memory that the loader fills with zeros), and one command is
+// enough: 88 bytes. The addresses are the same either way, and so is the code.
+
+/// What one new load command needs, and what two need, each with the one of the signature.
+#[cfg(feature = "aarch64")]
+const ONE: usize = 72 + SIGNATURE;
+#[cfg(feature = "aarch64")]
+const TWO: usize = 144 + SIGNATURE;
+/// A page of a program for arm64.
+#[cfg(feature = "aarch64")]
+const PAGE: u64 = 0x4000;
+
+/// A program for arm64 with a segment of data in front of `__LINKEDIT` and `slack` free
+/// bytes in its header, none of which a rewrite can add to.
+#[cfg(feature = "aarch64")]
+fn arm64_with_data(slack: usize) -> MachoBuilder {
+    MachoBuilder::exe_arm64()
+        .order(bare_order(false))
+        .with_data()
+        .slack(slack)
+}
+
+#[cfg(feature = "aarch64")]
+#[test]
+fn a_program_for_arm64_without_room_for_two_commands_gets_one() {
+    for slack in [ONE, ONE + 8, TWO - 8] {
+        let built = arm64_with_data(slack).build();
+        let before = Parsed::parse(&built.bytes).unwrap();
+        let out = run(&built.bytes).unwrap_or_else(|e| panic!("{slack} free bytes: {e}"));
+        let problems = check_structure(&out);
+        assert!(problems.is_empty(), "{slack} free bytes: {problems:?}");
+        let after = Parsed::parse(&out).unwrap();
+
+        // One new segment, the one of the code: the page of data has no command.
+        assert_eq!(after.segments.len(), before.segments.len() + 1, "{slack}");
+        assert!(after.segment("__TR_DAT").is_none(), "{slack}");
+        let was = before.segment("__DATA").unwrap();
+        let data = after.segment("__DATA").unwrap();
+        let code = after.segment("__TR_COV").unwrap();
+        let linkedit = after.segment("__LINKEDIT").unwrap();
+        // The segment of data has the page as memory behind what it has in the file...
+        assert_eq!(data.vmsize, was.vmsize + PAGE, "{slack}");
+        assert_eq!(
+            (data.vmaddr, data.fileoff, data.filesize),
+            (was.vmaddr, was.fileoff, was.filesize),
+            "{slack}"
+        );
+        // ...the code lies behind the page, and __LINKEDIT behind the code.
+        assert_eq!(code.vmaddr, was.vmaddr + was.vmsize + PAGE, "{slack}");
+        assert_eq!(linkedit.vmaddr, code.vmaddr + code.vmsize, "{slack}");
+        // The room of the command of the signature is left.
+        assert!(after.walk_end + SIGNATURE <= built.text_off, "{slack}");
+    }
+}
+
+#[cfg(feature = "aarch64")]
+#[test]
+fn the_code_is_the_same_with_one_command_as_with_two() {
+    // Two programs that differ in one load command that the loader needs, of 72 bytes, and
+    // have their code at the same place: the first has room for two new commands, and the
+    // second for one.
+    let filler = format!("/usr/lib/lib{}.dylib", "x".repeat(26));
+    let mut order = bare_order(false);
+    order.push(Lc::LoadDylib(filler));
+    let roomy = arm64_with_data(TWO).build();
+    let tight = MachoBuilder::exe_arm64()
+        .order(order)
+        .with_data()
+        .slack(ONE)
+        .build();
+    assert_eq!(tight.text_off, roomy.text_off);
+
+    let two = run(&roomy.bytes).unwrap();
+    let one = run(&tight.bytes).unwrap();
+    for out in [&one, &two] {
+        let problems = check_structure(out);
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+    let (with_two, with_one) = (Parsed::parse(&two).unwrap(), Parsed::parse(&one).unwrap());
+    assert!(with_two.segment("__TR_DAT").is_some());
+    assert!(with_one.segment("__TR_DAT").is_none());
+
+    // The code that was added is the same, at the same addresses, and so is the code of
+    // the program with its patches.
+    assert_eq!(
+        segment_bytes(&one, &with_one, "__TR_COV"),
+        segment_bytes(&two, &with_two, "__TR_COV")
+    );
+    let text = roomy.text_off..roomy.text_off + roomy.text_size;
+    assert_eq!(one[text.clone()], two[text]);
+    assert_eq!(
+        with_one.segment("__LINKEDIT").unwrap().vmaddr,
+        with_two.segment("__LINKEDIT").unwrap().vmaddr
+    );
+    // The page of data is in the file where it has a command, and memory only where it
+    // has none.
+    assert_eq!(one.len() as u64 + PAGE, two.len() as u64);
+    assert_eq!(
+        with_one.segment("__TR_COV").unwrap().fileoff + PAGE,
+        with_two.segment("__TR_COV").unwrap().fileoff
+    );
+}
+
+/// The rewrite of `input` is refused for lack of room in the header.
+#[cfg(feature = "aarch64")]
+fn refused_for_lack_of_room(what: &str, input: &[u8]) {
+    match run(input) {
+        Err(msg) => assert!(msg.contains("load command space"), "{what}: {msg}"),
+        Ok(out) => panic!("{what}: rewritten, {:?}", check_structure(&out)),
+    }
+}
+
+#[cfg(feature = "aarch64")]
+#[test]
+fn one_command_needs_its_room_and_a_segment_that_stays_writable() {
+    // Less room than one command and the signature need.
+    refused_for_lack_of_room("80 bytes", &arm64_with_data(ONE - 8).build().bytes);
+
+    let built = arm64_with_data(ONE).build();
+    let data = built.lc_at(&Lc::Data).unwrap();
+    let linkedit = built.lc_at(&Lc::LinkEdit).unwrap();
+    // (The file as it is built can be rewritten: each case below takes one thing away.)
+    run(&built.bytes).expect("room for one command, and a segment of data");
+
+    // A segment that the loader makes read-only once it has put the addresses in.
+    let mut constant = built.bytes.clone();
+    constant[data + 68..data + 72].copy_from_slice(&0x10_u32.to_le_bytes());
+    refused_for_lack_of_room("a segment that becomes read-only", &constant);
+
+    // A segment that the program may not write to.
+    let mut read_only = built.bytes.clone();
+    read_only[data + 60..data + 64].copy_from_slice(&1_u32.to_le_bytes());
+    refused_for_lack_of_room("a read-only segment", &read_only);
+
+    // A segment that does not end where __LINKEDIT begins: the page of data would not
+    // lie behind it.
+    let mut apart = built.bytes.clone();
+    let moved = rd_u64(&apart, linkedit + 24) + PAGE;
+    apart[linkedit + 24..linkedit + 32].copy_from_slice(&moved.to_le_bytes());
+    refused_for_lack_of_room("a gap in front of __LINKEDIT", &apart);
+}
+
+#[test]
+fn a_program_for_x86_64_has_one_segment_and_nothing_to_share() {
+    // Its one new segment is data and code at once: there is no page of data that another
+    // segment could take, with or without a segment of data in the file.
+    let built = MachoBuilder::exe_x86_64()
+        .order(bare_order(false))
+        .with_data()
+        .slack(72 + SIGNATURE - 8)
+        .build();
+    match run(&built.bytes) {
+        Err(msg) => assert!(msg.contains("load command space"), "{msg}"),
+        Ok(out) => panic!("rewritten: {:?}", check_structure(&out)),
+    }
+}
+
+#[cfg(feature = "aarch64")]
+#[test]
+fn a_rewrite_without_coverage_has_one_segment_and_nothing_to_share() {
+    // Without coverage a rewrite for arm64 adds one segment too, and its command needs
+    // its room like any other.
+    let built = arm64_with_data(ONE - 8).build();
+    let dir = test_dir();
+    let (inp, out) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::write(&inp, &built.bytes).unwrap();
+    let mut config = coverage_config(&inp, &out);
+    config.no_coverage = true;
+    match rewrite(&config) {
+        Err(e) => {
+            let msg = format!("{e:#}");
+            assert!(msg.contains("load command space"), "{msg}");
+        }
+        Ok(_) => panic!(
+            "rewritten: {:?}",
+            check_structure(&std::fs::read(&out).unwrap())
+        ),
+    }
+}
+
+#[cfg(feature = "aarch64")]
+#[test]
+fn a_hook_that_is_on_from_the_start_needs_the_command_of_the_data() {
+    // The switch of a hook is a byte of the page of data, and it is 1 when the hook is on
+    // from the start: that page cannot be memory that the loader fills with zeros.
+    let hooked = |slack: usize| {
+        let built = arm64_with_data(slack).build();
+        let dir = test_dir();
+        let (inp, out) = (dir.path().join("in"), dir.path().join("out"));
+        std::fs::write(&inp, &built.bytes).unwrap();
+        let spec = write_hooks(
+            dir.path(),
+            "hook",
+            &format!(
+                "[[hook]]\ntarget = \"{:#x}\"\nmode = \"pre\"\nshellcode = [0xC0, 0x03, 0x5F, 0xD6]\n",
+                built.text_va()
+            ),
+        );
+        let mut config = coverage_config(&inp, &out);
+        config.hooks = Some(spec);
+        rewrite(&config).map_err(|e| format!("{e:#}"))
+    };
+    let refused = hooked(ONE).expect_err("a page of data that is not all zeros");
+    assert!(refused.contains("load command space"), "{refused}");
+    // With room for both commands the same hook goes in.
+    let result = hooked(TWO).expect("room for two commands");
+    assert_eq!(result.hooks_applied, 1);
+}
+
+#[cfg(feature = "aarch64")]
+#[test]
+fn the_chained_fixups_describe_one_new_segment_when_one_command_is_added() {
+    let built = arm64_with_data(ONE + 16).chained().build();
+    let out = run(&built.bytes).unwrap();
+    let problems = check_structure(&out);
+    assert!(problems.is_empty(), "{problems:?}");
+    let parsed = Parsed::parse(&out).unwrap();
+    assert!(parsed.segment("__TR_DAT").is_none());
+    // The loader wants one entry for every segment of the file.
+    let (at, size) = parsed
+        .linkedit_data(&out, lc::DYLD_CHAINED_FIXUPS)
+        .expect("chained fixups");
+    let starts = chained_segment_starts(&out[at..at + size]).unwrap();
+    assert_eq!(starts.len(), parsed.segments.len());
+}

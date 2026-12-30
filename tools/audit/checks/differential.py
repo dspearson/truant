@@ -273,9 +273,12 @@ def mach_o_builds(rng, threads):
         extra = rng.choice(extras + for_one.get(arch, []))
         flags = flags + extra
         # A rewrite for arm64 adds two segments, and the header that the linker leaves
-        # has no room for their load commands: such a program is built with the room. The
-        # build with nothing else asked for stays as the linker makes it.
-        if arch == "arm64" and extra and "-Wl,-headerpad_max_install_names" not in extra:
+        # has no room for the load commands of both. Half of these programs are built with
+        # the room. The others stay as the linker makes them, and so does the build with
+        # nothing else asked for: such a program is rewritten with one command where its
+        # header has room for that and it has data of its own, and is refused where not.
+        if (arch == "arm64" and extra and "-Wl,-headerpad_max_install_names" not in extra
+                and rng.random() < 0.5):
             flags.append("-Wl,-headerpad_max_install_names")
         if threads:
             flags.append("-pthread")

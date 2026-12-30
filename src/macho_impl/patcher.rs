@@ -98,6 +98,42 @@ fn added_lc_size(ctx: &MachOContext, hooks: &[ResolvedHook], no_coverage: bool) 
         }
 }
 
+/// `SG_READ_ONLY`: the loader makes the segment read-only once it has put the addresses in
+/// (`__DATA_CONST`).
+const SG_READ_ONLY: u32 = 0x10;
+const VM_PROT_WRITE: u32 = 0x2;
+
+/// A segment of the file that takes the page of data of the arm64 layout as more of its
+/// own end: where its load command lies, and how much memory it has now.
+#[derive(Debug, Clone, Copy)]
+struct DataHost {
+    lc_offset: usize,
+    vmsize: u64,
+}
+
+/// The segment that ends where `__LINKEDIT` begins, when the program may write to it as long
+/// as it runs. The page of data lies exactly behind it, so the segment can have that page
+/// as zero-filled memory of its own, and the page needs no load command.
+fn data_host(data: &[u8], ctx: &MachOContext, ncmds: u32) -> Option<DataHost> {
+    list_load_commands(data, ctx.header_size, ncmds, ctx.lc_end_offset as usize)
+        .into_iter()
+        .filter(|lc| lc.cmd == LC_SEGMENT_64 && lc.size >= LC_SEGMENT_64_SIZE as usize)
+        .find_map(|lc| {
+            let field = data.get(lc.offset..lc.offset + LC_SEGMENT_64_SIZE as usize)?;
+            let u64_at = |at: usize| u64::from_le_bytes(field[at..at + 8].try_into().expect("8"));
+            let u32_at = |at: usize| u32::from_le_bytes(field[at..at + 4].try_into().expect("4"));
+            let (vmaddr, vmsize) = (u64_at(24), u64_at(32));
+            let (initprot, flags) = (u32_at(60), u32_at(68));
+            let stays_writable = initprot & VM_PROT_WRITE != 0 && flags & SG_READ_ONLY == 0;
+            (stays_writable && vmaddr.checked_add(vmsize) == Some(ctx.linkedit_vmaddr)).then_some(
+                DataHost {
+                    lc_offset: lc.offset,
+                    vmsize,
+                },
+            )
+        })
+}
+
 /// Align a value up to the given alignment.
 fn align_up(val: u64, align: u64) -> u64 {
     (val + align - 1) & !(align - 1)
@@ -143,6 +179,9 @@ struct MachoLayout {
     is_arm64: bool,
     use_got_shmat: bool,
     arm64_split: bool,
+    /// The segment that has the page of data as its end, where the header has room for
+    /// one new load command and not for two ([`data_host`]).
+    data_host: Option<DataHost>,
     segment_va: u64,
     data_va: u64,
     init_va: u64,
@@ -396,6 +435,7 @@ fn compute_layout(
     hooks: &[ResolvedHook],
     no_coverage: bool,
     page_sz: u64,
+    data_host: Option<DataHost>,
 ) -> Result<MachoLayout> {
     let use_got_shmat =
         ctx.chained_fixups_lc_offset.is_some() && ctx.cputype != CPU_TYPE_ARM64 && !ctx.is_dylib;
@@ -437,6 +477,7 @@ fn compute_layout(
         is_arm64,
         use_got_shmat,
         arm64_split,
+        data_host,
         segment_va,
         data_va,
         init_va,
@@ -1201,6 +1242,16 @@ fn patch_code_sites(
     Ok((blocks_patched, hooks_applied, heap_san_intercepted))
 }
 
+/// How many `LC_SEGMENT_64` commands the layout adds: one for the code, and on arm64 one
+/// for the page of data, unless a segment of the file has that page as its end.
+fn new_segment_commands(layout: &MachoLayout) -> u32 {
+    if layout.arm64_split && layout.data_host.is_none() {
+        2
+    } else {
+        1
+    }
+}
+
 /// Build chained fixups blob if needed (must happen before file layout restructuring).
 ///
 /// The new segments have to be described by the blob whether or not coverage is on: dyld
@@ -1228,7 +1279,7 @@ fn build_fixups_blob(
         );
         Ok(Some(blob))
     } else if ctx.chained_fixups_lc_offset.is_some() {
-        let extra_segs: u32 = if layout.arm64_split { 2 } else { 1 };
+        let extra_segs = new_segment_commands(layout);
         let blob = rebuild_chained_fixups_add_n_empty_segments(data, ctx, extra_segs)
             .context("failed to rebuild chained fixups (empty segment entries)")?;
         tracing::info!(
@@ -1265,7 +1316,10 @@ fn restructure_file_layout(
         let pad1 = align_up(data.len() as u64, layout.page_sz) - data.len() as u64;
         data.extend(std::iter::repeat_n(0u8, pad1 as usize));
         file_offset_of_segment = data.len() as u64;
-        data.extend_from_slice(segment_data);
+        // (A page of data that is the zero-filled end of a segment is memory only.)
+        if layout.data_host.is_none() {
+            data.extend_from_slice(segment_data);
+        }
 
         if layout.arm64_split {
             let pad_code = align_up(data.len() as u64, layout.page_sz) - data.len() as u64;
@@ -1342,29 +1396,46 @@ fn insert_load_commands_and_update_entry(
     mut sizeofcmds: u32,
     no_coverage: bool,
 ) -> Result<()> {
-    let lc_seg_count: u32 = if layout.arm64_split { 2 } else { 1 };
+    let lc_seg_count = new_segment_commands(layout);
     let lc_total_size = LC_SEGMENT_64_SIZE * lc_seg_count
         + if sizes.needs_lc_routines_64 {
             LC_ROUTINES_64_SIZE
         } else {
             0
         };
+    // The segment that has the page of data as its end grows by that page: memory that the
+    // loader fills with zeros, behind what the segment has in the file. (Before the
+    // commands move: its own may lie behind the place where the new ones go in.)
+    if let Some(host) = layout.data_host {
+        let grown = host
+            .vmsize
+            .checked_add(sizes.segment_vmsize)
+            .context("the segment in front of __LINKEDIT is too large")?;
+        data.get_mut(host.lc_offset + 32..host.lc_offset + 40)
+            .context("the load command of the segment in front of __LINKEDIT moved")?
+            .copy_from_slice(&grown.to_le_bytes());
+    }
     let (lc_insert_offset, _lc_end_post_shift) = find_lc_insert_offset(data, ctx, lc_total_size)?;
 
     if layout.arm64_split {
+        let code_at = if layout.data_host.is_some() {
+            lc_insert_offset
+        } else {
+            write_lc_segment_64_named(
+                data,
+                lc_insert_offset,
+                b"__TR_DAT\0\0\0\0\0\0\0\0",
+                layout.segment_va,
+                sizes.segment_vmsize,
+                file_layout.file_offset_of_segment,
+                sizes.segment_size,
+                0x3,
+            )?;
+            lc_insert_offset + LC_SEGMENT_64_SIZE as usize
+        };
         write_lc_segment_64_named(
             data,
-            lc_insert_offset,
-            b"__TR_DAT\0\0\0\0\0\0\0\0",
-            layout.segment_va,
-            sizes.segment_vmsize,
-            file_layout.file_offset_of_segment,
-            sizes.segment_size,
-            0x3,
-        )?;
-        write_lc_segment_64_named(
-            data,
-            lc_insert_offset + LC_SEGMENT_64_SIZE as usize,
+            code_at,
             b"__TR_COV\0\0\0\0\0\0\0\0",
             layout.segment_va + layout.page_sz,
             sizes.code_segment_vmsize,
@@ -1538,18 +1609,32 @@ fn patch_macho(
     // Step 2: Verify the new load commands fit before the first section. They are written
     // over the free space after the existing commands; if it is too small they would
     // overwrite the start of __text.
-    if available_lc_space < lc_needed {
-        bail!(
+    //
+    // A program for arm64 that was linked without asking for room has less than the two
+    // commands of data and code need (and the one of the signature). Its page of data can
+    // then be the end of the writable segment that it lies behind, without a command of its
+    // own: the addresses are the same, so the code is, and what is in the header differs.
+    let no_room = || {
+        anyhow::anyhow!(
             "insufficient load command space: {} bytes available in the header, {} needed for \
              the new segment load commands and the one of the code signature.\n\
              Rebuild the binary with -headerpad_max_install_names (or -headerpad <bytes>)",
             available_lc_space,
             lc_needed,
-        );
-    }
+        )
+    };
+    let host = if available_lc_space >= lc_needed {
+        None
+    } else if uses_split_segments(ctx, hooks, no_coverage)
+        && available_lc_space + u64::from(LC_SEGMENT_64_SIZE) >= lc_needed
+    {
+        Some(data_host(&data, ctx, ncmds).ok_or_else(&no_room)?)
+    } else {
+        return Err(no_room());
+    };
 
     // Step 3: Compute layout parameters.
-    let layout = compute_layout(ctx, &data, hooks, no_coverage, page_sz)?;
+    let layout = compute_layout(ctx, &data, hooks, no_coverage, page_sz, host)?;
     // The new segment starts where __LINKEDIT starts; if that is already out of reach of the
     // code it patches there is no point in generating anything.
     if !no_coverage || !hooks.is_empty() {
@@ -1632,6 +1717,13 @@ fn patch_macho(
         &heap_san_code,
     );
 
+    // The page of data that a segment of the file zero-fills has to begin as zeros. (The
+    // switches of hooks that are on from the start are not: such a rewrite needs the
+    // command that the header has no room for.)
+    if layout.data_host.is_some() && segment_data.iter().any(|&byte| byte != 0) {
+        return Err(no_room());
+    }
+
     // Step 10: Patch code sites (basic blocks, hooks, persistent, heap san).
     let (blocks_patched, hooks_applied, heap_san_intercepted) = patch_code_sites(
         &mut data,
@@ -1704,6 +1796,12 @@ fn patch_macho(
         layout.segment_va,
         sizes.segment_size,
     );
+    if layout.data_host.is_some() {
+        tracing::info!(
+            "the header has room for one new load command and not for two: the page of data \
+             is the zero-filled end of the segment in front of __LINKEDIT"
+        );
+    }
 
     Ok(PatchResult {
         data,
