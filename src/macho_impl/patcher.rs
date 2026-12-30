@@ -62,6 +62,8 @@ const LC_SEGMENT_64: u32 = 0x19;
 const LC_SEGMENT_64_SIZE: u32 = 72; // sizeof(segment_command_64)
 /// `sizeof(routines_command_64)`.
 const LC_ROUTINES_64_SIZE: u32 = 72;
+/// `sizeof(linkedit_data_command)`: what `LC_CODE_SIGNATURE` takes in the header.
+const LC_CODE_SIGNATURE_SIZE: u32 = 16;
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 
 /// True if the new code is split into a writable data segment and an executable code segment
@@ -1524,8 +1526,13 @@ fn patch_macho(
 
     // Step 1: Reclaim LC space by stripping non-essential load commands, until the header has
     // room for everything this patch adds: one segment (two for the arm64 split layout) and,
-    // for a dylib without an init section, LC_ROUTINES_64.
-    let lc_needed = u64::from(added_lc_size(ctx, hooks, no_coverage));
+    // for a dylib without an init section, LC_ROUTINES_64. And for the command of the code
+    // signature: the one of the input goes with its signature, and whoever signs the output
+    // (truant, where `codesign` is installed) puts one back. It has to fit in front of the
+    // first section like every other command: `codesign` was seen to write it over the
+    // first 16 bytes of `__text` when the header had no room left.
+    let lc_needed =
+        u64::from(added_lc_size(ctx, hooks, no_coverage)) + u64::from(LC_CODE_SIGNATURE_SIZE);
     let (ncmds, sizeofcmds, available_lc_space) = reclaim_lc_space(&mut data, ctx, lc_needed);
 
     // Step 2: Verify the new load commands fit before the first section. They are written
@@ -1534,7 +1541,7 @@ fn patch_macho(
     if available_lc_space < lc_needed {
         bail!(
             "insufficient load command space: {} bytes available in the header, {} needed for \
-             the new segment load commands.\n\
+             the new segment load commands and the one of the code signature.\n\
              Rebuild the binary with -headerpad_max_install_names (or -headerpad <bytes>)",
             available_lc_space,
             lc_needed,

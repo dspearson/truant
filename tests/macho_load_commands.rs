@@ -49,20 +49,30 @@ fn bare_order(dylib: bool) -> Vec<Lc> {
     }
 }
 
-/// Files of every kind with the bytes of load commands the rewrite adds to them.
+/// What the command of the code signature takes in the header. The rewrite removes the
+/// one of the input with its signature, and signing the output puts one back: its room is
+/// part of what a rewrite needs.
+const SIGNATURE: usize = 16;
+
+/// Files of every kind with the room in the header that a rewrite of them needs: the load
+/// commands it adds, and the one of the signature.
 fn kinds() -> Vec<(&'static str, MachoBuilder, usize)> {
     let mut v = vec![
         // One LC_SEGMENT_64.
-        ("x86_64 exe", MachoBuilder::exe_x86_64(), 72),
+        ("x86_64 exe", MachoBuilder::exe_x86_64(), 72 + SIGNATURE),
         // A segment and the LC_ROUTINES_64 that calls the init code of a dylib without one.
-        ("x86_64 dylib", MachoBuilder::dylib_x86_64(), 144),
+        (
+            "x86_64 dylib",
+            MachoBuilder::dylib_x86_64(),
+            144 + SIGNATURE,
+        ),
     ];
     if cfg!(feature = "aarch64") {
         v.extend([
             // Separate data and code segments.
-            ("arm64 exe", MachoBuilder::exe_arm64(), 144),
+            ("arm64 exe", MachoBuilder::exe_arm64(), 144 + SIGNATURE),
             // Both, plus LC_ROUTINES_64.
-            ("arm64 dylib", MachoBuilder::dylib_arm64(), 216),
+            ("arm64 dylib", MachoBuilder::dylib_arm64(), 216 + SIGNATURE),
         ]);
     }
     v
@@ -85,7 +95,8 @@ fn less_room_than_the_new_load_commands_need_is_refused() {
                 ),
                 Ok(out) => panic!(
                     "{name}, {slack} free bytes for {need} needed: the rewrite succeeded and \
-                     left {:?} (the new commands overwrite __text)",
+                     left {:?} (the new commands, or the one of the signature that is put \
+                     back, overwrite __text)",
                     check_structure(&out)
                 ),
             }
@@ -101,9 +112,10 @@ fn exactly_enough_room_is_enough() {
         let out = run(&built.bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         let problems = check_structure(&out);
         assert!(problems.is_empty(), "{name}: {problems:?}");
-        // The new commands ended exactly where __text begins.
+        // What is left in front of __text is the room of the signature command, and no
+        // more.
         let parsed = Parsed::parse(&out).unwrap();
-        assert_eq!(parsed.walk_end, built.text_off, "{name}");
+        assert_eq!(parsed.walk_end + SIGNATURE, built.text_off, "{name}");
     }
 }
 
@@ -123,8 +135,9 @@ fn a_dylib_that_already_has_an_init_section_needs_no_routines_command() {
         o.insert(1, Lc::Data);
         o
     };
-    let built = b.order(order).slack(72).build();
-    let out = run(&built.bytes).expect("72 bytes are enough for a dylib with an init section");
+    let built = b.order(order).slack(72 + SIGNATURE).build();
+    let out = run(&built.bytes)
+        .expect("a segment and the signature are all that a dylib with an init section needs");
     let problems = check_structure(&out);
     assert!(problems.is_empty(), "{problems:?}");
     assert!(
@@ -263,21 +276,22 @@ const REQUIRED: [u32; 4] = [lc::LOAD_DYLINKER, lc::BUILD_VERSION, lc::MAIN, lc::
 /// version 24, dylinker 32.
 fn tight_headers() -> Vec<(&'static str, MachoBuilder, usize, Vec<u32>)> {
     let mut v = vec![
-        // 72 needed: 24 free + signature 16 + source version 16 + data-in-code 16.
+        // 88 needed (the segment 72, the signature that is put back 16): 40 free +
+        // signature 16 + source version 16 + data-in-code 16.
         (
             "x86_64",
             MachoBuilder::exe_x86_64(),
-            24,
+            40,
             vec![lc::SOURCE_VERSION, lc::DATA_IN_CODE],
         ),
     ];
     if cfg!(feature = "aarch64") {
-        // 144 needed: 80 free + signature 16 + the three informational commands (48). The
+        // 160 needed: 96 free + signature 16 + the three informational commands (48). The
         // UUID (24), the build version (24) and the dylinker (32) would also have fitted.
         v.push((
             "arm64",
             MachoBuilder::exe_arm64(),
-            80,
+            96,
             vec![lc::SOURCE_VERSION, lc::DATA_IN_CODE, lc::FUNCTION_STARTS],
         ));
     }
@@ -301,6 +315,8 @@ fn stripping_stops_at_the_informational_commands() {
             assert_eq!(p.has(cmd), !stripped.contains(&cmd), "{arch}: 0x{cmd:x}");
         }
         assert!(!p.has(lc::CODE_SIGNATURE));
+        // ... and its room is there for the one that signing the output adds.
+        assert_eq!(p.walk_end + SIGNATURE, built.text_off, "{arch}");
     }
 }
 
@@ -311,7 +327,7 @@ fn not_enough_strippable_commands_is_an_error_not_a_broken_binary() {
     // nothing.
     #[cfg(feature = "aarch64")]
     {
-        let built = MachoBuilder::exe_arm64().slack(72).build();
+        let built = MachoBuilder::exe_arm64().slack(88).build();
         let err = run(&built.bytes).expect_err("the arm64 rewrite must not succeed");
         assert!(err.contains("load command space"), "{err}");
     }
@@ -319,18 +335,18 @@ fn not_enough_strippable_commands_is_an_error_not_a_broken_binary() {
 
 #[test]
 fn the_uuid_is_never_traded_for_room() {
-    // 72 needed: nothing free, the signature (16) and the three informational commands
-    // (48) make 64. The UUID (24) would make it up, and the program would not start:
-    // "dyld: missing LC_UUID load command".
-    let built = MachoBuilder::exe_x86_64().slack(0).build();
+    // 88 needed: 16 free, the signature (16) and the three informational commands (48)
+    // make 80. The UUID (24) would make it up, and the program would not start: "dyld:
+    // missing LC_UUID load command".
+    let built = MachoBuilder::exe_x86_64().slack(16).build();
     assert!(Parsed::parse(&built.bytes).unwrap().has(lc::UUID));
     let err = run(&built.bytes).expect_err("the rewrite must not succeed by dropping the UUID");
     assert!(err.contains("load command space"), "{err}");
 
     // With the eight bytes that were missing, the rewrite is made and the UUID is the one
     // of the input.
-    let built = MachoBuilder::exe_x86_64().slack(8).build();
-    let out = run(&built.bytes).expect("72 bytes can be made free");
+    let built = MachoBuilder::exe_x86_64().slack(24).build();
+    let out = run(&built.bytes).expect("88 bytes can be made free");
     let uuid = |d: &[u8]| {
         let p = Parsed::parse(d).unwrap();
         let command = p.find(lc::UUID)[0];
@@ -342,7 +358,7 @@ fn the_uuid_is_never_traded_for_room() {
 #[test]
 fn the_build_version_and_dylinker_are_never_traded_for_room() {
     // Nothing strippable at all: the signature (16) and the free space (24) fall short of
-    // the 72 an x86-64 executable needs. The dylinker (32) and build version (24) would
+    // the 88 an x86-64 executable needs. The dylinker (32) and build version (24) would
     // make it up, which is exactly what must not happen.
     let order = vec![
         Lc::PageZero,

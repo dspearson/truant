@@ -1816,6 +1816,20 @@ pub fn check_structure(d: &[u8]) -> Vec<String> {
             p.walk_end, first
         ));
     }
+    // A file without a signature gets one before it is run (Apple's processors run nothing
+    // that is not signed), and the command of a signature goes behind the others: there
+    // has to be room for it too.
+    if let Some(first) = p.first_section_offset()
+        && !p.has(lc::CODE_SIGNATURE)
+        && (p.walk_end as u64) <= first
+        && first - (p.walk_end as u64) < 16
+    {
+        bad.push(format!(
+            "no room for the command of a signature: {} bytes between the load commands \
+             and the first section",
+            first - p.walk_end as u64
+        ));
+    }
 
     // Segments: inside the file, in the file in order, not overlapping in memory.
     for s in &p.segments {
