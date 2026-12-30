@@ -68,7 +68,7 @@ fn main() -> Result<()> {
                 .action(ArgAction::SetTrue)
                 .conflicts_with("validate")
                 .help(
-                    "Analyse, check the options and report without writing output; with \
+                    "Do all that a rewrite does except writing the output, and report; with \
                      --hooks, print where every hook lands",
                 ),
         )
@@ -412,10 +412,9 @@ fn cmd_rewrite(input: &Path, matches: &clap::ArgMatches) -> Result<()> {
     let result = truant::rewrite(&config)?;
 
     if dry_run {
-        println!(
-            "dry run: {} basic blocks detected",
-            result.blocks_instrumented
-        );
+        // (The blocks of the plan: a rewrite may find no way to patch one of them, which
+        // it then counts as skipped.)
+        println!("dry run: {} basic blocks detected", result.patch_plan.len());
         // With --hooks: where every hook lands and what its patch displaces.
         if let Some(plan) = &result.hook_plan {
             print!("{plan}");

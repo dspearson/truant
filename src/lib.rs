@@ -1172,26 +1172,6 @@ fn rewrite_impl(
         }
     }
 
-    // A dry run stops here: the options, the hooks and the patch plan have been checked
-    // like a real rewrite would check them, and nothing has been written.
-    if config.dry_run {
-        return Ok(RewriteResult {
-            blocks_instrumented: blocks.len(),
-            blocks_skipped: 0,
-            segment_va: 0,
-            segment_size: 0,
-            output_path: None,
-            heap_san_intercepted: 0,
-            preload_lib_path: None,
-            sidecar_san_lib_path: None,
-            persistent_mode: config.persistent_addr.is_some(),
-            hooks_applied: 0,
-            hook_preload_lib_path: None,
-            hook_plan,
-            patch_plan: patch_plan(&blocks),
-        });
-    }
-
     // Create format-specific patcher
     let patcher: Box<dyn traits::Patcher> = match binary_format {
         BinaryFormat::Elf => Box::new(ElfPatcher::new(tramp_gen)),
@@ -1249,8 +1229,12 @@ fn rewrite_impl(
         .patch(&*ctx, &blocks, data, &instrumentation_opts, &resolved_hooks)
         .context("patching failed")?;
 
-    // In memory: the validated image is the result.
-    if let Some(capture) = capture {
+    // In memory: the validated image is the result. A dry run ends here too: the options,
+    // the hooks and the patch plan have been checked, and the image has been made as a
+    // rewrite makes it, because some refusals only come from there (a hook whose first
+    // instruction cannot be moved to where the code of the hook goes, a Mach-O header
+    // without room for another load command). Its image is let go: nothing is written.
+    if capture.is_some() || config.dry_run {
         repeat_appended_data(&mut patch_result.data, appended.as_deref());
         settle_go_self_check(go_self_check, &mut patch_result.data);
         validate_image(binary_format, &patch_result.data).map_err(TruantError::InvalidOutput)?;
@@ -1266,10 +1250,13 @@ fn rewrite_impl(
             persistent_mode: config.persistent_addr.is_some(),
             hooks_applied: patch_result.hooks_applied,
             hook_preload_lib_path: None,
-            hook_plan: None,
+            // (Only a dry run has one.)
+            hook_plan,
             patch_plan: patch_plan(&blocks),
         };
-        *capture = patch_result.data;
+        if let Some(capture) = capture {
+            *capture = patch_result.data;
+        }
         return Ok(result);
     }
 
