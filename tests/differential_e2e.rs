@@ -5,8 +5,9 @@
 //! ways, rewrites every build and compares what the original and the rewritten program
 //! do. The nightly checks run it over other programs every night. Here a small sample
 //! that is always the same goes through it with the build under test, and the check is
-//! checked itself: it has to notice a rewrite that changes what a program does, and one
-//! that fails.
+//! checked itself: it has to notice a rewrite that changes what a program does, one that
+//! fails and a rewriter that goes down, and it must not take a program that Wine did not
+//! start for one that behaves differently.
 //!
 //! The programs are for the system and the processor the test runs on: ELF files on
 //! Linux, Mach-O files on macOS (there also for x86-64, where such a program runs).
@@ -34,16 +35,17 @@ fn differential(
     count: u32,
     kept: &Path,
 ) -> (Option<i32>, Vec<String>) {
-    differential_of(rewriter, first, count, kept, false)
+    differential_with(rewriter, first, count, kept, &[])
 }
 
-/// [`differential`], with programs for Windows when `windows` says so.
-fn differential_of(
+/// [`differential`], with `more` in the environment of the check (`DIFF_PE=1`: the
+/// programs are ones for Windows).
+fn differential_with(
     rewriter: &Path,
     first: u32,
     count: u32,
     kept: &Path,
-    windows: bool,
+    more: &[(&str, String)],
 ) -> (Option<i32>, Vec<String>) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/audit/checks/differential.py");
     let mut check = Command::new("python3");
@@ -53,12 +55,9 @@ fn differential_of(
         .arg(rewriter)
         .args([first.to_string(), count.to_string(), "2".to_string()])
         .env("DIFF_OUT", kept)
-        .env_remove("DIFF_CC");
-    if windows {
-        check.env("DIFF_PE", "1");
-    } else {
-        check.env_remove("DIFF_PE");
-    }
+        .env_remove("DIFF_CC")
+        .env_remove("DIFF_PE")
+        .envs(more.iter().map(|(name, value)| (name, value)));
     let out = check.output().expect("python3");
     let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -80,6 +79,16 @@ fn counted(lines: &[String], verdict: &str) -> usize {
         .find(|pair| pair[0] == verdict)
         .and_then(|pair| pair.get(1)?.parse().ok())
         .unwrap_or(0)
+}
+
+/// A case that the check kept in `kept`: the directory of one build.
+fn a_case(kept: &Path) -> PathBuf {
+    std::fs::read_dir(kept)
+        .unwrap()
+        .next()
+        .expect("a case that is kept")
+        .unwrap()
+        .path()
 }
 
 /// A program for the place of truant: a shell script that is called as truant is
@@ -148,12 +157,7 @@ fn the_check_notices_a_program_that_was_changed_and_a_rewrite_that_fails() {
         "{said}"
     );
     // The case is kept: the source, how it was built, and what the two programs did.
-    let case = std::fs::read_dir(&kept)
-        .unwrap()
-        .next()
-        .expect("a case that is kept")
-        .unwrap()
-        .path();
+    let case = a_case(&kept);
     for file in ["p.c", "how.txt", "want.txt", "got.txt"] {
         assert!(case.join(file).is_file(), "{file} of {}", case.display());
     }
@@ -180,22 +184,116 @@ fn the_check_notices_a_program_that_was_changed_and_a_rewrite_that_fails() {
         "{said}"
     );
 
-    // A rewrite that fails, with a reason.
+    // A rewrite that fails, with a reason. (The rewriter is asked to say where a panic
+    // came from: the stand-in says what it was asked.)
     let fails = stand_in(
         &tools,
         "fails",
-        "echo 'error: no room for a patch' >&2; exit 1",
+        "echo 'the first line' >&2\n\
+         echo \"error: no room for a patch (backtraces: ${RUST_BACKTRACE:-not asked for})\" >&2\n\
+         exit 1",
     );
-    let (status, lines) = differential(&fails, 1, 1, &dir.path().join("failed"));
+    let kept = dir.path().join("failed");
+    let (status, lines) = differential(&fails, 1, 1, &kept);
     let said = lines.join("\n");
     assert_eq!(status, Some(1), "{said}");
     assert!(counted(&lines, "REWRITE-FAIL") > 0, "{said}");
     assert_eq!(counted(&lines, "OK"), 0, "{said}");
     assert!(
         lines.iter().any(|line| line.starts_with("REWRITE-FAIL 1-")
-            && line.ends_with("error: no room for a patch")),
+            && line.ends_with(": error: no room for a patch (backtraces: 1)")),
         "{said}"
     );
+    // The case is kept with how it was built and with all that the rewriter said.
+    let case = a_case(&kept);
+    for file in ["p.c", "how.txt"] {
+        assert!(case.join(file).is_file(), "{file} of {}", case.display());
+    }
+    let all = std::fs::read_to_string(case.join("rewrite.txt")).unwrap();
+    assert!(
+        all.contains(" --no-forkserver\nstatus 1\nthe first line\nerror: no room for a patch"),
+        "{all}"
+    );
+
+    // A rewrite that fails when it is given hooks.
+    let fails_hooked = stand_in(
+        &tools,
+        "fails-hooked",
+        "case \" $* \" in\n\
+         *\" --dry-run \"*) exit 0 ;;\n\
+         *\" --hooks \"*) echo 'error: the hooks do not fit' >&2; exit 1 ;;\n\
+         *) cp \"$1\" \"$3\" ;;\n\
+         esac",
+    );
+    let kept = dir.path().join("failed-hooked");
+    let (status, lines) = differential(&fails_hooked, 1, 1, &kept);
+    let said = lines.join("\n");
+    assert_eq!(status, Some(1), "{said}");
+    assert!(
+        lines.iter().any(|line| line.starts_with("REWRITE-FAIL 1-")
+            && line.contains(" hooks: ")
+            && line.ends_with(": error: the hooks do not fit")),
+        "{said}"
+    );
+    let all = std::fs::read_to_string(a_case(&kept).join("rewrite.txt")).unwrap();
+    assert!(
+        all.contains(" --hooks ") && !all.contains(" --dry-run ") && all.contains("\nstatus 1\n"),
+        "{all}"
+    );
+
+    // A rewriter that goes down in the dry run of a hook. A hook that is refused (status
+    // 1) is left out and nothing is said; a panic is not a refusal.
+    let goes_down = stand_in(
+        &tools,
+        "goes-down",
+        "case \" $* \" in\n\
+         *\" --dry-run \"*)\n\
+         echo \"thread 'main' panicked at src/somewhere.rs:1:2:\" >&2\n\
+         echo 'a number that does not fit' >&2\n\
+         echo 'note: this line says nothing about it' >&2\n\
+         exit 101 ;;\n\
+         *) cp \"$1\" \"$3\" ;;\n\
+         esac",
+    );
+    let kept = dir.path().join("went-down");
+    let (status, lines) = differential(&goes_down, 1, 1, &kept);
+    let said = lines.join("\n");
+    assert_eq!(status, Some(1), "{said}");
+    assert!(
+        lines.iter().any(|line| line.starts_with("REWRITE-FAIL 1-")
+            && line.contains(": the dry run of a hook at 0x")
+            && line.ends_with(
+                ": thread 'main' panicked at src/somewhere.rs:1:2: a number that does not fit"
+            )),
+        "{said}"
+    );
+    let all = std::fs::read_to_string(a_case(&kept).join("rewrite.txt")).unwrap();
+    assert!(
+        all.contains(" --dry-run ") && all.contains("\nstatus 101\n"),
+        "{all}"
+    );
+
+    // A rewriter that refuses every hook is not one that goes down.
+    let refuses = stand_in(
+        &tools,
+        "refuses",
+        "case \" $* \" in\n\
+         *\" --dry-run \"*) echo 'error: no hook here' >&2; exit 1 ;;\n\
+         *) cp \"$1\" \"$3\" ;;\n\
+         esac",
+    );
+    let (status, lines) = differential(&refuses, 1, 1, &dir.path().join("refused"));
+    let said = lines.join("\n");
+    assert_eq!(status, Some(0), "{said}");
+    assert!(counted(&lines, "OK") > 0, "{said}");
+    assert_eq!(counted(&lines, "OK-HOOKED"), 0, "{said}");
+    assert_eq!(counted(&lines, "REWRITE-FAIL"), 0, "{said}");
+}
+
+/// What tells the check to make programs for Windows.
+#[cfg(target_os = "linux")]
+fn windows() -> Vec<(&'static str, String)> {
+    vec![("DIFF_PE", "1".to_string())]
 }
 
 /// The same sample as programs for Windows: PE files for x86-64 and, where its compiler
@@ -208,7 +306,7 @@ fn programs_for_windows_made_at_random_behave_alike_after_a_rewrite() {
     }
     let dir = test_dir();
     let truant = Path::new(env!("CARGO_BIN_EXE_truant"));
-    let (status, lines) = differential_of(truant, 1, 2, dir.path(), true);
+    let (status, lines) = differential_with(truant, 1, 2, dir.path(), &windows());
     let said = lines.join("\n");
     // The programs were ones for Windows.
     assert!(
@@ -225,4 +323,46 @@ fn programs_for_windows_made_at_random_behave_alike_after_a_rewrite() {
     }
     let kept: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
     assert!(kept.is_empty(), "{kept:?}");
+}
+
+/// Wine loses its server now and then when many programs start at once, and says "wine
+/// client error:0: recvmsg: Connection reset by peer". The program has not run then: the
+/// check runs it again, and does not take that for what the program does (four of the
+/// five findings of a campaign of 4,800 builds were this).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_wine_did_not_start_is_run_again() {
+    if !require_tools(&["python3"]) || !require_wine_pe(false) {
+        return;
+    }
+    let dir = test_dir();
+    let tools = dir.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    // A `wine64` in front of the real one, which fails as Wine does the first time it is
+    // called (that is the run of the first original) and is Wine from then on.
+    let wine = stand_in(
+        &tools,
+        "wine64",
+        "if [ ! -e \"$0.called\" ]; then\n\
+         : > \"$0.called\"\n\
+         echo 'wine client error:0: recvmsg: Connection reset by peer' >&2\n\
+         exit 1\n\
+         fi\n\
+         PATH=\"${PATH#*:}\" exec wine64 \"$@\"",
+    );
+    let mut env = windows();
+    let path = std::env::var("PATH").unwrap();
+    env.push(("PATH", format!("{}:{path}", tools.display())));
+    let truant = Path::new(env!("CARGO_BIN_EXE_truant"));
+    let (status, lines) = differential_with(truant, 1, 1, &dir.path().join("kept"), &env);
+    let said = lines.join("\n");
+    assert!(
+        wine.with_extension("called").is_file(),
+        "the stand-in for Wine was not used: {said}"
+    );
+    assert_eq!(status, Some(0), "{said}");
+    assert!(counted(&lines, "OK") > 0, "{said}");
+    for verdict in ["MISMATCH", "REWRITE-FAIL", "GENERATOR", "SKIP"] {
+        assert_eq!(counted(&lines, verdict), 0, "{said}");
+    }
 }

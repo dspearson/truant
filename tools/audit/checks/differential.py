@@ -18,14 +18,20 @@ they are PE files built with the MinGW compilers, for x86-64 and for 32-bit x86,
 where the system is not Windows they are run under Wine (`wine64`); a line NOTE names the
 compilers. DIFF_CC names other compilers than the usual ones, separated as the entries
 of PATH are.
+A program that Wine did not start ("wine client error") is run again.
 
 Usage: differential.py <truant> [first seed] [number of seeds] [builds per seed]
-The output directory is $DIFF_OUT (default ./differential-out); what differs is kept there.
+The output directory is $DIFF_OUT (default ./differential-out); what differs is kept there:
+the source, the program and its rewrites, how it was built (how.txt), what the original
+did (want.txt) and what a rewrite did (got.txt, got-hooked.txt), the hooks (hooks.toml),
+and all that a rewrite that failed said (rewrite.txt; the rewriter runs with
+RUST_BACKTRACE=1).
 Run it in a scope that caps memory and stops crash records (`tools/audit/capped.sh`).
 
 One line for every build that is not as it should be, and one line of counts at the end:
   MISMATCH      the rewritten program does something else than the original
-  REWRITE-FAIL  the program was not rewritten
+  REWRITE-FAIL  the program was not rewritten, or the rewriter went down in the dry run
+                of a hook (a hook that is only refused is left out)
   GENERATOR     the original itself does not end as a program of this kind should
   SKIP          this compiler does not build the program this way here
   NO-ROOM       counted only: the header of this Mach-O file has no room for the load
@@ -362,11 +368,41 @@ def build(compiler, flags, source, exe):
 def run(path):
     under_wine = PE and SYSTEM != "Windows"
     line, env, limit = (["wine64", path], WINE_ENV, 60) if under_wine else ([path], ENV, 20)
-    try:
-        r = subprocess.run(line, capture_output=True, timeout=limit, stdin=subprocess.DEVNULL, env=env)
-        return r.returncode, r.stdout, r.stderr
-    except subprocess.TimeoutExpired:
-        return "timeout", b"", b""
+    for _ in range(3):
+        try:
+            r = subprocess.run(line, capture_output=True, timeout=limit, stdin=subprocess.DEVNULL, env=env)
+        except subprocess.TimeoutExpired:
+            return "timeout", b"", b""
+        # (Wine's server ends when nothing has used it for some seconds, and a program that
+        # starts in that moment loses it: "wine client error:0: recvmsg: Connection reset
+        # by peer". The program has not run then, so it is run again.)
+        if b"wine client error" not in r.stderr:
+            break
+    return r.returncode, r.stdout, r.stderr
+
+
+def rewrite(arguments):
+    """Runs the rewriter: its exit status, and what it said. (A panic says where it came
+    from when the environment asks for that.)"""
+    r = subprocess.run([T, *arguments], capture_output=True, timeout=300,
+                       env=dict(os.environ, RUST_BACKTRACE="1"))
+    return r.returncode, r.stderr.decode("latin1").replace("\x1b", "")
+
+
+def reason(said):
+    """The line of a rewrite that failed that says why: where a panic came from and what
+    it said, or else the last line."""
+    lines = said.strip().splitlines()
+    for at, line in enumerate(lines):
+        if "panicked at " in line:
+            return " ".join(lines[at:at + 2])[:300]
+    return " ".join(lines[-1:])[:150]
+
+
+def keep_rewrite(d, arguments, status, said):
+    """Keeps all that a rewrite that failed said, beside the program it was given."""
+    with open(os.path.join(d, "rewrite.txt"), "w") as f:
+        f.write(f"{T} {' '.join(arguments)}\nstatus {status}\n{said}")
 
 
 def functions_of(exe, compiler):
@@ -399,17 +435,23 @@ def with_hooks(exe, d, want, returns, compiler):
     lands = []
     for va in functions_of(exe, compiler):
         hook_file(spec, [va], returns)
-        dry = subprocess.run([T, exe, "-o", hooked, "--dry-run", "--hooks", spec, "--no-forkserver"],
-                             capture_output=True, timeout=300)
-        if dry.returncode == 0:
+        dry = [exe, "-o", hooked, "--dry-run", "--hooks", spec, "--no-forkserver"]
+        status, said = rewrite(dry)
+        if status == 0:
             lands.append(va)
+        elif status != 1:
+            # (A hook that is refused ends the dry run with status 1. Any other status is
+            # the rewriter going down.)
+            keep_rewrite(d, dry, status, said)
+            return "REWRITE-FAIL", f"the dry run of a hook at {va:#x}: {reason(said)}"
     if not lands:
         return None
     hook_file(spec, lands, returns)
-    r = subprocess.run([T, exe, "-o", hooked, "--hooks", spec, "--no-forkserver"], capture_output=True, timeout=300)
-    if r.returncode != 0:
-        last = r.stderr.decode("latin1").replace("\x1b", "").strip().splitlines()[-1:]
-        return "REWRITE-FAIL", f"with {len(lands)} hooks: {' '.join(last)[:150]}"
+    real = [exe, "-o", hooked, "--hooks", spec, "--no-forkserver"]
+    status, said = rewrite(real)
+    if status != 0:
+        keep_rewrite(d, real, status, said)
+        return "REWRITE-FAIL", f"with {len(lands)} hooks: {reason(said)}"
     got = run(hooked)
     if got != want:
         open(os.path.join(d, "got-hooked.txt"), "wb").write(repr(got).encode())
@@ -447,16 +489,16 @@ def one(seed):
         if want[0] == "timeout" or (isinstance(want[0], int) and want[0] < 0):
             results.append((name, "GENERATOR", f"{what}: the original ends with {want[0]}"))
             continue
-        r = subprocess.run([T, exe, "-o", cov, "--no-forkserver"], capture_output=True, timeout=300)
-        if r.returncode != 0:
-            said = r.stderr.decode("latin1").replace("\x1b", "")
+        status, said = rewrite([exe, "-o", cov, "--no-forkserver"])
+        if status != 0:
             room = re.search(r"insufficient load command space: (\d+ bytes available in the header, \d+ needed)", said)
             if room:
                 results.append((name, "NO-ROOM", f"{what}: {room.group(1)}"))
                 forget(d)
                 continue
-            last = said.strip().splitlines()[-1:]
-            results.append((name, "REWRITE-FAIL", f"{what}: {' '.join(last)[:150]}"))
+            keep_rewrite(d, [exe, "-o", cov, "--no-forkserver"], status, said)
+            open(os.path.join(d, "how.txt"), "w").write(what + "\n")
+            results.append((name, "REWRITE-FAIL", f"{what}: {reason(said)}"))
             continue
         got = run(cov)
         if got != want:
