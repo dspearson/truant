@@ -1628,7 +1628,7 @@ fn patch_macho(
     } else if uses_split_segments(ctx, hooks, no_coverage)
         && available_lc_space + u64::from(LC_SEGMENT_64_SIZE) >= lc_needed
     {
-        Some(data_host(&data, ctx, ncmds).ok_or_else(&no_room)?)
+        Some(data_host(&data, ctx, ncmds).ok_or_else(no_room)?)
     } else {
         return Err(no_room());
     };
