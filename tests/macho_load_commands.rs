@@ -488,6 +488,33 @@ fn the_code_is_the_same_with_one_command_as_with_two() {
     );
 }
 
+#[cfg(feature = "aarch64")]
+#[test]
+fn no_more_goes_for_one_command_than_one_command_needs() {
+    // The command of the signature and the one of the source version make the room that
+    // one command needs. The lists of the functions and of the data in the code could go
+    // as well, and would not make room for two: they stay.
+    let mut order = bare_order(false);
+    order.extend([
+        Lc::SourceVersion,
+        Lc::FunctionStarts,
+        Lc::DataInCode,
+        Lc::CodeSignature,
+    ]);
+    let built = MachoBuilder::exe_arm64()
+        .order(order)
+        .with_data()
+        .slack(ONE - 32)
+        .build();
+    let out = run(&built.bytes).unwrap();
+    let problems = check_structure(&out);
+    assert!(problems.is_empty(), "{problems:?}");
+    let parsed = Parsed::parse(&out).unwrap();
+    assert!(parsed.segment("__TR_DAT").is_none());
+    assert!(!parsed.has(lc::SOURCE_VERSION));
+    assert!(parsed.has(lc::FUNCTION_STARTS) && parsed.has(lc::DATA_IN_CODE));
+}
+
 /// The rewrite of `input` is refused for lack of room in the header.
 #[cfg(feature = "aarch64")]
 fn refused_for_lack_of_room(what: &str, input: &[u8]) {

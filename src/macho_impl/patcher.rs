@@ -380,6 +380,18 @@ fn check_patch_reach(
         .context("cannot place the rewritten code in reach of the original")
 }
 
+/// The room that the header has when everything that [`reclaim_lc_space`] can take out is
+/// out: the command of the signature, and the informational ones.
+fn reclaimable_lc_space(data: &[u8], ctx: &MachOContext) -> u64 {
+    let spared: usize =
+        list_load_commands(data, ctx.header_size, ctx.ncmds, ctx.lc_end_offset as usize)
+            .iter()
+            .filter(|lc| lc.cmd == LC_CODE_SIGNATURE || STRIPPABLE_LCS.contains(&lc.cmd))
+            .map(|lc| lc.size)
+            .sum();
+    ctx.available_lc_space + spared as u64
+}
+
 /// Reclaim load command space.
 ///
 /// Always removes `LC_CODE_SIGNATURE`, wherever it sits (the signature is invalid after
@@ -1604,33 +1616,42 @@ fn patch_macho(
     // first 16 bytes of `__text` when the header had no room left.
     let lc_needed =
         u64::from(added_lc_size(ctx, hooks, no_coverage)) + u64::from(LC_CODE_SIGNATURE_SIZE);
-    let (ncmds, sizeofcmds, available_lc_space) = reclaim_lc_space(&mut data, ctx, lc_needed);
+
+    // A program for arm64 that was linked without asking for room has less than the two
+    // commands of data and code need (and the one of the signature), whatever is taken out
+    // of its header. Its page of data can then be the end of the writable segment that it
+    // lies behind, without a command of its own: the addresses are the same, so the code
+    // is, and what is in the header differs. Then room for one command is all that is
+    // made, so that no more informational commands go than have to.
+    let reachable = reclaimable_lc_space(&data, ctx);
+    let one_command = uses_split_segments(ctx, hooks, no_coverage) && reachable < lc_needed;
+    let wanted = if one_command {
+        lc_needed - u64::from(LC_SEGMENT_64_SIZE)
+    } else {
+        lc_needed
+    };
+    let (ncmds, sizeofcmds, available_lc_space) = reclaim_lc_space(&mut data, ctx, wanted);
 
     // Step 2: Verify the new load commands fit before the first section. They are written
     // over the free space after the existing commands; if it is too small they would
     // overwrite the start of __text.
-    //
-    // A program for arm64 that was linked without asking for room has less than the two
-    // commands of data and code need (and the one of the signature). Its page of data can
-    // then be the end of the writable segment that it lies behind, without a command of its
-    // own: the addresses are the same, so the code is, and what is in the header differs.
     let no_room = || {
         anyhow::anyhow!(
             "insufficient load command space: {} bytes available in the header, {} needed for \
              the new segment load commands and the one of the code signature.\n\
              Rebuild the binary with -headerpad_max_install_names (or -headerpad <bytes>)",
-            available_lc_space,
+            reachable,
             lc_needed,
         )
     };
-    let host = if available_lc_space >= lc_needed {
-        None
-    } else if uses_split_segments(ctx, hooks, no_coverage)
-        && available_lc_space + u64::from(LC_SEGMENT_64_SIZE) >= lc_needed
-    {
+    if available_lc_space < wanted {
+        return Err(no_room());
+    }
+    // (Where its command lies is known only now: the commands have moved together.)
+    let host = if one_command {
         Some(data_host(&data, ctx, ncmds).ok_or_else(no_room)?)
     } else {
-        return Err(no_room());
+        None
     };
 
     // Step 3: Compute layout parameters.
