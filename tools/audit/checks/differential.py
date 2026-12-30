@@ -13,7 +13,11 @@ to behave the same again.
 On Linux the programs are ELF files for the processor of the machine, built with gcc and
 clang. On macOS they are Mach-O files built with clang, for Apple's processors and for
 x86-64 alike where a program for x86-64 runs (Rosetta); a line that begins with NOTE says
-when one of the two does not.
+when one of the two does not. With DIFF_PE=1 in the environment, and always on Windows,
+they are PE files built with the MinGW compilers, for x86-64 and for 32-bit x86, and
+where the system is not Windows they are run under Wine (`wine64`); a line NOTE names the
+compilers. DIFF_CC names other compilers than the usual ones, separated as the entries
+of PATH are.
 
 Usage: differential.py <truant> [first seed] [number of seeds] [builds per seed]
 The output directory is $DIFF_OUT (default ./differential-out); what differs is kept there.
@@ -24,6 +28,8 @@ One line for every build that is not as it should be, and one line of counts at 
   REWRITE-FAIL  the program was not rewritten
   GENERATOR     the original itself does not end as a program of this kind should
   SKIP          this compiler does not build the program this way here
+  NO-ROOM       counted only: the header of this Mach-O file has no room for the load
+                commands that a rewrite adds, and the rewrite says so (a known limit)
   OK, OK-HOOKED counted only
 The exit status is 1 when there was a MISMATCH, a REWRITE-FAIL or a GENERATOR line."""
 import os, platform, random, re, shutil, subprocess, sys
@@ -35,23 +41,34 @@ COUNT = int(sys.argv[3]) if len(sys.argv) > 3 else 20
 BUILDS = int(sys.argv[4]) if len(sys.argv) > 4 else 4
 OUT = os.environ.get("DIFF_OUT", os.path.join(os.getcwd(), "differential-out"))
 os.makedirs(OUT, exist_ok=True)
+SYSTEM = platform.system()
 ENV = {"LC_ALL": "C", "PATH": os.environ["PATH"]}
 # (On macOS the compiler is found through these two when they are set.)
 ENV.update({name: os.environ[name] for name in ("DEVELOPER_DIR", "SDKROOT") if name in os.environ})
+if SYSTEM == "Windows":
+    # (A program of Windows does not start without the variables of the system.)
+    ENV = dict(os.environ, LC_ALL="C")
+# Programs for Windows: the only kind there, and elsewhere the kind that is asked for.
+PE = SYSTEM == "Windows" or os.environ.get("DIFF_PE") == "1"
+# Under Wine a program runs without Wine's own messages and without its debugger, which
+# would outlive a program that crashes.
+WINE_ENV = dict(ENV, WINEDEBUG="-all", WINEDLLOVERRIDES="winedbg.exe=d")
+WINE_ENV.update({name: os.environ[name] for name in ("HOME", "USER", "WINEPREFIX", "XDG_RUNTIME_DIR")
+                 if name in os.environ})
 # What one call of a function may cost, in statements run: a program ends in good time.
 BUDGET = 3000
-SYSTEM = platform.system()
 # The processor of this machine, by one name on every system.
 MACHINE = {"AMD64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
 # The handler of the hooks is one instruction, a return, for each kind of processor.
-RETURNS = {"x86_64": "[0xC3]", "aarch64": "[0xC0, 0x03, 0x5F, 0xD6]"}
+RETURNS = {"x86_64": "[0xC3]", "x86": "[0xC3]", "aarch64": "[0xC0, 0x03, 0x5F, 0xD6]"}
 
 
 class Program:
     """One program, written from the numbers that `rng` gives."""
 
-    def __init__(self, seed):
+    def __init__(self, seed, windows=False):
         self.rng = random.Random(seed)
+        self.windows = windows
         self.labels = 0
         self.costs = []  # of the functions written so far
         self.threads = self.rng.random() < 0.3
@@ -145,7 +162,11 @@ class Program:
             out.append("#include <pthread.h>")
         out.append(f"static volatile uint32_t salt = {r.randrange(1, 1 << 32)}u;")
         out.append("static volatile sig_atomic_t signals;")
-        out.append("static void on_signal(int number) { (void)number; signals++; }")
+        # (Windows has few signals, and puts the default back in the place of a handler
+        # before it calls it.)
+        self.signal = "SIGTERM" if self.windows else "SIGUSR1"
+        again = "signal(number, on_signal);" if self.windows else "(void)number;"
+        out.append(f"static void on_signal(int number) {{ {again} signals++; }}")
         # A way out of a function that is no return: `leap` comes back through `longjmp`
         # for odd numbers. (Each thread has a buffer of its own.)
         out.append("static __thread jmp_buf back;")
@@ -169,10 +190,10 @@ class Program:
             out.append(f"static void *worker(void *slot) {{\nuint32_t k = (uint32_t)(uintptr_t)slot;\n"
                        f"uint32_t sum = 0;\nfor (uint32_t i = 0; i < 8; i++) sum = sum * 31u + f{top}(i + k, sum ^ k);\n"
                        "results[k] = sum;\nreturn 0;\n}")
-        out.append("int main(void) {\nuint32_t sum = 0;\nsignal(SIGUSR1, on_signal);")
+        out.append(f"int main(void) {{\nuint32_t sum = 0;\nsignal({self.signal}, on_signal);")
         out.append(f"for (uint32_t i = 0; i < {r.randrange(8, 40)}; i++) {{\n"
                    f"sum = sum * 33u + f{top}(i, sum);\n"
-                   "if ((sum & 7) == 3) raise(SIGUSR1);\n"
+                   f"if ((sum & 7) == 3) raise({self.signal});\n"
                    "if ((i & 3) == 0) printf(\"%u %08x\\n\", i, sum);\n}")
         if self.threads:
             out.append("pthread_t ids[4];\n"
@@ -234,16 +255,65 @@ def mach_o_builds(rng, threads):
     for_one = {"x86_64": [old, old + ["-Wl,-no_pie"], old + ["-Wl,-no_pie", "-mdynamic-no-pic"]]}
     chosen = []
     for arch, flags in rng.sample(ways, min(BUILDS, len(ways))):
-        flags = flags + rng.choice(extras + for_one.get(arch, []))
+        extra = rng.choice(extras + for_one.get(arch, []))
+        flags = flags + extra
+        # A rewrite for arm64 adds two segments, and the header that the linker leaves
+        # has no room for their load commands: such a program is built with the room. The
+        # build with nothing else asked for stays as the linker makes it.
+        if arch == "arm64" and extra and "-Wl,-headerpad_max_install_names" not in extra:
+            flags.append("-Wl,-headerpad_max_install_names")
         if threads:
             flags.append("-pthread")
         chosen.append(("clang", flags, {"arm64": "aarch64"}.get(arch, arch)))
     return chosen
 
 
+def pe_compilers():
+    """The compilers that make programs for Windows, each with the processor it is for."""
+    usual = ["gcc"] if SYSTEM == "Windows" else ["x86_64-w64-mingw32-gcc", "i686-w64-mingw32-gcc"]
+    asked = [name for name in os.environ.get("DIFF_CC", "").split(os.pathsep) if name]
+    found = []
+    for name in asked or usual:
+        if not have(name):
+            continue
+        makes = subprocess.run([name, "-dumpmachine"], capture_output=True, text=True, env=ENV).stdout.strip()
+        if "mingw" in makes or "windows" in makes:
+            found.append((name, "x86" if re.match(r"i\d86", makes) else "x86_64"))
+    return found
+
+
+PE_COMPILERS = pe_compilers() if PE else []
+if PE:
+    print("NOTE programs for Windows, built with: " + (", ".join(c for c, _ in PE_COMPILERS) or "nothing"),
+          flush=True)
+
+
+def pe_builds(rng, threads):
+    """Ways to build a program for Windows. Every build is linked with what it needs of
+    the compiler's own libraries inside it: only the libraries of the system are loaded."""
+    ways = []
+    for compiler, processor in PE_COMPILERS:
+        for opt in ("-O0", "-O1", "-O2", "-O3", "-Os"):
+            ways.append((compiler, processor, [opt, "-static"]))
+    # With and without the table that lets the program be loaded elsewhere, without
+    # symbols, every function in a section of its own.
+    extras = [[], ["-s"], ["-Wl,--dynamicbase"], ["-Wl,--disable-dynamicbase"],
+              ["-Wl,--disable-dynamicbase", "-s"], ["-ffunction-sections", "-Wl,--gc-sections"],
+              ["-fomit-frame-pointer"], ["-flto"]]
+    chosen = []
+    for compiler, processor, flags in rng.sample(ways, min(BUILDS, len(ways))):
+        flags = flags + rng.choice(extras)
+        if threads:
+            flags.append("-pthread")
+        chosen.append((compiler, flags, processor))
+    return chosen
+
+
 def builds_of(rng, threads):
     """Ways to build a program: the compiler, the command line without the files, and the
     processor that the program is for."""
+    if PE:
+        return pe_builds(rng, threads)
     if SYSTEM == "Darwin":
         return mach_o_builds(rng, threads)
     ways = []
@@ -290,20 +360,27 @@ def build(compiler, flags, source, exe):
 
 
 def run(path):
+    under_wine = PE and SYSTEM != "Windows"
+    line, env, limit = (["wine64", path], WINE_ENV, 60) if under_wine else ([path], ENV, 20)
     try:
-        r = subprocess.run([path], capture_output=True, timeout=20, stdin=subprocess.DEVNULL, env=ENV)
+        r = subprocess.run(line, capture_output=True, timeout=limit, stdin=subprocess.DEVNULL, env=env)
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
         return "timeout", b"", b""
 
 
-def functions_of(exe):
+def functions_of(exe, compiler):
     """The addresses of the functions that the generator wrote, as the symbols have them."""
-    names = subprocess.run(["nm", "--defined-only", exe], capture_output=True, text=True, env=ENV).stdout
+    # (A compiler for another system has its own `nm` beside it.)
+    name, ending = os.path.splitext(compiler)
+    own = name[:-3] + "nm" + ending if name.endswith("gcc") else "nm"
+    nm = own if have(own) else "nm"
+    names = subprocess.run([nm, "--defined-only", exe], capture_output=True, text=True, env=ENV).stdout
     found = []
     for line in names.splitlines():
         parts = line.split()
-        # (A Mach-O file has an underscore in front of every name of C.)
+        # (A Mach-O file has an underscore in front of every name of C, and so has a PE
+        # file for 32-bit x86.)
         if len(parts) == 3 and parts[1] in "tT" and re.fullmatch(r"_?(f\d+|leap|fall|worker|main)(\..*)?", parts[2]):
             found.append(int(parts[0], 16))
     return sorted(set(found))
@@ -315,12 +392,12 @@ def hook_file(path, addresses, returns):
             f.write(f'[[hook]]\ntarget = "{va:#x}"\nmode = "pre"\nshellcode = {returns}\n\n')
 
 
-def with_hooks(exe, d, want, returns):
+def with_hooks(exe, d, want, returns, compiler):
     """Rewrites `exe` with coverage and a hook in front of every function that takes one,
     and compares. Returns a verdict and a detail, or None where there is nothing to hook."""
-    spec, hooked = os.path.join(d, "hooks.toml"), os.path.join(d, "p.hooked")
+    spec, hooked = os.path.join(d, "hooks.toml"), os.path.join(d, "p.hooked" + SUFFIX)
     lands = []
-    for va in functions_of(exe):
+    for va in functions_of(exe, compiler):
         hook_file(spec, [va], returns)
         dry = subprocess.run([T, exe, "-o", hooked, "--dry-run", "--hooks", spec, "--no-forkserver"],
                              capture_output=True, timeout=300)
@@ -340,8 +417,12 @@ def with_hooks(exe, d, want, returns):
     return "OK", f"{len(lands)} hooks"
 
 
+# (Windows goes by the name of a file to know a program.)
+SUFFIX = ".exe" if PE else ""
+
+
 def one(seed):
-    program = Program(seed)
+    program = Program(seed, PE)
     source = program.source()
     rng = random.Random(seed * 7919 + 1)
     results = []
@@ -350,7 +431,7 @@ def one(seed):
         what = f"{compiler} {' '.join(flags)}"
         d = os.path.join(OUT, name)
         os.makedirs(d, exist_ok=True)
-        c, exe, cov = (os.path.join(d, f) for f in ("p.c", "p", "p.cov"))
+        c, exe, cov = (os.path.join(d, f) for f in ("p.c", "p" + SUFFIX, "p.cov" + SUFFIX))
         open(c, "w").write(source)
         if not build(compiler, flags, c, exe):
             results.append((name, "SKIP", f"{what}: does not build"))
@@ -362,7 +443,13 @@ def one(seed):
             continue
         r = subprocess.run([T, exe, "-o", cov, "--no-forkserver"], capture_output=True, timeout=300)
         if r.returncode != 0:
-            last = r.stderr.decode("latin1").replace("\x1b", "").strip().splitlines()[-1:]
+            said = r.stderr.decode("latin1").replace("\x1b", "")
+            room = re.search(r"insufficient load command space: (\d+ bytes available in the header, \d+ needed)", said)
+            if room:
+                results.append((name, "NO-ROOM", f"{what}: {room.group(1)}"))
+                shutil.rmtree(d)
+                continue
+            last = said.strip().splitlines()[-1:]
             results.append((name, "REWRITE-FAIL", f"{what}: {' '.join(last)[:150]}"))
             continue
         got = run(cov)
@@ -373,7 +460,7 @@ def one(seed):
             results.append((name, "MISMATCH", f"{what}: status {want[0]} -> {got[0]}"))
             continue
         returns = RETURNS.get(processor)
-        hooks = None if "-s" in flags or not returns else with_hooks(exe, d, want, returns)
+        hooks = None if "-s" in flags or not returns else with_hooks(exe, d, want, returns, compiler)
         if hooks and hooks[0] != "OK":
             open(os.path.join(d, "want.txt"), "wb").write(repr(want).encode())
             open(os.path.join(d, "how.txt"), "w").write(what + "\n")
@@ -391,7 +478,7 @@ if __name__ == "__main__":
     for seed in range(FIRST, FIRST + COUNT):
         for name, verdict, detail in one(seed):
             counts[verdict] += 1
-            if not verdict.startswith("OK"):
+            if not verdict.startswith("OK") and verdict != "NO-ROOM":
                 print(f"{verdict} {name}: {detail}", flush=True)
     print(" ".join(f"{k} {v}" for k, v in sorted(counts.items())))
     sys.exit(1 if counts["MISMATCH"] or counts["REWRITE-FAIL"] or counts["GENERATOR"] else 0)

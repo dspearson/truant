@@ -34,15 +34,32 @@ fn differential(
     count: u32,
     kept: &Path,
 ) -> (Option<i32>, Vec<String>) {
+    differential_of(rewriter, first, count, kept, false)
+}
+
+/// [`differential`], with programs for Windows when `windows` says so.
+fn differential_of(
+    rewriter: &Path,
+    first: u32,
+    count: u32,
+    kept: &Path,
+    windows: bool,
+) -> (Option<i32>, Vec<String>) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/audit/checks/differential.py");
-    let out = Command::new("python3")
+    let mut check = Command::new("python3");
+    check
         .arg("-I")
         .arg(script)
         .arg(rewriter)
         .args([first.to_string(), count.to_string(), "2".to_string()])
         .env("DIFF_OUT", kept)
-        .output()
-        .expect("python3");
+        .env_remove("DIFF_CC");
+    if windows {
+        check.env("DIFF_PE", "1");
+    } else {
+        check.env_remove("DIFF_PE");
+    }
+    let out = check.output().expect("python3");
     let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(str::to_string)
@@ -179,4 +196,33 @@ fn the_check_notices_a_program_that_was_changed_and_a_rewrite_that_fails() {
             && line.ends_with("error: no room for a patch")),
         "{said}"
     );
+}
+
+/// The same sample as programs for Windows: PE files for x86-64 and, where its compiler
+/// is installed, for 32-bit x86, built with MinGW and run under Wine.
+#[cfg(target_os = "linux")]
+#[test]
+fn programs_for_windows_made_at_random_behave_alike_after_a_rewrite() {
+    if !require_tools(&["python3"]) || !require_wine_pe(false) {
+        return;
+    }
+    let dir = test_dir();
+    let truant = Path::new(env!("CARGO_BIN_EXE_truant"));
+    let (status, lines) = differential_of(truant, 1, 2, dir.path(), true);
+    let said = lines.join("\n");
+    // The programs were ones for Windows.
+    assert!(
+        lines[0].starts_with("NOTE programs for Windows, built with: x86_64-w64-mingw32-gcc"),
+        "{said}"
+    );
+    assert_eq!(status, Some(0), "{said}");
+    assert!(counted(&lines, "OK") > 0, "{said}");
+    // (Every build has its symbols but the ones that are made without: of the four
+    // builds of the sample at least one has them, whichever compilers are installed.)
+    assert!(counted(&lines, "OK-HOOKED") > 0, "{said}");
+    for verdict in ["MISMATCH", "REWRITE-FAIL", "GENERATOR", "SKIP"] {
+        assert_eq!(counted(&lines, verdict), 0, "{said}");
+    }
+    let kept: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert!(kept.is_empty(), "{kept:?}");
 }
