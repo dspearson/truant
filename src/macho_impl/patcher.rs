@@ -214,6 +214,12 @@ struct FileLayout {
 
 const LC_CODE_SIGNATURE: u32 = 0x1D;
 const LC_SOURCE_VERSION: u32 = 0x2A;
+const LC_BUILD_VERSION: u32 = 0x32;
+/// The part of `LC_BUILD_VERSION` that the loader reads: the platform, the oldest system
+/// and the SDK, and the count of the entries behind them.
+const BUILD_VERSION_HEAD: usize = 24;
+/// One entry behind that part: a tool that built the file, and its version.
+const BUILD_TOOL_SIZE: usize = 8;
 const LC_MAIN: u32 = 0x80000028;
 const LC_UNIXTHREAD: u32 = 0x05;
 
@@ -227,7 +233,9 @@ const LC_UNIXTHREAD: u32 = 0x05;
 /// `LC_MAIN`/`LC_UNIXTHREAD`, the dylib list, the symbol and fixup tables. Nor `LC_UUID`:
 /// it only names the file, but the dyld of macOS 15 and later does not start a program
 /// that was built for it and has none ("missing LC_UUID load command"). If stripping these
-/// is still not enough, the rewrite fails and says how much header space is missing.
+/// is still not enough, the entries of `LC_BUILD_VERSION` that name the tools go
+/// ([`tool_entries`]: the command stays, with the part that the loader reads), and if
+/// that is not enough either the rewrite fails and says how much header space is missing.
 const STRIPPABLE_LCS: &[u32] = &[
     LC_SOURCE_VERSION,  // 16 bytes — source version info
     LC_DATA_IN_CODE,    // 16 bytes — marks non-code regions, rarely populated
@@ -314,29 +322,52 @@ fn rescan_cached_offsets(data: &[u8], ctx: &mut MachOContext) {
     }
 }
 
-/// Remove the load commands flagged in `remove` (parallel to `lcs`), close the gaps so the
-/// rest stay contiguous, zero the freed tail, and bring the Mach-O header and `ctx` up to
-/// date (`ncmds`, `sizeofcmds`, free space, and the cached command offsets).
-fn remove_load_commands(
+/// The bytes of the entries that name the tools in `lc`, if it is an `LC_BUILD_VERSION`
+/// that is made as one is: its first part, and as many entries as that part counts. The
+/// linker lists itself there, and nothing that loads the file reads the list.
+fn tool_entries(data: &[u8], lc: &LoadCommand) -> usize {
+    if lc.cmd != LC_BUILD_VERSION || lc.size <= BUILD_VERSION_HEAD {
+        return 0;
+    }
+    let count = data
+        .get(lc.offset + BUILD_VERSION_HEAD - 4..lc.offset + BUILD_VERSION_HEAD)
+        .map(|count| u32::from_le_bytes(count.try_into().expect("slice is 4 bytes")) as usize);
+    let entries = lc.size - BUILD_VERSION_HEAD;
+    match count.and_then(|count| count.checked_mul(BUILD_TOOL_SIZE)) {
+        Some(listed) if listed == entries => entries,
+        _ => 0,
+    }
+}
+
+/// Keep of each load command what `keep` says (parallel to `lcs`): all of it, nothing, or
+/// of an `LC_BUILD_VERSION` its first part without the entries for the tools. Close the
+/// gaps so the rest stay contiguous, zero the freed tail, and bring the Mach-O header and
+/// `ctx` up to date (`ncmds`, `sizeofcmds`, free space, and the cached command offsets).
+fn compact_load_commands(
     data: &mut [u8],
     ctx: &mut MachOContext,
     lcs: &[LoadCommand],
-    remove: &[bool],
+    keep: &[usize],
 ) {
     let area_end = ctx.lc_end_offset as usize;
     let mut write_pos = ctx.header_size;
     let mut removed_count = 0u32;
     let mut removed_bytes = 0u32;
-    for (lc, &gone) in lcs.iter().zip(remove) {
-        if gone {
+    for (lc, &kept) in lcs.iter().zip(keep) {
+        removed_bytes += (lc.size - kept) as u32;
+        if kept == 0 {
             removed_count += 1;
-            removed_bytes += lc.size as u32;
             continue;
         }
         if write_pos != lc.offset {
-            data.copy_within(lc.offset..lc.offset + lc.size, write_pos);
+            data.copy_within(lc.offset..lc.offset + kept, write_pos);
         }
-        write_pos += lc.size;
+        if kept != lc.size {
+            // The first part of a build version: it is as long as that, and lists nothing.
+            data[write_pos + 4..write_pos + 8].copy_from_slice(&(kept as u32).to_le_bytes());
+            data[write_pos + BUILD_VERSION_HEAD - 4..write_pos + BUILD_VERSION_HEAD].fill(0);
+        }
+        write_pos += kept;
     }
     data[write_pos..area_end].fill(0);
 
@@ -381,13 +412,19 @@ fn check_patch_reach(
 }
 
 /// The room that the header has when everything that [`reclaim_lc_space`] can take out is
-/// out: the command of the signature, and the informational ones.
+/// out: the command of the signature, the informational ones, and the entries of the
+/// build version that name the tools.
 fn reclaimable_lc_space(data: &[u8], ctx: &MachOContext) -> u64 {
     let spared: usize =
         list_load_commands(data, ctx.header_size, ctx.ncmds, ctx.lc_end_offset as usize)
             .iter()
-            .filter(|lc| lc.cmd == LC_CODE_SIGNATURE || STRIPPABLE_LCS.contains(&lc.cmd))
-            .map(|lc| lc.size)
+            .map(|lc| {
+                if lc.cmd == LC_CODE_SIGNATURE || STRIPPABLE_LCS.contains(&lc.cmd) {
+                    lc.size
+                } else {
+                    tool_entries(data, lc)
+                }
+            })
             .sum();
     ctx.available_lc_space + spared as u64
 }
@@ -396,9 +433,9 @@ fn reclaimable_lc_space(data: &[u8], ctx: &MachOContext) -> u64 {
 ///
 /// Always removes `LC_CODE_SIGNATURE`, wherever it sits (the signature is invalid after
 /// patching and the file is re-signed). If that is not enough for `min_space`, removes
-/// informational commands from the `STRIPPABLE_LCS` allowlist, in that order, until there is.
-/// The remaining commands are compacted, and the header and the offsets cached in `ctx`
-/// updated.
+/// informational commands from the `STRIPPABLE_LCS` allowlist, in that order, until there is,
+/// and last the entries of `LC_BUILD_VERSION` that name the tools. The remaining commands
+/// are compacted, and the header and the offsets cached in `ctx` updated.
 ///
 /// Returns (ncmds, sizeofcmds, available_lc_space) after stripping.
 fn reclaim_lc_space(data: &mut [u8], ctx: &mut MachOContext, min_space: u64) -> (u32, u32, u64) {
@@ -434,8 +471,27 @@ fn reclaim_lc_space(data: &mut [u8], ctx: &mut MachOContext, min_space: u64) -> 
         }
     }
 
-    if remove.iter().any(|&r| r) {
-        remove_load_commands(data, ctx, &lcs, &remove);
+    let mut keep: Vec<usize> = lcs
+        .iter()
+        .zip(&remove)
+        .map(|(lc, &gone)| if gone { 0 } else { lc.size })
+        .collect();
+    for (lc, kept) in lcs.iter().zip(&mut keep) {
+        let entries = tool_entries(data, lc);
+        if available >= min_space || entries == 0 || *kept == 0 {
+            continue;
+        }
+        *kept = BUILD_VERSION_HEAD;
+        available += entries as u64;
+        tracing::info!(
+            "dropped the entries of LC_BUILD_VERSION that name the tools ({} bytes) to reclaim \
+             header space",
+            entries,
+        );
+    }
+
+    if keep.iter().zip(&lcs).any(|(&kept, lc)| kept != lc.size) {
+        compact_load_commands(data, ctx, &lcs, &keep);
     }
     (ctx.ncmds, ctx.sizeofcmds, ctx.available_lc_space)
 }

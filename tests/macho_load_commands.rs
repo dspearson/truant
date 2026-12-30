@@ -378,6 +378,165 @@ fn the_build_version_and_dylinker_are_never_traded_for_room() {
     assert!(err.contains("load command space"), "{err}");
 }
 
+// ── the entries of the build version that name the tools ────────────────────────────────
+//
+// `LC_BUILD_VERSION` says which system the file is for, and behind that the linker lists
+// the tools that built it, 8 bytes each (itself, as a rule). The loader reads the first
+// part and not the list. When the commands that can go are gone and room is still short,
+// the list goes: that is the 8 bytes between a header that the linker left 80 free bytes
+// in and the 88 that one new command and the one of the signature need.
+
+/// What the `LC_BUILD_VERSION` of `d` holds: its size, the platform, the oldest system, the
+/// SDK, and how many tools it lists.
+fn build_version(d: &[u8]) -> (u32, u32, u32, u32, u32) {
+    let parsed = Parsed::parse(d).unwrap();
+    let found = parsed.find(lc::BUILD_VERSION);
+    assert_eq!(found.len(), 1, "one LC_BUILD_VERSION");
+    let at = found[0].off;
+    (
+        rd_u32(d, at + 4),
+        rd_u32(d, at + 8),
+        rd_u32(d, at + 12),
+        rd_u32(d, at + 16),
+        rd_u32(d, at + 20),
+    )
+}
+
+/// The commands that a rewrite must keep, with a build version that lists `tools` tools.
+fn order_with_tools(tools: u32) -> Vec<Lc> {
+    let mut order = bare_order(false);
+    order.push(Lc::BuildVersionTools(tools));
+    order
+}
+
+#[test]
+fn the_list_of_the_tools_makes_the_room_that_is_short() {
+    // An x86-64 program needs 88 bytes: one command, and the one of the signature.
+    for (tools, slack) in [(1, 88 - 8), (2, 88 - 16), (3, 88 - 8)] {
+        let built = MachoBuilder::exe_x86_64()
+            .order(order_with_tools(tools))
+            .slack(slack)
+            .build();
+        assert_eq!(
+            build_version(&built.bytes),
+            (24 + 8 * tools, 1, 0x000B_0000, 0x000B_0000, tools)
+        );
+        let out =
+            run(&built.bytes).unwrap_or_else(|e| panic!("{tools} tools, {slack} free bytes: {e}"));
+        let problems = check_structure(&out);
+        assert!(problems.is_empty(), "{tools} tools: {problems:?}");
+        // The command is there, as long as its first part, and lists nothing.
+        assert_eq!(
+            build_version(&out),
+            (24, 1, 0x000B_0000, 0x000B_0000, 0),
+            "{tools} tools, {slack} free bytes"
+        );
+        // The room of the command of the signature is left.
+        let after = Parsed::parse(&out).unwrap();
+        assert!(
+            after.walk_end + SIGNATURE <= built.text_off,
+            "{tools} tools"
+        );
+    }
+}
+
+#[test]
+fn the_list_of_the_tools_stays_where_there_is_room_without_it() {
+    let built = MachoBuilder::exe_x86_64()
+        .order(order_with_tools(1))
+        .slack(88)
+        .build();
+    let out = run(&built.bytes).unwrap();
+    assert_eq!(build_version(&out), build_version(&built.bytes));
+    assert_eq!(build_version(&out).4, 1);
+}
+
+#[test]
+fn the_list_of_the_tools_goes_last() {
+    // The command of the source version (16 bytes) makes the room that is short: the
+    // list of the tools stays, and so does what else could go.
+    let mut order = order_with_tools(1);
+    order.extend([Lc::SourceVersion, Lc::FunctionStarts]);
+    let built = MachoBuilder::exe_x86_64()
+        .order(order.clone())
+        .slack(88 - 16)
+        .build();
+    let out = run(&built.bytes).unwrap();
+    let parsed = Parsed::parse(&out).unwrap();
+    assert!(!parsed.has(lc::SOURCE_VERSION) && parsed.has(lc::FUNCTION_STARTS));
+    assert_eq!(build_version(&out).4, 1);
+
+    // With 8 bytes less, everything that can go is gone, and the list with it.
+    let built = MachoBuilder::exe_x86_64()
+        .order(order)
+        .slack(88 - 16 - 16 - 8)
+        .build();
+    let out = run(&built.bytes).unwrap();
+    let problems = check_structure(&out);
+    assert!(problems.is_empty(), "{problems:?}");
+    let parsed = Parsed::parse(&out).unwrap();
+    assert!(!parsed.has(lc::SOURCE_VERSION) && !parsed.has(lc::FUNCTION_STARTS));
+    assert_eq!(build_version(&out), (24, 1, 0x000B_0000, 0x000B_0000, 0));
+}
+
+#[test]
+fn a_list_of_tools_that_is_too_short_is_no_room() {
+    // One tool listed, and 16 bytes short: the 8 bytes of the list are not enough, the
+    // rewrite is refused, and the message counts them with the room there is.
+    let built = MachoBuilder::exe_x86_64()
+        .order(order_with_tools(1))
+        .slack(88 - 16)
+        .build();
+    let err = run(&built.bytes).expect_err("8 bytes short");
+    assert!(
+        err.contains("load command space: 80 bytes available in the header, 88 needed"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_build_version_that_is_not_made_as_one_is_left_alone() {
+    // The count of the tools does not fit the size of the command: nothing is known of
+    // what lies behind its first part, and it is not cut.
+    let built = MachoBuilder::exe_x86_64()
+        .order(order_with_tools(1))
+        .slack(88 - 8)
+        .build();
+    let at = built.lc_at(&Lc::BuildVersionTools(1)).unwrap();
+    for count in [0_u32, 2, 0x2000_0000] {
+        let mut odd = built.bytes.clone();
+        odd[at + 20..at + 24].copy_from_slice(&count.to_le_bytes());
+        let err = run(&odd).expect_err("a count that does not fit");
+        assert!(
+            err.contains("load command space: 80 bytes available in the header, 88 needed"),
+            "a count of {count}: {err}"
+        );
+    }
+}
+
+#[cfg(feature = "aarch64")]
+#[test]
+fn a_program_for_arm64_with_80_free_bytes_gets_one_command() {
+    // What the linker leaves in seven of twenty-four programs built without asking for
+    // room: 80 bytes when all that can go is gone, and a build version that lists it.
+    let mut order = bare_order(false);
+    order.push(Lc::BuildVersionTools(1));
+    let built = MachoBuilder::exe_arm64()
+        .order(order)
+        .with_data()
+        .slack(ONE - 8)
+        .build();
+    let before = Parsed::parse(&built.bytes).unwrap();
+    let out = run(&built.bytes).unwrap();
+    let problems = check_structure(&out);
+    assert!(problems.is_empty(), "{problems:?}");
+    let after = Parsed::parse(&out).unwrap();
+    assert_eq!(after.segments.len(), before.segments.len() + 1);
+    assert!(after.segment("__TR_DAT").is_none() && after.segment("__TR_COV").is_some());
+    assert_eq!(build_version(&out), (24, 1, 0x000B_0000, 0x000B_0000, 0));
+    assert!(after.walk_end + SIGNATURE <= built.text_off);
+}
+
 // ── arm64 without room for two commands ─────────────────────────────────────────────────
 //
 // A rewrite for arm64 keeps its data and its code apart: a page of data, and the code

@@ -79,6 +79,9 @@ pub enum Lc {
     LoadDylinker,
     Uuid,
     BuildVersion,
+    /// `LC_BUILD_VERSION` with so many entries behind it that name the tools the file was
+    /// built with, as the linker writes one for itself.
+    BuildVersionTools(u32),
     SourceVersion,
     Main,
     UnixThread,
@@ -1018,6 +1021,18 @@ impl MachoBuilder {
                 put_u32(&mut p, 0x000B_0000);
                 put_u32(&mut p, 0x000B_0000);
                 put_u32(&mut p, 0); // ntools
+                lc_bytes(lc::BUILD_VERSION, &p)
+            }
+            Lc::BuildVersionTools(count) => {
+                let mut p = Vec::new();
+                put_u32(&mut p, 1); // PLATFORM_MACOS
+                put_u32(&mut p, 0x000B_0000);
+                put_u32(&mut p, 0x000B_0000);
+                put_u32(&mut p, *count);
+                for _ in 0..*count {
+                    put_u32(&mut p, 3); // TOOL_LD
+                    put_u32(&mut p, 0x0407_0000);
+                }
                 lc_bytes(lc::BUILD_VERSION, &p)
             }
             Lc::SourceVersion => lc_bytes(lc::SOURCE_VERSION, &0u64.to_le_bytes()),
