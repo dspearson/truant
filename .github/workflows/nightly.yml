@@ -21,16 +21,45 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # One job for every group of checks, so that a slow or a failing one does not keep the
+  # others from running, and each has its own two hours at most. (As one job the checks
+  # were cut off in the third of them: on Ubuntu 26.04 `ls` and `sort` are names of one
+  # program that is all of the coreutils, and a hook in every one of its 23,794 functions
+  # takes days. The sweeps take 600 functions of each now, first those that run.)
   real-programs:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: system-programs
+            checks: workloads bulk
+          - name: hooks-pre
+            checks: sweeps
+            modes: pre
+          - name: hooks-post
+            checks: sweeps
+            modes: post
+          - name: hooks-return
+            checks: sweeps
+            modes: return
+          - name: random-programs
+            checks: differential
+          - name: runtimes
+            checks: node bun ruby luajit sbcl
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Runtimes to rewrite, and a second C library to build with
-        run: sudo apt-get update && sudo apt-get install -y nodejs ruby sbcl musl-tools
+      - name: Runtimes to rewrite, a second C library to build with, and Valgrind
+        # (callgrind tells the sweeps which functions of a large program run)
+        run: sudo apt-get update && sudo apt-get install -y nodejs ruby sbcl luajit musl-tools valgrind
       - run: cargo build --release
       - name: The checks
+        env:
+          NIGHTLY_ONLY: ${{ matrix.checks }}
+          SWEEP_MODES: ${{ matrix.modes }}
         run: |
           # A rewritten program that crashes is a finding, not a core file.
           ulimit -c 0
@@ -39,6 +68,6 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: nightly
+          name: nightly-${{ matrix.name }}
           path: ${{ runner.temp }}/audit/nightly
           if-no-files-found: ignore

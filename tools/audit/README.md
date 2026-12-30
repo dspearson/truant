@@ -43,7 +43,11 @@ others every night: the line of the check names the first seed) and, with a fixe
 core file). It prints one line for every check, `PASS`, `FAIL`, or `SKIP` when what the check
 needs is not installed, and ends with status 1 when one failed; the details are in the
 work directory. `NIGHTLY_ONLY="node sbcl"` picks checks, `NIGHTLY_BULK=0` leaves the bulk
-check out. `.github/workflows/nightly.yml` runs it every night and on request, and for a branch when a run of the CI workflow is started by hand with `-f nightly=true`. Not in it:
+check out, and the settings of the sweeps go through. `.github/workflows/nightly.yml` runs it
+every night and on request, and for a branch when a run of the CI workflow is started by hand
+with `-f nightly=true`: six jobs, each with a group of the checks (the system programs, the
+sweeps of one kind of hook each, the programs made at random, the runtimes), so that one that
+is slow or fails does not keep the others from running. Not in it:
 the runtime of .NET, a Java virtual machine, the tools of Valgrind and the browsers. Each
 was run by hand during the audit and needs more than one file put in place to run again.
 

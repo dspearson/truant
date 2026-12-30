@@ -1493,6 +1493,7 @@ behind a pipe from being started.
 | `data_in_function_e2e` | A function with a byte of data in it that the code jumps over: the patch that the sweep, out of step behind that byte, plans in the middle of an instruction is withdrawn, and the program computes what it computed |
 | `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so; the original is put at the output as a new file (a second name of the input keeps the input) with the permissions of an output |
 | `differential_e2e` | Programs made at random (`tools/audit/checks/differential.py`: switches, loops, calls through tables, computed gotos, `setjmp`, a signal, threads), built two ways each, behave the same after a rewrite with coverage and after one with a hook in front of every function; and the check notices a rewrite that changes a program, one that changes it only with hooks, one that fails (what the rewriter said is kept) and a rewriter that goes down in the dry run of a hook. The programs are ELF files for the processor of the machine on Linux, and Mach-O files on macOS: for arm64 and, where Rosetta runs them, for x86-64 (needs python3 and gcc, on macOS clang). On Linux the sample also goes through as PE files for x86-64 and 32-bit x86, built with MinGW and run under Wine, where both are installed; there a program that Wine did not start is run again, and a compiler that is named by its path finds what lies beside it |
+| `sweeps_e2e`, `nightly_e2e` | The nightly checks, checked themselves (`tools/audit/nightly.sh` and its scripts): which functions a hook sweep takes (every one of a small program; of a large one first those that run for the command, which callgrind tells, then others, picked by a number that gives the same again), what a sweep calls a finding (a hooked program that does something else, a rewriter that goes down, writes nothing or does not end; a hook that is refused with a reason is counted and is none), and that a check does not pass when a sweep did not run to its end or when a runtime does not get through its script as it is installed. Stand-ins take the place of truant, of Valgrind and of a runtime; one sweep runs with the build under test (Linux; needs python3, gcc and binutils, and Valgrind for one test) |
 | `dry_run_e2e` | A dry run refuses what the rewrite refuses, in the same words: a hook on an AArch64 function that begins with a test-and-branch which does not reach from where the code of the hook goes, and a Mach-O file whose header has no room for the new load commands; where the rewrite is made, the dry run passes, counts the same blocks and writes nothing |
 | `decoder_across_4g` | The decoder for x86 (iced-x86) decodes code that lies across a multiple of 4 GiB in memory: an instruction that ends there, and one that reaches across. With overflow checks the crate panics there, so it is built without them in every profile (`Cargo.toml`); the CI runs the test in a release build as well |
 | `data_before_code_e2e` | Programs without a C library, unwind tables and symbols: an interpreter that keeps a number in front of each of its routines and finds the routines through a table it fills when it starts (as JavaScriptCore does); a function that nothing calls and tables in the text, whose addresses the code takes; the same where the code that takes them is in another section |
@@ -1584,18 +1585,29 @@ What each CI job does:
 
 A second workflow, `nightly`, runs once a night and on request and is no part of a push: it
 builds a release binary and calls `tools/audit/nightly.sh`, the checks on real programs as one
-command. (The schedule and the request run the workflow as it is on the default branch; a
-branch goes through its job with a run of the CI workflow that is started by hand with
-`-f nightly=true`.) 51 fixed jobs go through 47 rewritten system programs, 250 programs of `/usr/bin` are
-rewritten and started, every function of `ls` and of `sort` gets a hook that does nothing (in
-the three kinds of hook, with and without coverage), and Node, Ruby, LuaJIT, bun and SBCL each
-run a fixed script with their library or themselves rewritten, as far as they are installed.
+command, in six jobs that take a group of the checks each, so that one that is slow or fails
+does not keep the others from running. (The schedule and the request run the workflow as it is
+on the default branch; a branch goes through its jobs with a run of the CI workflow that is
+started by hand with `-f nightly=true`.) 51 fixed jobs go through 47 rewritten system programs,
+250 programs of `/usr/bin` are rewritten and started, the functions of `ls` and of `sort` get a
+hook that does nothing, one function at a time (in the three kinds of hook, with and without
+coverage), and Node, Ruby, LuaJIT, bun and SBCL each run a fixed script with their library or
+themselves rewritten, as far as they are installed.
 50 C programs made at random, others every night, are built four ways each, rewritten and
 compared with the originals (`tools/audit/checks/differential.py`).
 Each check prints one line (`PASS`, `FAIL`, or `SKIP` for what is not installed), and one
 failure is an exit status of 1. On the machine the audit was done on, all of them pass (LuaJIT
 is skipped there) and the hook sweeps count 88 hooks that the rewrite refuses with a reason.
-The workflow itself has not run yet. `tools/audit/README.md` describes the scripts.
+
+A hook sweep takes every function of a program that has no more than 600: the `ls` and the
+`sort` of GNU have 339 and 255. On the runner of the workflow (Ubuntu 26.04) the two are names
+of one program that is all of the coreutils, written in Rust, with 23,794 functions. There a
+sweep takes 600 of the functions that run for its command (callgrind tells which: 1,136 for the
+`ls`), others every night. Run by hand over that program: 7,200 rewrites, no hooked program does
+something else, and 142 hooks are refused with a reason. Run over the `sort` of GNU coreutils
+9.10, the sweeps found that a return hook changed a register that the caller had a value in (see
+[Hook modes](#hook-modes)). As one job, the workflow was cut off after two hours in a sweep of
+every function; the six jobs have not run yet. `tools/audit/README.md` describes the scripts.
 
 ### Cross-compiling PE test binaries
 
