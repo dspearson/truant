@@ -323,6 +323,108 @@ fn the_entry_trampoline_preserves_the_arguments() {
     }
 }
 
+/// A handler that does nothing: `ret`, in each of the three calling conventions.
+const NOTHING: &[u8] = &[0xC3];
+
+/// A program that says which registers a call of `quiet` changes. `quiet` gives back its
+/// argument plus one and touches nothing but the register of the result; `probe` puts a
+/// number of its own into every other register, calls `quiet`, and writes down what the
+/// registers hold afterwards. The program prints the names of those that differ, or
+/// `none`. `argument` is the register that the first argument is passed in (`%rdi`, and
+/// `%rcx` on Windows) and `result` what `quiet` returns for the number that `probe` put
+/// there; `elf` says whether the assembler takes the directives of an ELF file.
+fn registers_program_64(argument: &str, result: u64, elf: bool) -> String {
+    let kind = |name: &str| {
+        if elf {
+            format!("\"    .type {name}, @function\\n\"\n")
+        } else {
+            String::new()
+        }
+    };
+    format!(
+        r#"
+#include <stdio.h>
+void probe(long long *after);
+__asm__(
+"    .text\n"
+"    .globl quiet\n"
+{quiet_kind}"quiet:\n"
+"    mov {argument}, %rax\n"
+"    add $1, %rax\n"
+"    ret\n"
+"    .globl probe\n"
+{probe_kind}"probe:\n"
+"    push %rbx\n    push %rbp\n    push %rsi\n    push %rdi\n"
+"    push %r12\n    push %r13\n    push %r14\n    push %r15\n"
+"    push {argument}\n"
+"    mov $0x101, %rcx\n    mov $0x102, %rdx\n    mov $0x103, %rsi\n    mov $0x104, %rdi\n"
+"    mov $0x105, %r8\n    mov $0x106, %r9\n    mov $0x107, %r10\n    mov $0x108, %r11\n"
+"    mov $0x109, %rbx\n    mov $0x10a, %rbp\n    mov $0x10b, %r12\n    mov $0x10c, %r13\n"
+"    mov $0x10d, %r14\n    mov $0x10e, %r15\n"
+"    lea -32(%rsp), %rsp\n"
+"    call quiet\n"
+"    lea 32(%rsp), %rsp\n"
+"    xchg %rax, (%rsp)\n"
+"    mov %rcx, 8(%rax)\n    mov %rdx, 16(%rax)\n    mov %rsi, 24(%rax)\n    mov %rdi, 32(%rax)\n"
+"    mov %r8, 40(%rax)\n    mov %r9, 48(%rax)\n    mov %r10, 56(%rax)\n    mov %r11, 64(%rax)\n"
+"    mov %rbx, 72(%rax)\n    mov %rbp, 80(%rax)\n    mov %r12, 88(%rax)\n    mov %r13, 96(%rax)\n"
+"    mov %r14, 104(%rax)\n    mov %r15, 112(%rax)\n"
+"    pop %rcx\n"
+"    mov %rcx, (%rax)\n"
+"    pop %r15\n    pop %r14\n    pop %r13\n    pop %r12\n"
+"    pop %rdi\n    pop %rsi\n    pop %rbp\n    pop %rbx\n"
+"    ret\n"
+);
+static const char *const names[15] = {{"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10",
+                                      "r11", "rbx", "rbp", "r12", "r13", "r14", "r15"}};
+int main(void) {{
+    long long after[15];
+    int changed = 0;
+    probe(after);
+    for (int i = 0; i < 15; i++) {{
+        long long want = i == 0 ? {result} : 0x100 + i;
+        if (after[i] != want) printf("%s%s", changed++ ? " " : "", names[i]);
+    }}
+    puts(changed ? "" : "none");
+    return 0;
+}}
+"#,
+        quiet_kind = kind("quiet"),
+        probe_kind = kind("probe"),
+    )
+}
+
+/// What a caller may rely on is more than its calling convention says. A compiler that
+/// sees the function that is called (a local function of the same file) knows which
+/// registers it leaves alone, and keeps values in them across the call although a call
+/// may change them by the convention: GCC does so at `-O2` (`-fipa-ra`). The code that
+/// runs when a hooked function returns therefore has to give every register back as the
+/// function left it. It took the saved return address through r11, which the `sort` of
+/// GNU coreutils 9.10 keeps a length in across the call of a local function: with a
+/// return hook on that function `sort` read past its buffer and went down.
+#[test]
+fn a_return_hook_gives_every_register_back_as_the_function_left_it() {
+    let td = test_dir();
+    let program = registers_program_64("%rdi", 0x105, true);
+    let input = compile_bin_flags(td.path(), "ret_regs", &program, &["-O0"]);
+    assert_eq!(stdout_of(&input, &[]), "none", "the program as it is built");
+    let hooks = write_hooks(td.path(), "ret_regs", &hook_toml("quiet", "", NOTHING));
+    for no_coverage in [true, false] {
+        let output = bin_path(td.path(), &format!("ret_regs_out_{no_coverage}"));
+        let result = if no_coverage {
+            rewrite_no_cov(&input, &output, &hooks)
+        } else {
+            rewrite_hooked(&input, &output, &hooks)
+        };
+        assert_eq!(result.hooks_applied, 1);
+        assert_eq!(
+            stdout_of(&output, &[]),
+            "none",
+            "registers that a return hook on `quiet` changed (without coverage: {no_coverage})"
+        );
+    }
+}
+
 /// The entry point of an ELF program is not called: `[rsp]` is `argc` there, not a return
 /// address, and `_start` never returns. A return hook on it replaced `argc` with a stub
 /// address (a sweep over every function of `ls` and `sort` found it: `ls` crashed, `sort`
@@ -505,4 +607,109 @@ fn windows_x64_return_hooks() {
 #[test]
 fn windows_x86_return_hooks() {
     run_windows(true);
+}
+
+/// [`registers_program_64`] for 32-bit x86: `quiet` takes its argument from the stack.
+const REGISTERS_PROGRAM_32: &str = r#"
+#include <stdio.h>
+void probe(long *after);
+__asm__(
+"    .text\n"
+"    .globl _quiet\n"
+"_quiet:\n"
+"    mov 4(%esp), %eax\n"
+"    add $1, %eax\n"
+"    ret\n"
+"    .globl _probe\n"
+"_probe:\n"
+"    push %ebx\n    push %esi\n    push %edi\n    push %ebp\n"
+"    mov $0x101, %ecx\n    mov $0x102, %edx\n    mov $0x103, %ebx\n"
+"    mov $0x104, %esi\n    mov $0x105, %edi\n    mov $0x106, %ebp\n"
+"    push $0x200\n"
+"    call _quiet\n"
+"    lea 4(%esp), %esp\n"
+"    xchg %eax, 20(%esp)\n"
+"    mov %ecx, 4(%eax)\n    mov %edx, 8(%eax)\n    mov %ebx, 12(%eax)\n"
+"    mov %esi, 16(%eax)\n    mov %edi, 20(%eax)\n    mov %ebp, 24(%eax)\n"
+"    mov 20(%esp), %ecx\n"
+"    mov %ecx, (%eax)\n"
+"    pop %ebp\n    pop %edi\n    pop %esi\n    pop %ebx\n"
+"    ret\n"
+);
+static const char *const names[7] = {"eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"};
+int main(void) {
+    long after[7];
+    int changed = 0;
+    probe(after);
+    for (int i = 0; i < 7; i++) {
+        long want = i == 0 ? 0x201 : 0x100 + i;
+        if (after[i] != want) printf("%s%s", changed++ ? " " : "", names[i]);
+    }
+    puts(changed ? "" : "none");
+    return 0;
+}
+"#;
+
+/// [`a_return_hook_gives_every_register_back_as_the_function_left_it`] for a Windows
+/// program: the 32-bit code took the saved return address through ecx.
+fn windows_registers(bits32: bool) {
+    let (gcc, have_compiler) = if bits32 {
+        ("i686-w64-mingw32-gcc", mingw32_available())
+    } else {
+        ("x86_64-w64-mingw32-gcc", mingw_available())
+    };
+    if !have_compiler || !wine_available() {
+        eprintln!("SKIP: needs {gcc} and wine");
+        return;
+    }
+    let td = test_dir();
+    let (program, symbol) = if bits32 {
+        (REGISTERS_PROGRAM_32.to_string(), "_quiet")
+    } else {
+        (registers_program_64("%rcx", 0x102, false), "quiet")
+    };
+    let input = mingw_compile(gcc, td.path(), "ret_win_regs", &program).expect("compile");
+    let said = |image: &Path| -> String {
+        let out = std::process::Command::new("wine64")
+            .arg(image)
+            .env("WINEDEBUG", "-all")
+            .env("WINEDLLOVERRIDES", "winedbg.exe=d")
+            .output()
+            .expect("wine");
+        assert!(
+            out.status.success(),
+            "exit {:?}, stderr {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .replace('\r', "")
+            .trim()
+            .to_string()
+    };
+    assert_eq!(said(&input), "none", "the program as it is built");
+    let va = find_symbol_va(&input, symbol).unwrap_or_else(|| panic!("{symbol} not found"));
+    let hooks = write_hooks(
+        td.path(),
+        "ret_win_regs",
+        &hook_toml(&format!("0x{va:x}"), "", NOTHING),
+    );
+    let output = td.path().join("ret_win_regs_out.exe");
+    let result = rewrite_pe_no_cov(&input, &output, &hooks);
+    assert_eq!(result.hooks_applied, 1);
+    assert_eq!(
+        said(&output),
+        "none",
+        "registers that a return hook on `quiet` changed"
+    );
+}
+
+#[test]
+fn a_windows_x64_return_hook_gives_every_register_back() {
+    windows_registers(false);
+}
+
+#[test]
+fn a_windows_x86_return_hook_gives_every_register_back() {
+    windows_registers(true);
 }

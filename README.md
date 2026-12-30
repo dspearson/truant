@@ -209,7 +209,10 @@ recursion through another function, or two threads inside the function at the sa
 detected and send a return to the wrong place. Because the return address is replaced while the
 function runs, a C++ exception or `longjmp` that leaves the function through a return hook cannot
 unwind past it. A return hook at the entry point of an ELF file is refused: the entry point is not
-called and never returns (hook `main` instead).
+called and never returns (hook `main` instead). On x86 and x86-64 the code that runs at the return
+gives every register back as the function left it, also the registers that a call may change by
+the calling convention: a compiler that sees the function it calls keeps values in them across the
+call (GCC at `-O2` does, for a function of the same file).
 
 ## Hook specification format
 
@@ -1482,7 +1485,7 @@ behind a pipe from being started.
 | `pe_blocks`, `pe_switch`, `pe_coff_symbols`, `pe_hostile`, `pe_options` | PE block discovery, jump tables (RVA tables, two of them that share one jump, tables inside `.text` wherever they are read, a jump behind a place whose address the code takes), COFF symbols, hostile headers, a .NET assembly, programs for firmware, options that are refused |
 | `pe_shm`, `pe_dll`, `pe_hooks`, `pe_import_hooks`, `pe_hook_layout`, `pe_hook_stack_pointer`, `pe_replace_callee_pops`, `pe_sanitiser`, `sanitiser_windows` | Mostly under Wine: coverage reaching the fuzzer's shared memory, DLL entry code, hooks (imports, the stack pointer a handler sees, `ret N`), the heap sanitiser DLL |
 | `pe_aslr`, `pe_relocations`, `pe_unwind` | Base relocations of a rewritten image (the new table, a load at another base under Wine, what is said when they are taken away), function table and unwind information for the coverage trampolines |
-| `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads), symbol resolution, vector state, the C header |
+| `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads, every register as the function left it), symbol resolution, vector state, the C header |
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
 | `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections, the words that only trap |

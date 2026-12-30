@@ -2203,14 +2203,19 @@ fn build_return_entry_x86_64(
 ///   [toggle off -> skip the call]
 ///   call handler (aligned)
 ///   <restore>
-///   pop  r11                      ; the slot address
+///   push r11                      ; kept: the caller may have a value in it
+///   mov  r11, [rsp+8]             ; the slot address
 ///   push qword [r11]              ; the real return address ...
-///   mov  qword [r11], 0           ; ... then free the slot
+///   pop  qword [rsp+8]            ; ... takes the place of the slot address
+///   mov  qword [r11], 0           ; then the slot is free
+///   pop  r11
 ///   ret
 /// ```
 ///
-/// Only r10 and r11 are clobbered after the final restore, and both are caller-saved in
-/// the System V and Windows x64 ABIs.
+/// No register is changed. A call may change r10 and r11 by the System V and the Windows
+/// x64 conventions, but a caller that knows the function it calls relies on more than the
+/// convention: GCC keeps values across the call of a local function in the registers that
+/// the function leaves alone (`-fipa-ra`, on at `-O2`).
 fn build_return_common_x86_64(
     common_va: u64,
     pool_va: u64,
@@ -2264,9 +2269,15 @@ fn build_return_common_x86_64(
     emit_lea_rsp_add(&mut code, REG_CONTEXT_SIZE as u32);
     emit_red_zone_restore(&mut code, windows_abi);
 
-    code.extend_from_slice(&[0x41, 0x5B]); // pop r11
+    // [rsp] = the slot address. The real return address takes its place, the slot is
+    // freed after that, and r11 is as the function left it.
+    code.extend_from_slice(&[0x41, 0x53]); // push r11
+    code.extend_from_slice(&[0x4C, 0x8B, 0x5C, 0x24, 0x08]); // mov r11, [rsp+8]
     code.extend_from_slice(&[0x41, 0xFF, 0x33]); // push qword [r11]
+    // pop qword [rsp+8]: the address is taken with the rsp that the pop leaves
+    code.extend_from_slice(&[0x8F, 0x44, 0x24, 0x08]);
     code.extend_from_slice(&[0x49, 0xC7, 0x03, 0x00, 0x00, 0x00, 0x00]); // mov qword [r11], 0
+    code.extend_from_slice(&[0x41, 0x5B]); // pop r11
     code.push(0xC3); // ret
     Ok(code)
 }
@@ -3275,8 +3286,10 @@ fn build_return_entry_pe32(
 
 /// Build the common return code of a PE32 return hook, entered with the stub's slot number
 /// on top of the stack: slot address, register save, [toggle], handler call, restore, then
-/// `pop ecx; push dword [ecx]; mov dword [ecx], 0; ret`. Only ecx is clobbered after the
-/// final restore, and every i386 Windows calling convention treats it as caller-saved.
+/// `push ecx; mov ecx, [esp+4]; push dword [ecx]; pop dword [esp+4]; mov dword [ecx], 0;
+/// pop ecx; ret`: the real return address takes the place of the slot address, the slot is
+/// freed, and no register is changed (see [`build_return_common_x86_64`] for why ecx is
+/// not free to use although a call may change it by every i386 calling convention).
 /// `common_va` is where the code will be placed (the handler call addresses its size
 /// cache absolutely).
 fn build_return_common_pe32(
@@ -3319,9 +3332,13 @@ fn build_return_common_pe32(
 
     emit_restore_regs_pe32(&mut code);
 
-    code.push(0x59); // pop ecx
+    code.push(0x51); // push ecx
+    code.extend_from_slice(&[0x8B, 0x4C, 0x24, 0x04]); // mov ecx, [esp+4]
     code.extend_from_slice(&[0xFF, 0x31]); // push dword [ecx]
+    // pop dword [esp+4]: the address is taken with the esp that the pop leaves
+    code.extend_from_slice(&[0x8F, 0x44, 0x24, 0x04]);
     code.extend_from_slice(&[0xC7, 0x01, 0x00, 0x00, 0x00, 0x00]); // mov dword [ecx], 0
+    code.push(0x59); // pop ecx
     code.push(0xC3); // ret
     Ok(code)
 }
@@ -5239,16 +5256,24 @@ mod tests {
                 "win={windows_abi}: saved rsp must be rsp + {bias}"
             );
 
-            // The end: read the return address, THEN free the slot, then return.
+            // The end: the return address is read and put where the slot address was,
+            // THEN the slot is freed; r11 is saved around that, and no other register is
+            // written.
             let n = insns.len();
-            assert_eq!(insns[n - 4].mnemonic(), Mnemonic::Pop);
-            assert_eq!(insns[n - 4].op0_register(), Register::R11);
-            assert_eq!(insns[n - 3].mnemonic(), Mnemonic::Push);
-            assert_eq!(insns[n - 3].memory_base(), Register::R11);
-            assert_eq!(insns[n - 2].mnemonic(), Mnemonic::Mov);
-            assert_eq!(insns[n - 2].memory_base(), Register::R11);
-            assert_eq!(insns[n - 2].immediate32(), 0);
-            assert_eq!(insns[n - 1].mnemonic(), Mnemonic::Ret);
+            let at = (insns[n - 7].ip() - common_va) as usize;
+            assert_eq!(
+                disassemble(64, &common_code(&blob)[at..]),
+                [
+                    "push r11",
+                    "mov r11,[rsp+8]",
+                    "push qword ptr [r11]",
+                    "pop qword ptr [rsp+8]",
+                    "mov qword ptr [r11],0",
+                    "pop r11",
+                    "ret"
+                ],
+                "win={windows_abi}"
+            );
         }
     }
 
@@ -5922,15 +5947,22 @@ mod tests {
             && i.memory_base() == Register::ESP
             && i.memory_displacement64() == 12
             && i.immediate8to32() == 12));
+        // The end: the return address takes the place of the slot address, then the slot
+        // is freed; ecx is saved around that, and no other register is written.
         let n = common.len();
-        assert_eq!(common[n - 4].mnemonic(), Mnemonic::Pop);
-        assert_eq!(common[n - 4].op0_register(), Register::ECX);
-        assert_eq!(common[n - 3].mnemonic(), Mnemonic::Push);
-        assert_eq!(common[n - 3].memory_base(), Register::ECX);
-        assert_eq!(common[n - 2].mnemonic(), Mnemonic::Mov);
-        assert_eq!(common[n - 2].memory_base(), Register::ECX);
-        assert_eq!(common[n - 2].immediate32(), 0);
-        assert_eq!(common[n - 1].mnemonic(), Mnemonic::Ret);
+        let at = (common[n - 7].ip() - (RET_BLOB_VA + RETURN_STUB_TABLE)) as usize;
+        assert_eq!(
+            disassemble(32, &common_code(&blob)[at..]),
+            [
+                "push ecx",
+                "mov ecx,[esp+4]",
+                "push dword ptr [ecx]",
+                "pop dword ptr [esp+4]",
+                "mov dword ptr [ecx],0",
+                "pop ecx",
+                "ret"
+            ]
+        );
         // The toggle is checked again before the handler runs.
         assert!(
             common
