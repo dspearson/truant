@@ -349,11 +349,21 @@ fn sweep(rewriter: &Path, dir: &Path, more: &[(&str, &str)]) -> Vec<String> {
 /// [`sweep`] of the program that `source` is.
 fn sweep_of(source: &str, rewriter: &Path, dir: &Path, more: &[(&str, &str)]) -> Vec<String> {
     let program = compile_bin(dir, "swept", source);
+    sweep_of_file(&program, rewriter, dir, more)
+}
+
+/// [`sweep`] of the file `program`.
+fn sweep_of_file(
+    program: &Path,
+    rewriter: &Path,
+    dir: &Path,
+    more: &[(&str, &str)],
+) -> Vec<String> {
     let list = a_list(dir, 2);
     let out = Command::new("python3")
         .arg("-I")
         .arg(checks().join("sweep.py"))
-        .arg(&program)
+        .arg(program)
         .arg(&list)
         .env("TRUANT_BIN", rewriter)
         .env("SWEEP_WORK", dir.join("runs"))
@@ -460,6 +470,63 @@ fn a_rewriter_that_does_not_end_is_a_finding_and_the_sweep_goes_on() {
         "done: 2 functions x 2 modes, 4 problems",
         "{lines:#?}"
     );
+}
+
+/// The handler of a hook is one instruction that returns, on the processor that the
+/// program is for. The sweep wrote the one of x86 into every hook: where it first ran on
+/// AArch64, a function with such a hook ran into bytes that are no instruction there, and
+/// both functions of `sort` that the sweep took made `sort` do something else.
+#[test]
+fn the_hooks_have_a_handler_for_the_processor_of_the_program() {
+    if !require_tools(&["python3", "gcc"]) {
+        return;
+    }
+    let returns = if cfg!(target_arch = "x86_64") {
+        "shellcode = [0xC3]"
+    } else if cfg!(target_arch = "aarch64") {
+        "shellcode = [0xC0, 0x03, 0x5F, 0xD6]"
+    } else {
+        eprintln!("SKIP: the sweep has no handler for this processor");
+        return;
+    };
+    let dir = test_dir();
+    // A stand-in that keeps the hooks it is given, and changes nothing.
+    let seen = dir.path().join("hooks.seen");
+    let keeps = script(
+        dir.path(),
+        "keeps",
+        &format!(r#"cat "$5" >> '{}'; cp "$1" "$3""#, seen.display()),
+    );
+    let lines = sweep(&keeps, dir.path(), &[]);
+    assert_eq!(
+        lines.last().unwrap(),
+        "done: 2 functions x 2 modes, 0 problems",
+        "{lines:#?}"
+    );
+    let hooks = std::fs::read_to_string(&seen).unwrap();
+    let handlers: Vec<&str> = hooks
+        .lines()
+        .filter(|line| line.starts_with("shellcode"))
+        .collect();
+    assert_eq!(handlers, [returns; 4], "{hooks}");
+}
+
+#[test]
+fn a_file_that_is_no_program_for_a_processor_with_a_handler_stops_the_sweep() {
+    if !require_tools(&["python3"]) {
+        return;
+    }
+    let dir = test_dir();
+    let program = script(dir.path(), "swept", "echo as ever");
+    let lines = sweep_of_file(&program, &stand_in(dir.path(), "copies"), dir.path(), &[]);
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .ends_with("is no ELF file for x86 or AArch64: there is no handler for its hooks"),
+        "{lines:#?}"
+    );
+    assert!(of_kind(&lines, "done:").is_empty(), "{lines:#?}");
 }
 
 /// Every hooked program of a program that does not end is cut off as the original is, and

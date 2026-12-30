@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Hook every listed function of a binary (one at a time) with a no-op hook and compare
 behaviour against the original.  Usage: sweep.py <binary> <funcs.txt> <cmdline-args...>
+The binary is an ELF file for x86-64, 32-bit x86 or AArch64: the handler of the hook is
+the one instruction that returns on its processor.
 Environment: TRUANT_BIN (the rewriter), HOOK_MODE (pre, post or return), MODES (nocov,cov),
 SWEEP_WORK (where the hooked programs go; default ./sweep-runs), SWEEP_TIMEOUT (the seconds
 one rewrite may take; default 120), SWEEP_RUN_TIMEOUT (the seconds one run of the program
@@ -17,6 +19,13 @@ from concurrent.futures import ThreadPoolExecutor
 TRUANT = os.environ["TRUANT_BIN"]
 WORK = os.environ.get("SWEEP_WORK", os.path.join(os.getcwd(), "sweep-runs"))
 binary = os.path.abspath(sys.argv[1])
+# The handler of the hook is one instruction, a return, for the processor that the
+# program is for: the machine of its ELF header (x86-64, 32-bit x86, AArch64).
+with open(binary, "rb") as f:
+    machine = int.from_bytes(f.read(20)[18:20], "little")
+RETURN = {62: "[0xC3]", 3: "[0xC3]", 183: "[0xC0, 0x03, 0x5F, 0xD6]"}.get(machine)
+if RETURN is None:
+    sys.exit(f"{binary} is no ELF file for x86 or AArch64: there is no handler for its hooks")
 funcs = [l.split(None, 1) for l in open(sys.argv[2]).read().splitlines() if l.strip()]
 args = sys.argv[3:]
 MODES = os.environ.get("MODES", "nocov,cov").split(",")
@@ -54,7 +63,7 @@ def job(item):
         os.makedirs(d, exist_ok=True)
         toml = f"{d}/h.toml"
         with open(toml, "w") as f:
-            f.write(f'[[hook]]\ntarget = "0x{addr}"\nmode = "{HOOK_MODE}"\nshellcode = [0xC3]\n')
+            f.write(f'[[hook]]\ntarget = "0x{addr}"\nmode = "{HOOK_MODE}"\nshellcode = {RETURN}\n')
         out = f"{d}/{name}"
         flags = ["--no-coverage"] if mode == "nocov" else ["--no-forkserver"]
         try:
