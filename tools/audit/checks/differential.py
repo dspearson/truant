@@ -421,6 +421,12 @@ def with_hooks(exe, d, want, returns, compiler):
 SUFFIX = ".exe" if PE else ""
 
 
+def forget(d):
+    """Removes the directory of a build that is as it should be."""
+    # (Windows may still hold the file of a program that has just ended.)
+    shutil.rmtree(d, ignore_errors=SYSTEM == "Windows")
+
+
 def one(seed):
     program = Program(seed, PE)
     source = program.source()
@@ -435,7 +441,7 @@ def one(seed):
         open(c, "w").write(source)
         if not build(compiler, flags, c, exe):
             results.append((name, "SKIP", f"{what}: does not build"))
-            shutil.rmtree(d)
+            forget(d)
             continue
         want = run(exe)
         if want[0] == "timeout" or (isinstance(want[0], int) and want[0] < 0):
@@ -447,7 +453,7 @@ def one(seed):
             room = re.search(r"insufficient load command space: (\d+ bytes available in the header, \d+ needed)", said)
             if room:
                 results.append((name, "NO-ROOM", f"{what}: {room.group(1)}"))
-                shutil.rmtree(d)
+                forget(d)
                 continue
             last = said.strip().splitlines()[-1:]
             results.append((name, "REWRITE-FAIL", f"{what}: {' '.join(last)[:150]}"))
@@ -469,7 +475,7 @@ def one(seed):
         results.append((name, "OK", what))
         if hooks:
             results.append((name, "OK-HOOKED", hooks[1]))
-        shutil.rmtree(d)
+        forget(d)
     return results
 
 

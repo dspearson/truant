@@ -1547,7 +1547,8 @@ What each CI job does:
   (goroutines, the garbage collector, a recovered nil-pointer panic, FIPS 140 mode), and so are
   fifteen programs made at random, built four ways each for arm64 and for x86-64: the runner
   runs a program for x86-64 through Rosetta, and that is where a rewritten Mach-O file for
-  x86-64 is run.
+  x86-64 is run. On Windows the fifteen programs are built with MinGW for x86-64 and for
+  32-bit x86, rewritten and run on the system itself.
 - `extended-tests`: everything including the `#[ignore]`d tests (Wine, the AFL++ campaign), with
   Wine, AFL++ and the MinGW compilers for C and C++ installed. It is best effort: a failure there is
   reported but does not fail the workflow.

@@ -12,8 +12,8 @@ on:
     inputs:
       seeds:
         description: >-
-          "FIRST COUNT": the programs that the Linux and macOS jobs make at random,
-          rewrite and compare with the originals (empty: the fifteen of every run)
+          "FIRST COUNT": the programs that the Linux, macOS and Windows jobs make at
+          random, rewrite and compare with the originals (empty: the fifteen of every run)
         default: ""
 
 env:
@@ -688,6 +688,30 @@ jobs:
           REWRITTEN=$(/tmp/pe32_fib_out.exe)
           test "$ORIG" = "$REWRITTEN"
           echo "PASS: coverage-rewritten PE32 produces same output (fib(10)=$ORIG)"
+
+      # ── Live PE: programs made at random ─────────────────────
+      # tools/audit/checks/differential.py, as in the Linux and macOS jobs: every seed
+      # gives a C program, which MinGW builds four ways (for x86-64, and for 32-bit x86
+      # with the toolchain that was installed above), and each build is rewritten and
+      # compared with the original, and once more with a hook in front of every function.
+      - name: "PE: programs made at random behave alike after a rewrite"
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SEEDS: ${{ inputs.seeds }}
+        run: |
+          GCC32=C:/msys64/mingw32/bin/gcc.exe
+          if [ -f "$GCC32" ]; then export DIFF_CC="gcc;$GCC32"; fi
+          DIFF_OUT="$RUNNER_TEMP/differential" python -I tools/audit/checks/differential.py \
+            target/debug/truant.exe ${SEEDS:-101 15} 4
+
+      - name: Keep the programs that differ
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: differential-windows
+          path: ${{ runner.temp }}/differential
+          if-no-files-found: ignore
 
       - name: "PE32: heap-san companion DLL generated"
         if: ${{ !cancelled() }}
