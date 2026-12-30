@@ -1107,17 +1107,31 @@ pub fn resolve_jump_tables(
 
 /// True if `jmp` is a jump through a table, or may be one: an indirect `jmp` that does
 /// not go through a plain pointer (`jmp [rip+x]`, `jmp [reg+disp]`: a tail call).
+///
+/// A pointer in the frame of the function is not a plain one (`jmp [rsp+disp]`,
+/// `jmp [rbp+disp]`). clang looks the target of a `switch` up once when the value it
+/// switches on does not change in a loop, keeps the target in the frame, and jumps through
+/// that slot inside the loop: the jump goes to the cases of a table that nothing near it
+/// names. Its targets count as unknown.
 fn through_a_table(jmp: &Instruction) -> bool {
     jmp.mnemonic() == Mnemonic::Jmp
         && jmp.flow_control() == FlowControl::IndirectBranch
         && match jmp.op0_kind() {
             OpKind::Memory => {
                 !matches!(jmp.memory_base(), Register::RIP | Register::EIP)
-                    && jmp.memory_index() != Register::None
+                    && (jmp.memory_index() != Register::None || in_the_frame(jmp))
             }
             OpKind::Register => true,
             _ => false,
         }
+}
+
+/// True if the pointer that `jmp` goes through lies in the frame of its function.
+fn in_the_frame(jmp: &Instruction) -> bool {
+    matches!(
+        jmp.memory_base(),
+        Register::RSP | Register::RBP | Register::ESP | Register::EBP
+    )
 }
 
 /// What the tables behind one indirect jump hold.
@@ -3840,6 +3854,25 @@ mod tests {
         let jt = resolve_jump_tables(&swept, &no_seeds(), &region(&code), &image, &[]);
         assert!(jt.targets.is_empty());
         assert_eq!(jt.unresolved, vec![TEXT_VA + 14]);
+    }
+
+    #[test]
+    fn a_jump_through_a_slot_of_the_frame_has_unknown_targets() {
+        let unresolved = |code: &[u8]| {
+            let image = FlatImage {
+                base: 0x9000,
+                bytes: vec![0; 64],
+            };
+            let swept = sweep(code, TEXT_VA, 64, &no_seeds());
+            resolve_jump_tables(&swept, &no_seeds(), &region(code), &image, &[]).unresolved
+        };
+        // jmp qword ptr [rsp+0x30], jmp qword ptr [rbp-8]: where clang keeps the target of
+        // a `switch` that it looked up in front of a loop. The jump goes to the cases.
+        assert_eq!(unresolved(&[0xFF, 0x64, 0x24, 0x30, RET]), vec![TEXT_VA]);
+        assert_eq!(unresolved(&[0xFF, 0x65, 0xF8, RET]), vec![TEXT_VA]);
+        // jmp qword ptr [rax+0x18]: a call through a pointer of an object that the
+        // function does not come back from. It goes to a function.
+        assert_eq!(unresolved(&[0xFF, 0x60, 0x18, RET]), vec![]);
     }
 
     #[test]

@@ -796,7 +796,11 @@ Things to know:
   a tail call through a pointer used to count as resolved when a table of some other jump
   stood nearby. A table ends at the first entry that names no instruction, and where another
   table begins. A jump whose table is not found has targets that are not known, and its
-  function is patched one instruction at a time, as above.
+  function is patched one instruction at a time, as above. A jump through a pointer that lies
+  in the frame of the function (`jmp *0x30(%rsp)`) is such a jump, and no tail call: clang
+  looks the target of a `switch` up once, in front of a loop in which the value does not
+  change, keeps it in the frame and jumps through that slot inside the loop, and the table is
+  not found from there.
   The tables that the Microsoft compiler makes for a `switch` in 64-bit code hold offsets
   from where the image is loaded. A jump is made from such a table by the same rule: the
   entry has to be added to a register that holds that address, on every way to the jump.
