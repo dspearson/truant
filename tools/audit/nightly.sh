@@ -16,6 +16,8 @@
 #   NIGHTLY_SEEDS    "FIRST COUNT": the programs that the differential check makes at
 #                    random (default: 50 from a number of the day on, others every night)
 #   NIGHTLY_ONLY     names of the checks to run, separated by spaces (default: all)
+#   SWEEP_MAX, SWEEP_SEED, SWEEP_MODES: how many functions the hook sweeps take of a
+#                    program, which, and in which kinds of hook (checks/run-sweeps.sh)
 here=$(dirname "$(readlink -f "$0")")
 . "$here/lib.sh"
 T=$(readlink -f "${1:?the release build of truant}")
@@ -84,16 +86,14 @@ if wanted bulk && [ "${NIGHTLY_BULK:-250}" != 0 ]; then
     fi
 fi
 
+# A hook that does nothing in the functions of ls and of sort, one function at a time:
+# checks/run-sweeps.sh, which says in its first two lines which functions it took (all of
+# them, or SWEEP_MAX of a program that has more: others every night, from SWEEP_SEED).
 if wanted sweeps; then
-    bash "$here/checks/run-sweeps.sh" "$T" "$W/sweeps" > "$W/sweeps.txt" 2>&1
-    wrong=$(grep -oE 'MISMATCH [0-9]+' "$W/sweeps.txt" | awk '{n += $2} END {print n + 0}')
-    refused=$(grep -oE 'REWRITE-FAIL [0-9]+' "$W/sweeps.txt" | awk '{n += $2} END {print n + 0}')
-    if [ "$(wc -l < "$W/sweeps.txt")" -lt 6 ]; then
-        say FAIL sweeps "the sweeps did not run: see $W/sweeps.txt"
-    elif [ "$wrong" = 0 ]; then
-        say PASS sweeps "a hook on every function of ls and sort, three kinds: 0 behave differently, $refused hooks refused"
+    if bash "$here/checks/run-sweeps.sh" "$T" "$W/sweeps" > "$W/sweeps.txt" 2>&1; then
+        say PASS sweeps "$(grep -E '^(ls|sort): a hook on ' "$W/sweeps.txt" | paste -sd ';' | sed 's/;/; /g'); ${SWEEP_MODES:-pre post return}: $(tail -n 1 "$W/sweeps.txt")"
     else
-        say FAIL sweeps "$wrong hooked programs behave differently: see $W/sweeps.txt"
+        say FAIL sweeps "$(tail -n 1 "$W/sweeps.txt"): see $W/sweeps.txt"
     fi
 fi
 
