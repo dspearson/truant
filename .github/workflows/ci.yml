@@ -15,6 +15,12 @@ on:
           "FIRST COUNT": the programs that the Linux, macOS and Windows jobs make at
           random, rewrite and compare with the originals (empty: the fifteen of every run)
         default: ""
+      nightly:
+        description: >-
+          Also run the checks of the nightly workflow (real programs of the runner,
+          rewritten and compared with the originals)
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -779,6 +785,14 @@ jobs:
         env:
           WINEDEBUG: "-all"
         run: cargo test --no-fail-fast -- --include-ignored --test-threads=1
+
+  # ── The nightly checks, for a run by hand that asks for them ──
+  # .github/workflows/nightly.yml runs on a schedule, and a schedule runs the file of the
+  # default branch. `gh workflow run ci.yml --ref BRANCH -f nightly=true` puts a branch
+  # through the same job.
+  nightly:
+    if: ${{ inputs.nightly }}
+    uses: ./.github/workflows/nightly.yml
 
   # ── Clippy + format ───────────────────────────────────────────
   lint:

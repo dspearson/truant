@@ -1547,7 +1547,8 @@ The workflow runs on a push to `main`, on a pull request to `main`, and by hand 
 branch (`gh workflow run ci.yml --ref BRANCH`). A branch that is neither of the first two is
 tested only on the machine of whoever works on it, so start it by hand before the branch is
 merged. A run that is started by hand can be given other programs to make at random than
-the fifteen of every run: `-f seeds="FIRST COUNT"`.
+the fifteen of every run (`-f seeds="FIRST COUNT"`), and can be told to run the job of the
+nightly workflow as well (`-f nightly=true`).
 
 What each CI job does:
 
@@ -1571,7 +1572,9 @@ What each CI job does:
 
 A second workflow, `nightly`, runs once a night and on request and is no part of a push: it
 builds a release binary and calls `tools/audit/nightly.sh`, the checks on real programs as one
-command. 51 fixed jobs go through 47 rewritten system programs, 250 programs of `/usr/bin` are
+command. (The schedule and the request run the workflow as it is on the default branch; a
+branch goes through its job with a run of the CI workflow that is started by hand with
+`-f nightly=true`.) 51 fixed jobs go through 47 rewritten system programs, 250 programs of `/usr/bin` are
 rewritten and started, every function of `ls` and of `sort` gets a hook that does nothing (in
 the three kinds of hook, with and without coverage), and Node, Ruby, LuaJIT, bun and SBCL each
 run a fixed script with their library or themselves rewritten, as far as they are installed.
