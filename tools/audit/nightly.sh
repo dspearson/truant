@@ -35,9 +35,13 @@ say() { printf '%-5s %-10s %s\n' "$1" "$2" "$3"; [ "$1" = FAIL ] && failed=1; re
 # One run of a program: everything it prints, and how it ended.
 run() { timeout "$limit" "$@" 2>&1; echo "[exit $?]"; }
 
-# same NAME DIR: the two runs that a check left in DIR are compared.
+# same NAME DIR: the two runs that a check left in DIR are compared. A program that does
+# not get through its script as it is installed fails alike after the rewrite; that
+# shows nothing, and is no pass.
 same() {
-    if cmp -s "$2/original.txt" "$2/rewritten.txt"; then
+    if [ "$(tail -n 1 "$2/original.txt")" != "[exit 0]" ]; then
+        say FAIL "$1" "the original does not get through its script ($(tail -n 2 "$2/original.txt" | tr '\n' ' ' | cut -c1-90)), so nothing is compared: see $2/original.txt"
+    elif cmp -s "$2/original.txt" "$2/rewritten.txt"; then
         say PASS "$1" "the same output ($(tail -n 2 "$2/rewritten.txt" | tr '\n' ' ' | cut -c1-90))"
     else
         say FAIL "$1" "the rewritten one does something else: diff $2/original.txt $2/rewritten.txt"
