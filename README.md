@@ -1176,16 +1176,29 @@ What is known not to work, or has not been run where it would have to run:
   no arguments is safe to use.
 - **Start-up code on macOS.** The code that is added to a Mach-O file to run before the program
   (it attaches the coverage map, and it is where the forkserver and the persistent-mode loop live)
-  has defects that were found by review and are not fixed, on arm64 in particular. Treat coverage,
-  the forkserver and `--persistent-addr` on macOS as experimental until they have been run there.
+  has defects that were found by review and are not fixed, on arm64 in particular. What has been
+  run on macOS is in the next entry: programs with coverage that no fuzzer drives. The forkserver
+  and `--persistent-addr` have not been run there with a fuzzer: treat them as experimental.
   The greeting that tells AFL++ the size of the coverage map (see
   [Coverage instrumentation](#coverage-instrumentation)) was added for ELF only; the Mach-O
   start-up code is as it was.
   Hooks without coverage (`--no-coverage`) add no start-up code; that combination on a file with
   chained fixups is tested for one kind of hook only.
-- **Mach-O has not been run on the real thing.** The Mach-O output is checked by decoding it
-  and against synthetic files. Nothing was run on macOS while this was written: the CI job on
-  `macos-latest` is the first real run.
+- **Mach-O is run in the CI only.** Elsewhere the Mach-O output is checked by decoding it and
+  against synthetic files; nothing was run on a Mac while this was written. The CI job on
+  `macos-latest` (Apple's processor) runs rewritten programs: ones made at random, with coverage
+  and with hooks, for arm64 and, through Rosetta, for x86-64; the x86-64 slices of nineteen
+  programs of the system; a Go program. The first rewritten files for x86-64 that were run there
+  (December 2026) did not start, any of them; that is fixed (see "Mach-O details": `LC_UUID`
+  stays, and the header keeps room for the command of the signature). Not run: a Mac with an
+  Intel processor, a slice for arm64e, a rewritten dylib that a program loads, and AFL++ on macOS.
+- **A hook on an AArch64 function that begins with a conditional branch.** The instruction that a
+  hook displaces is moved into the hook's code. A `tbz` or `tbnz` reaches 32 KiB and a `cbz`,
+  `cbnz` or `b.cond` 1 MiB: where the hook's code lies farther than that from the target of the
+  branch, the hook is refused ("TBZ/TBNZ relocation out of range"), and `--dry-run` says so
+  beforehand. Compilers begin a function this way when its first statement tests an argument: of
+  the builds for AArch64 that the CI makes at random, about four in ten have such a function. The
+  coverage patches have no such limit.
 - **AArch64 Linux has been run on one machine** (Debian sid, a processor that enforces BTI and has
   pointer authentication, 4 KiB pages). The whole test suite passed there when the AArch64 work
   was done; the tests added since were run there one file at a time, leaving out those that
@@ -1318,7 +1331,7 @@ What is known not to work, or has not been run where it would have to run:
 ### Mach-O details
 
 - When the header has no room for the new segment's load command, informational load commands are removed to make room (`LC_SOURCE_VERSION`, `LC_DATA_IN_CODE`, `LC_FUNCTION_STARTS`, in that order, and only as many as needed). Commands the loader needs, such as `LC_BUILD_VERSION` and `LC_LOAD_DYLINKER`, are never removed, and neither is `LC_UUID`: the dyld of macOS 15 and later does not start a program that was built for it and has none. If there is still no room the rewrite fails with an error
-- A rewrite for arm64 adds two segments (code and data apart), and so two load commands of 72 bytes; one for x86-64 adds one. The slices for Apple's own processors (arm64e) of the programs that come with macOS 26 have less room than that: 104 to 128 bytes once everything that can be spared is removed, in 19 of the 20 that the CI tries (`ssh` is the one with room). Such a file is refused ("insufficient load command space"); its x86-64 slice, taken out with `lipo -thin x86_64`, can be rewritten. A program you build yourself gets the room with `-Wl,-headerpad_max_install_names`. Seen on the GitHub runner image `macos-26-arm64` in December 2026; in March 2026, on the image of that time, all twenty were rewritten whole
+- A rewrite for arm64 adds two segments (code and data apart), and so two load commands of 72 bytes; one for x86-64 adds one, and so does one for arm64 that adds neither coverage nor a hook with data of its own. Sixteen bytes more have to stay free behind them: `codesign` puts the command of the signature there, and where it found no room it was seen to write that command over the first bytes of the code. A file without that much room is refused ("insufficient load command space"). That is every program for arm64 that is linked without asking for room: the builds that the CI makes so have 64 to 112 bytes once everything that can be spared is removed, and 160 are needed. A program you build yourself gets the room with `-Wl,-headerpad_max_install_names` (CMake passes it for every program and library it links). The slices for Apple's own processors (arm64e) of the twenty programs of macOS 26 that the CI tries have 80 to 128 bytes, so none of them can be rewritten; their x86-64 slices, taken out with `lipo -thin x86_64`, all can, and the nineteen that the CI runs do what the originals do. Seen on the GitHub runner image `macos-26-arm64` in December 2026 (in March 2026, on the image of that time, and when `LC_UUID` was still removed and no room was kept for the signature, all twenty were rewritten whole)
 - ARM64 displaced instructions are properly relocated (ADRP, ADR, LDR literal, B, BL, B.cond, CBZ/CBNZ, TBZ/TBNZ)
 - Universal (fat) binaries: each slice is instrumented independently and re-packaged
 - The output is ad-hoc signed (`codesign -f -s -`) before it is put in place when `codesign` is available; a file that cannot be signed is an error and nothing is written. When rewriting on another system, sign the output on a Mac before use: Apple Silicon does not run unsigned code
@@ -1519,14 +1532,16 @@ Tests run on 5 CI platform/architecture combinations (plus local macOS Intel ver
 | Linux | x86_64 | `ubuntu-latest` |
 | Linux | AArch64 | `ubuntu-24.04-arm` |
 | macOS | ARM64 (M-series) | `macos-latest` |
+| macOS | x86_64, through Rosetta (the rewritten programs only) | `macos-latest` |
 | macOS | x86_64 (Intel) | tested locally |
 | Windows | x86_64 | `windows-latest` |
 
 Hook E2E and corpus tests are arch-portable (x86_64 + AArch64 shellcode).
 macOS CI also rewrites a corpus of 20 system binaries (/usr/bin/true through /usr/bin/top): the
-x86-64 slice of each, and each whole file. On the macOS 26 image only one of the twenty whole
-files can be rewritten (see "Mach-O details"); the others are refused for lack of room in a
-header, which the step counts and does not take for a failure.
+x86-64 slice of each, which is then run as the slice itself is and compared with it (nineteen of
+them: `top` is not run), and each whole file. On the macOS 26 image none of the twenty whole
+files can be rewritten (see "Mach-O details"): they are refused for lack of room in a header,
+which the step counts and does not take for a failure.
 
 The workflow runs on a push to `main`, on a pull request to `main`, and by hand on any
 branch (`gh workflow run ci.yml --ref BRANCH`). A branch that is neither of the first two is
