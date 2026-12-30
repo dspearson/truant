@@ -493,12 +493,40 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set +e  # individual binary failures are counted, not fatal
-          # The x86-64 slice of each program has to be rewritten. The whole file is tried
-          # as well, with its slice for Apple's own processors: a rewrite for arm64 adds
-          # two segments, and since macOS 26 the header of most of these programs has no
-          # room for two more load commands, whatever is removed from it. That is refused
-          # with a message that says so, and is counted. Any other failure is one.
-          SLICES=0; WHOLE=0; NOROOM=0; FAIL=0; TOTAL=0
+          # The x86-64 slice of each program is rewritten, and run like the original
+          # slice where Rosetta runs it: same output, same status. The whole file is
+          # tried as well, with its slice for Apple's own processors: a rewrite for arm64
+          # adds two segments, and since macOS 26 the header of most of these programs
+          # has no room for two more load commands, whatever is removed from it. That is
+          # refused with a message that says so, and is counted, for a slice and for a
+          # whole file alike. Any other failure is one.
+          #
+          # How a program is run (`$P` is the program). `top` is not run: it reads other
+          # processes, which a copy without Apple's signature may not do.
+          invocation() {
+            case "$1" in
+              true | false | whoami | id) echo '"$P"' ;;
+              yes) echo '"$P" | head -n 3' ;;
+              env) echo '"$P" -i A=1 B=2' ;;
+              uname) echo '"$P" -a' ;;
+              wc) echo '"$P" /etc/passwd' ;;
+              find) echo '"$P" /etc/ -maxdepth 1 -name "p*"' ;;
+              grep) echo '"$P" -c root /etc/passwd' ;;
+              sed) echo '"$P" -n 1,5p /etc/passwd' ;;
+              sort) echo '"$P" -r /etc/shells' ;;
+              diff) echo '"$P" /etc/passwd /etc/shells' ;;
+              tar) echo '"$P" -cf - /etc/shells 2> /dev/null | "$P" -tf -' ;;
+              gzip) echo '"$P" -c /etc/passwd | "$P" -dc | cksum' ;;
+              curl | less) echo '"$P" --version' ;;
+              ssh) echo '"$P" -V' ;;
+              sqlite3) echo '"$P" :memory: "select 6 * 7, upper(char(97, 98));"' ;;
+            esac
+          }
+          ROSETTA=no; arch -x86_64 /usr/bin/true 2> /dev/null && ROSETTA=yes
+          # (The slice and its rewrite have the name of the program, each in a directory
+          # of its own: a program may print the name it was started by.)
+          mkdir -p /tmp/corpus/slice /tmp/corpus/rewritten
+          SLICES=0; RAN=0; WHOLE=0; NOROOM=0; FAIL=0; TOTAL=0
           for bin in /usr/bin/true /usr/bin/false /usr/bin/yes /usr/bin/env \
                      /usr/bin/uname /usr/bin/whoami /usr/bin/id /usr/bin/wc \
                      /usr/bin/find /usr/bin/grep /usr/bin/sed /usr/bin/sort \
@@ -508,9 +536,24 @@ jobs:
             ((TOTAL++)) || true
             name=$(basename "$bin")
             log="/tmp/corpus_${name}.log"
-            if lipo "$bin" -thin x86_64 -output "/tmp/thin_${name}" 2>/dev/null; then
-              if ./target/debug/truant "/tmp/thin_${name}" -o "/tmp/corpus_thin_${name}" >"$log" 2>&1; then
+            if lipo "$bin" -thin x86_64 -output "/tmp/corpus/slice/$name" 2>/dev/null; then
+              if ./target/debug/truant "/tmp/corpus/slice/$name" -o "/tmp/corpus/rewritten/$name" >"$log" 2>&1; then
                 ((SLICES++)) || true
+                how=$(invocation "$name")
+                if [ -n "$how" ] && [ "$ROSETTA" = yes ]; then
+                  want=$(P="/tmp/corpus/slice/$name" sh -c "$how" 2>&1; echo "status $?")
+                  got=$(P="/tmp/corpus/rewritten/$name" sh -c "$how" 2>&1; echo "status $?")
+                  if [ "$want" = "$got" ]; then
+                    ((RAN++)) || true
+                  else
+                    ((FAIL++)) || true
+                    echo "  FAIL: the rewritten x86-64 slice of $name does not do what the slice does:"
+                    echo "$got" | tail -n 6
+                  fi
+                fi
+              elif grep -q 'insufficient load command space' "$log"; then
+                ((NOROOM++)) || true
+                echo "  no room in the header of the x86-64 slice of $name: $(grep -o '[0-9]* bytes available in the header, [0-9]* needed' "$log" | head -n 1)"
               else
                 ((FAIL++)) || true
                 echo "  FAIL: the x86-64 slice of $name"; tail -n 6 "$log"
@@ -529,9 +572,11 @@ jobs:
             fi
           done
           set -e
-          echo "Corpus of $TOTAL programs: $SLICES x86-64 slices rewritten; $WHOLE whole files rewritten, $NOROOM refused for lack of room in a header; $FAIL failed"
+          echo "Corpus of $TOTAL programs: $SLICES x86-64 slices rewritten, $RAN of them run like the slice they were made from; $WHOLE whole files rewritten; $NOROOM times refused for lack of room in a header; $FAIL failed"
           test "$FAIL" -eq 0
           test "$((SLICES + WHOLE))" -gt 0
+          # Where a program for x86-64 runs at all, rewritten ones have to be among them.
+          if [ "$ROSETTA" = yes ]; then test "$RAN" -gt 0; fi
 
   # ── Windows: live PE verification ────────────────────────────
   windows-tests:
