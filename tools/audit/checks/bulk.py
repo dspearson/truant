@@ -1,12 +1,25 @@
 #!/usr/bin/env python3
 """Rewrite many system binaries with coverage and compare `--version`/`--help` behaviour.
-Usage: bulk.py <truant> [limit]"""
+Usage: bulk.py <truant> [limit]
+Environment: BULK_OUT (where the rewritten programs go; default ./bulk-out), BULK_BIN (the
+directory whose programs are taken; default /usr/bin).
+
+One line for every program that is not as it should be (REWRITE-FAIL, MISMATCH), and a
+line of counts at the end. A program that does not print the same every time is counted
+as UNSTABLE and has no line: `groff --version` starts two programs that print at once, and
+their lines come in either order. Where a rewritten program prints something else than
+the original did, both are run nine times more, and what each prints most of the time is
+what is compared."""
 import glob, os, subprocess, sys, struct
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 T = os.path.abspath(sys.argv[1])
 LIMIT = int(sys.argv[2]) if len(sys.argv) > 2 else 200
 OUT = os.environ.get("BULK_OUT", os.path.join(os.getcwd(), "bulk-out"))
+BIN = os.environ.get("BULK_BIN", "/usr/bin")
+# How often the two are run again when they differ.
+AGAIN = 9
 os.makedirs(OUT, exist_ok=True)
 
 def is_x64_elf(p):
@@ -24,7 +37,7 @@ def run(path, args):
     except subprocess.TimeoutExpired:
         return "timeout", b"", b""
 
-cands = [p for p in sorted(glob.glob("/usr/bin/*")) if os.path.isfile(p) and not os.path.islink(p) and os.access(p, os.X_OK) and is_x64_elf(p)]
+cands = [p for p in sorted(glob.glob(os.path.join(BIN, "*"))) if os.path.isfile(p) and not os.path.islink(p) and os.access(p, os.X_OK) and is_x64_elf(p)]
 seen_sizes, picked = set(), []
 for p in cands:
     sz = os.path.getsize(p)
@@ -50,15 +63,21 @@ def job(p):
     got = run(out, args)
     # argv[0] appears in some usage messages; compare after normalising it
     norm = lambda b, n: b.replace(out.encode(), p.encode()).replace(n.encode(), b"X")
-    if got[0] != want[0] or norm(got[1], name) != norm(want[1], name):
-        return (name, "MISMATCH", f"rc {want[0]} -> {got[0]}")
-    return (name, "OK", "")
+    said = lambda r: (r[0], norm(r[1], name))
+    if said(got) == said(want):
+        return (name, "OK", "")
+    # Not the same: a difference that the rewrite made, or a program that does not print
+    # the same every time. What each of the two does most of the time tells.
+    usual = Counter(said(run(p, args)) for _ in range(AGAIN)).most_common(1)[0][0]
+    rewritten = Counter(said(run(out, args)) for _ in range(AGAIN)).most_common(1)[0][0]
+    if usual != rewritten:
+        return (name, "MISMATCH", f"rc {usual[0]} -> {rewritten[0]}")
+    return (name, "UNSTABLE", "")
 
 with ThreadPoolExecutor(max_workers=6) as ex:
     results = list(ex.map(job, picked))
-from collections import Counter
 c = Counter(r[1] for r in results)
 for name, kind, info in results:
-    if kind not in ("OK", "SKIP"):
+    if kind not in ("OK", "SKIP", "UNSTABLE"):
         print(f"{kind:13s} {name}: {info}")
 print(f"{len(results)} binaries: {dict(c)}")

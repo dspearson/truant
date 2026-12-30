@@ -11,7 +11,8 @@
 # report, and one that runs away is killed alone. Settings, all in the environment:
 #   NIGHTLY_BULK     how many programs of /usr/bin the bulk check rewrites and starts with
 #                    --version and --help (default 250; 0 leaves the check out, which is
-#                    right wherever starting any program of /usr/bin is not harmless)
+#                    right wherever starting any program of /usr/bin is not harmless).
+#                    BULK_BIN names another directory than /usr/bin.
 #   NIGHTLY_TIMEOUT  seconds one run of a runtime may take (default 300)
 #   NIGHTLY_SEEDS    "FIRST COUNT": the programs that the differential check makes at
 #                    random (default: 50 from a number of the day on, others every night)
@@ -82,8 +83,11 @@ fi
 if wanted bulk && [ "${NIGHTLY_BULK:-250}" != 0 ]; then
     BULK_OUT="$W/bulk" python3 -I "$here/checks/bulk.py" "$T" "${NIGHTLY_BULK:-250}" > "$W/bulk.txt" 2>&1
     last=$(tail -n 1 "$W/bulk.txt")
-    # Every program is counted as OK or SKIP when nothing is wrong.
-    if grep -qvE "^[0-9]+ binaries: " "$W/bulk.txt"; then
+    # A program that is as it should be is counted and has no line: OK, SKIP, and UNSTABLE
+    # for one that does not print the same every time.
+    if [ "${last%%:*}" = "0 binaries" ]; then
+        say SKIP bulk "no program for x86-64 in ${BULK_BIN:-/usr/bin}"
+    elif grep -qvE "^[0-9]+ binaries: " "$W/bulk.txt"; then
         say FAIL bulk "$last: see $W/bulk.txt"
     else
         say PASS bulk "$last"
