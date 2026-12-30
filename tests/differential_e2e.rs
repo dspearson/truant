@@ -290,6 +290,82 @@ fn the_check_notices_a_program_that_was_changed_and_a_rewrite_that_fails() {
     assert_eq!(counted(&lines, "REWRITE-FAIL"), 0, "{said}");
 }
 
+/// A rewriter that does not end in its time is a finding of the build it was given, and
+/// the check goes on to the next build: it used to end there, with an error of its own,
+/// and the programs behind that one were not looked at.
+#[test]
+fn a_rewriter_that_does_not_end_is_a_finding_and_the_check_goes_on() {
+    if !require_tools(&TOOLS) {
+        return;
+    }
+    let dir = test_dir();
+    let never_ends = stand_in(dir.path(), "never-ends", "exec sleep 30");
+    let kept = dir.path().join("kept");
+    let limit = [("DIFF_TIMEOUT", "1".to_string())];
+    let (status, lines) = differential_with(&never_ends, 1, 2, &kept, &limit);
+    let said = lines.join("\n");
+    if counted(&lines, "REWRITE-FAIL") == 0 && counted(&lines, "SKIP") > 0 && status == Some(0) {
+        eprintln!("SKIP: none of the builds of the sample links here:\n{said}");
+        return;
+    }
+    assert_eq!(status, Some(1), "{said}");
+    // Both programs were gone through: a line for a build of each.
+    for seed in [1, 2] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("REWRITE-FAIL {seed}-"))
+                    && line.ends_with(": the rewriter did not end in 1 s")),
+            "{said}"
+        );
+    }
+    assert_eq!(counted(&lines, "OK"), 0, "{said}");
+    let all = std::fs::read_to_string(a_case(&kept).join("rewrite.txt")).unwrap();
+    assert!(
+        all.contains("\nstatus timeout\nthe rewriter did not end in 1 s"),
+        "{all}"
+    );
+}
+
+/// A rewriter that ends with status 0 and has written no file has not rewritten the
+/// program: that is a finding as well, and no error of the check when it goes to run the
+/// file. A file that an earlier run of the check left in its place is not taken for it.
+#[test]
+fn a_rewriter_that_writes_no_file_is_a_finding() {
+    if !require_tools(&TOOLS) {
+        return;
+    }
+    let dir = test_dir();
+    let kept = dir.path().join("kept");
+    // What an earlier run left: a rewrite of every build that the check will make.
+    let copies = stand_in(dir.path(), "copies", "cp \"$1\" \"$3\"");
+    let breaks = stand_in(
+        dir.path(),
+        "breaks",
+        "printf '#!/bin/sh\\necho something else\\n' > \"$3\"; chmod +x \"$3\"",
+    );
+    let (_, before) = differential(&breaks, 1, 1, &kept);
+    assert!(counted(&before, "MISMATCH") > 0 || counted(&before, "SKIP") > 0);
+    let says_yes = stand_in(dir.path(), "says-yes", "exit 0");
+    let (status, lines) = differential(&says_yes, 1, 1, &kept);
+    let said = lines.join("\n");
+    if counted(&lines, "REWRITE-FAIL") == 0 && counted(&lines, "SKIP") > 0 && status == Some(0) {
+        eprintln!("SKIP: none of the builds of the sample links here:\n{said}");
+        return;
+    }
+    assert_eq!(status, Some(1), "{said}");
+    assert!(
+        lines.iter().any(|line| line.starts_with("REWRITE-FAIL 1-")
+            && line.ends_with(": the rewriter ended with status 0 and wrote no file")),
+        "{said}"
+    );
+    assert_eq!(counted(&lines, "MISMATCH"), 0, "{said}");
+    assert_eq!(counted(&lines, "OK"), 0, "{said}");
+    // (A rewrite that changes nothing is none of this.)
+    let (status, lines) = differential(&copies, 1, 1, &dir.path().join("copied"));
+    assert_eq!(status, Some(0), "{}", lines.join("\n"));
+}
+
 /// What tells the check to make programs for Windows.
 #[cfg(target_os = "linux")]
 fn windows() -> Vec<(&'static str, String)> {

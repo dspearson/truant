@@ -30,8 +30,9 @@ Run it in a scope that caps memory and stops crash records (`tools/audit/capped.
 
 One line for every build that is not as it should be, and one line of counts at the end:
   MISMATCH      the rewritten program does something else than the original
-  REWRITE-FAIL  the program was not rewritten, or the rewriter went down in the dry run
-                of a hook (a hook that is only refused is left out)
+  REWRITE-FAIL  the program was not rewritten (the rewriter failed, did not end in
+                $DIFF_TIMEOUT seconds, 300 unless set, or wrote no file), or the rewriter
+                went down in the dry run of a hook (a hook that is only refused is left out)
   GENERATOR     the original itself does not end as a program of this kind should
   SKIP          this compiler does not build the program this way here
   NO-ROOM       counted only: the header of this Mach-O file has no room for the load
@@ -47,6 +48,8 @@ COUNT = int(sys.argv[3]) if len(sys.argv) > 3 else 20
 BUILDS = int(sys.argv[4]) if len(sys.argv) > 4 else 4
 OUT = os.environ.get("DIFF_OUT", os.path.join(os.getcwd(), "differential-out"))
 os.makedirs(OUT, exist_ok=True)
+# The seconds that one rewrite may take.
+LIMIT = float(os.environ.get("DIFF_TIMEOUT", "300"))
 SYSTEM = platform.system()
 ENV = {"LC_ALL": "C", "PATH": os.environ["PATH"]}
 # (On macOS the compiler is found through these two when they are set.)
@@ -394,10 +397,22 @@ def run(path):
 
 def rewrite(arguments):
     """Runs the rewriter: its exit status, and what it said. (A panic says where it came
-    from when the environment asks for that.)"""
-    r = subprocess.run([T, *arguments], capture_output=True, timeout=300,
-                       env=dict(os.environ, RUST_BACKTRACE="1"))
-    return r.returncode, r.stderr.decode("latin1").replace("\x1b", "")
+    from when the environment asks for that.) A rewriter that does not end in its time
+    has the status "timeout", and one that ends with status 0 and has written no file the
+    status "nothing": neither is a rewrite."""
+    writes = "--dry-run" not in arguments
+    if writes and os.path.exists(arguments[2]):
+        # (What an earlier run of the check left there is no file of this rewrite.)
+        os.remove(arguments[2])
+    try:
+        r = subprocess.run([T, *arguments], capture_output=True, timeout=LIMIT,
+                           env=dict(os.environ, RUST_BACKTRACE="1"))
+    except subprocess.TimeoutExpired:
+        return "timeout", f"the rewriter did not end in {LIMIT:g} s"
+    said = r.stderr.decode("latin1").replace("\x1b", "")
+    if r.returncode == 0 and writes and not os.path.exists(arguments[2]):
+        return "nothing", said + "\nthe rewriter ended with status 0 and wrote no file"
+    return r.returncode, said
 
 
 def reason(said):
