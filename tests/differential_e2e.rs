@@ -366,3 +366,36 @@ fn a_program_that_wine_did_not_start_is_run_again() {
         assert_eq!(counted(&lines, verdict), 0, "{said}");
     }
 }
+
+/// A compiler that is named by its path is run with the directory it lies in at the front
+/// of the `PATH`. The 32-bit compiler of MSYS2 on a Windows runner needs that: it starts
+/// programs that need the libraries beside it, the directory is not on the `PATH` there,
+/// and the directory of the 64-bit compiler, which is, has libraries of the same names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_compiler_that_is_named_by_its_path_finds_what_lies_beside_it() {
+    if !require_tools(&["python3"]) || !require_wine_pe(false) {
+        return;
+    }
+    let dir = test_dir();
+    let tools = dir.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    // `front-gcc` starts `the-compiler`, which lies beside it and nowhere on the `PATH`.
+    stand_in(&tools, "the-compiler", "exec x86_64-w64-mingw32-gcc \"$@\"");
+    let front = stand_in(&tools, "front-gcc", "exec the-compiler \"$@\"");
+    let mut env = windows();
+    env.push(("DIFF_CC", front.display().to_string()));
+    let truant = Path::new(env!("CARGO_BIN_EXE_truant"));
+    let (status, lines) = differential_with(truant, 1, 1, &dir.path().join("kept"), &env);
+    let said = lines.join("\n");
+    assert_eq!(
+        lines[0],
+        format!("NOTE programs for Windows, built with: {}", front.display()),
+        "{said}"
+    );
+    assert_eq!(status, Some(0), "{said}");
+    assert!(counted(&lines, "OK") > 0, "{said}");
+    for verdict in ["MISMATCH", "REWRITE-FAIL", "GENERATOR", "SKIP"] {
+        assert_eq!(counted(&lines, verdict), 0, "{said}");
+    }
+}

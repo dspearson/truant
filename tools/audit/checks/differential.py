@@ -17,7 +17,7 @@ when one of the two does not. With DIFF_PE=1 in the environment, and always on W
 they are PE files built with the MinGW compilers, for x86-64 and for 32-bit x86, and
 where the system is not Windows they are run under Wine (`wine64`); a line NOTE names the
 compilers. DIFF_CC names other compilers than the usual ones, separated as the entries
-of PATH are.
+of PATH are; one that is named by its path is run with its directory in front of the PATH.
 A program that Wine did not start ("wine client error") is run again.
 
 Usage: differential.py <truant> [first seed] [number of seeds] [builds per seed]
@@ -215,6 +215,15 @@ def have(tool):
     return shutil.which(tool) is not None
 
 
+def compile_with(compiler, arguments):
+    """Runs a compiler. One that is named by its path finds what lies beside it before
+    anything else: a compiler of MSYS2 starts programs that need the libraries beside it,
+    and two compilers for two processors have libraries of the same names."""
+    where = os.path.dirname(compiler)
+    env = dict(ENV, PATH=where + os.pathsep + ENV["PATH"]) if where else ENV
+    return subprocess.run([compiler, *arguments], capture_output=True, text=True, errors="replace", env=env)
+
+
 def runs_here(arch):
     """Whether a program that clang builds for `arch` on this Mac also runs on it."""
     probe = os.path.join(OUT, f"probe-{arch}")
@@ -282,7 +291,7 @@ def pe_compilers():
     for name in asked or usual:
         if not have(name):
             continue
-        makes = subprocess.run([name, "-dumpmachine"], capture_output=True, text=True, env=ENV).stdout.strip()
+        makes = compile_with(name, ["-dumpmachine"]).stdout.strip()
         if "mingw" in makes or "windows" in makes:
             found.append((name, "x86" if re.match(r"i\d86", makes) else "x86_64"))
     return found
@@ -353,8 +362,7 @@ def builds_of(rng, threads):
 
 def build(compiler, flags, source, exe):
     """Builds `source` into `exe`; whether that worked."""
-    line = [compiler, "-w", *[f for f in flags if f != "STRIP"], "-o", exe, source]
-    if subprocess.run(line, capture_output=True, env=ENV).returncode != 0:
+    if compile_with(compiler, ["-w", *[f for f in flags if f != "STRIP"], "-o", exe, source]).returncode != 0:
         return False
     if "STRIP" in flags:
         # (Taking the symbols out changes the file: its signature is made again, since a

@@ -647,20 +647,25 @@ jobs:
           test "$ORIG" = "$REWRITTEN"
           echo "PASS: coverage-rewritten PE produces same output (fib(10)=$ORIG)"
 
+      # MSYS2 comes with the runner image, with neither its programs on the PATH nor a
+      # 32-bit toolchain. Its `pacman` is run in a shell of its own, and the step fails
+      # when there is no compiler afterwards. (The line that stood here before called a
+      # `pacman` that the shell of the step does not know, and threw the error away: every
+      # PE32 step below said "SKIP" and passed, and no PE32 file ran on this runner.)
       - name: Install MinGW 32-bit toolchain
         if: ${{ !cancelled() }}
-        shell: bash
+        shell: pwsh
         run: |
-          pacman -S --noconfirm mingw-w64-i686-gcc 2>/dev/null || true
-          # Verify installation
-          /c/msys64/mingw32/bin/gcc --version && echo "mingw32 gcc available" || echo "mingw32 gcc not available"
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-i686-gcc"
+          C:\msys64\mingw32\bin\gcc.exe --version
 
       - name: "PE32: rewrite and execute"
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          # (The programs that the compiler starts need the libraries beside it.)
+          export PATH="/c/msys64/mingw32/bin:$PATH"
           GCC32=/c/msys64/mingw32/bin/gcc
-          if [ ! -f "$GCC32" ]; then echo "SKIP: mingw32 not available"; exit 0; fi
           cat > /tmp/pe32_test.c << 'EOF'
           #include <stdio.h>
           int main() { printf("pe32 ok\n"); return 0; }
@@ -675,8 +680,9 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          # (The programs that the compiler starts need the libraries beside it.)
+          export PATH="/c/msys64/mingw32/bin:$PATH"
           GCC32=/c/msys64/mingw32/bin/gcc
-          if [ ! -f "$GCC32" ]; then echo "SKIP: mingw32 not available"; exit 0; fi
           cat > /tmp/pe32_fib.c << 'EOF'
           #include <stdio.h>
           int fib(int n) { return n <= 1 ? n : fib(n-1) + fib(n-2); }
@@ -700,10 +706,16 @@ jobs:
         env:
           SEEDS: ${{ inputs.seeds }}
         run: |
-          GCC32=C:/msys64/mingw32/bin/gcc.exe
-          if [ -f "$GCC32" ]; then export DIFF_CC="gcc;$GCC32"; fi
-          DIFF_OUT="$RUNNER_TEMP/differential" python -I tools/audit/checks/differential.py \
-            target/debug/truant.exe ${SEEDS:-101 15} 4
+          # Each compiler is named by its path: the check then runs it with its own
+          # directory in front of the PATH, where the programs that it starts find their
+          # libraries (the directories of the two have libraries of the same names).
+          GCC64="$(cygpath -w "$(command -v gcc)")"
+          GCC32="$(cygpath -w /c/msys64/mingw32/bin/gcc.exe)"
+          DIFF_CC="$GCC64;$GCC32" DIFF_OUT="$RUNNER_TEMP/differential" \
+            python -I tools/audit/checks/differential.py \
+            target/debug/truant.exe ${SEEDS:-101 15} 4 | tee "$RUNNER_TEMP/differential.txt"
+          # Both were used: the first line of the check names them.
+          head -n 1 "$RUNNER_TEMP/differential.txt" | grep -F "built with: $GCC64, $GCC32"
 
       - name: Keep the programs that differ
         if: ${{ failure() }}
@@ -717,8 +729,9 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          # (The programs that the compiler starts need the libraries beside it.)
+          export PATH="/c/msys64/mingw32/bin:$PATH"
           GCC32=/c/msys64/mingw32/bin/gcc
-          if [ ! -f "$GCC32" ]; then echo "SKIP: mingw32 not available"; exit 0; fi
           cat > /tmp/pe32_heap.c << 'EOF'
           #include <stdlib.h>
           #include <stdio.h>
