@@ -287,6 +287,13 @@ jobs:
           test "$OUTPUT" = "15"
           echo "rewritten .so loads and so_func(5) = $OUTPUT"
 
+      # The profile of a release build is one of its own in Cargo.toml, and no other step
+      # of this workflow builds with it. The decoder for x86 has to be built without
+      # overflow checks there as well as in a debug build (tests/decoder_across_4g.rs).
+      - name: "The decoder across a multiple of 4 GiB, in a release build"
+        if: ${{ !cancelled() }}
+        run: cargo test --release --test decoder_across_4g
+
       # ── Live ELF: programs made at random ────────────────────
       # tools/audit/checks/differential.py: every seed gives a C program, which is built
       # four ways, rewritten, and compared with the original (and once more with a hook
@@ -335,10 +342,11 @@ jobs:
             echo "::warning::programs for x86-64 do not run on this runner: no rewritten Mach-O file for x86-64 is run"
           fi
 
-      - name: Unit + feature parity + hook + corpus + differential tests
+      - name: Unit + feature parity + hook + corpus + differential + decoder tests
         run: >
           cargo test --no-fail-fast --lib --test feature_parity --test hook_e2e
-          --test corpus_e2e --test differential_e2e -- --test-threads=1
+          --test corpus_e2e --test differential_e2e --test decoder_across_4g
+          -- --test-threads=1
 
       - name: "Mach-O: info on system binary"
         if: ${{ !cancelled() }}

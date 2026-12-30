@@ -49,3 +49,16 @@ path = "src/main.rs"
 # fit wraps around, and what is made of it is wrong without a word.
 [profile.release]
 overflow-checks = true
+
+# But for iced-x86, the decoder for x86, which is written for arithmetic that wraps around:
+# it takes the length of an instruction from the low 32 bits of two addresses
+# (`self.data_ptr as u32 - data_ptr as u32`). With the checks that is a panic ("attempt to
+# subtract with overflow") whenever the code that is decoded lies across a multiple of
+# 4 GiB in memory, and where a buffer lies is chance: two of 100,000 rewrites of one
+# program with 64 KiB of code ended so. In a debug build too
+# (`tests/decoder_across_4g.rs`).
+[profile.release.package.iced-x86]
+overflow-checks = false
+
+[profile.dev.package.iced-x86]
+overflow-checks = false
