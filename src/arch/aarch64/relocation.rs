@@ -202,6 +202,54 @@ pub(crate) fn relocate_pc_relative(raw: u32, original_va: u64, new_va: u64) -> R
     }
 }
 
+/// Write an instruction that names a place within 1 MiB of itself for a place from which
+/// that is further away, where this can be done without another register: an `ADR`, and
+/// a load of a general register from a literal (`LDR` of 32 and of 64 bits, `LDRSW`). The
+/// address is made with `ADRP` and `ADD` in the register that the instruction writes
+/// anyway, and the load goes through it. Neither changes the flags.
+///
+/// `Ok(false)` for every other instruction, and for one that writes register 31 (which is
+/// the stack pointer in the `ADD`): nothing is emitted then.
+pub(crate) fn emit_far_pc_relative(
+    code: &mut Vec<u8>,
+    raw: u32,
+    original_va: u64,
+    new_va: u64,
+) -> Result<bool> {
+    let register = raw & 0x1F;
+    if register == 31 {
+        return Ok(false);
+    }
+    let start = code.len();
+    if raw & 0x9F00_0000 == 0x1000_0000 {
+        // ADR
+        let imm21 = ((raw >> 5) & 0x7_FFFF) << 2 | (raw >> 29) & 0x3;
+        let target = original_va.wrapping_add_signed(sign_extend(imm21, 21));
+        asm::emit_adr_checked(code, register, new_va, target)?;
+        return Ok(true);
+    }
+    // A load from a literal into a general register: bit 26 is clear (set, the register is
+    // a vector register, and there is none to make the address in).
+    if raw & 0x3F00_0000 == 0x1800_0000 {
+        // The load through the register, at offset zero: LDR Wt, LDR Xt, LDRSW Xt.
+        let through = match raw >> 30 {
+            0 => 0xB940_0000u32,
+            1 => 0xF940_0000,
+            2 => 0xB980_0000,
+            // (A prefetch: it names no register to make the address in.)
+            _ => return Ok(false),
+        };
+        let offset = sign_extend((raw >> 5) & 0x7_FFFF, 19) * 4;
+        let target = original_va.wrapping_add_signed(offset);
+        asm::emit_adr_checked(code, register, new_va, target)?;
+        // (`emit_adr_checked` has made the whole address, whichever form it took.)
+        debug_assert!(code.len() > start);
+        code.extend_from_slice(&(through | register << 5 | register).to_le_bytes());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// A call instruction among the displaced instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {

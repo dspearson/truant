@@ -906,6 +906,17 @@ Things to know:
   page address in a register on that path already. The case ran the padding where its load
   had been, and the program went to its end with another sum and another exit status,
   without a crash. An `adrp` is displaced alone now, computed again for the place it runs at.
+- A block of AArch64 code that begins with an `adr`, or with a load of a general register
+  from a literal, gets its patch in a program of any size. Each of the two names a place
+  within 1 MiB of itself, and the trampoline of a block lies behind the whole file: in a
+  program of more than a megabyte such a block had no trampoline and reported no coverage.
+  That was up to five blocks in sixteen of forty programs and libraries of Debian for AArch64
+  (every one an `adr`), and a dozen in a Go program (loads from a literal, in the assembly of
+  its runtime). In the trampoline the address is made with an `adrp` and an `add` in the
+  register that the instruction writes anyway, and a load goes through that register. What
+  stays out of reach has no register for the address (a load of a vector register from a
+  literal, a prefetch) or is a `b` whose target is further from the trampoline than a branch
+  goes: such blocks are skipped and counted, as before.
 - An instruction that only traps stays where it is, and what stands behind it is code only as
   far as something is known to lead there (x86 and x86-64, in ELF, PE and Mach-O files).
   `ud2`, `int3`, `hlt` and their like (`ud0`, `ud1`, `int1`, `into`, and a software interrupt
@@ -1501,7 +1512,7 @@ behind a pipe from being started.
 | `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads, every register as the function left it), symbol resolution, vector state, the C header |
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
-| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections, the words that only trap, a `switch` whose case begins behind an `adrp` (a patch is one instruction) |
+| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections, the words that only trap, a `switch` whose case begins behind an `adrp` (a patch is one instruction), an `adr` and a literal load out of their reach in a big program |
 | `trap_e2e` | A program that traps on purpose in five functions (`ud2`, `int3`, `hlt`), keeps a byte or two behind each trap that its handler reads, and goes on behind them: in one function the code decodes out of step from the byte on, in another the byte decodes as a `nop`. The same results and the same five bytes after the rewrite, linked three ways; a hook whose patch would carry such a trap off is refused, and one on the function that calls them works |
 | `data_in_function_e2e` | A function with a byte of data in it that the code jumps over: the patch that the sweep, out of step behind that byte, plans in the middle of an instruction is withdrawn, and the program computes what it computed |
 | `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so; the original is put at the output as a new file (a second name of the input keeps the input) with the permissions of an output |

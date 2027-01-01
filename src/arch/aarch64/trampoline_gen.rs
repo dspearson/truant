@@ -102,8 +102,8 @@ const AT_FDCWD_U32: u32 = 0xFFFF_FF9C;
 
 use super::asm::{self, Asm, Label};
 use super::relocation::{
-    decode_call, emit_call_as_jump, is_mul_accumulate_64, is_pc_relative, relocate_pc_relative,
-    sign_extend,
+    decode_call, emit_call_as_jump, emit_far_pc_relative, is_mul_accumulate_64, is_pc_relative,
+    relocate_pc_relative, sign_extend,
 };
 
 /// Extract the original branch target VA from a conditional branch instruction that can
@@ -362,10 +362,24 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
                                 raw,
                                 target_va
                             );
+                        } else if emit_far_pc_relative(&mut code, raw, block.va, displaced_insn_va)?
+                        {
+                            // An `adr`, or a load of a general register from a literal,
+                            // that does not reach from here: written out with an `adrp`.
+                            tracing::debug!(
+                                "AArch64: insn at 0x{:x} (0x{:08x}) names a place out of its \
+                                 reach from 0x{:x}: written with an adrp",
+                                block.va,
+                                raw,
+                                displaced_insn_va
+                            );
                         } else {
-                            // Non-branch PC-relative (ADRP/ADR/LDR literal) — can't use island
+                            // What is left: a `b` whose target is out of reach of a branch
+                            // from here, a load of a vector register from a literal, a
+                            // prefetch.
                             return Err(anyhow::anyhow!(
-                                "PC-relative relocation out of range at 0x{:x} (non-branch 0x{:08x}, no island possible)",
+                                "PC-relative relocation out of range at 0x{:x} (0x{:08x}, which \
+                                 cannot be written another way)",
                                 block.va,
                                 raw
                             ));
@@ -2448,48 +2462,87 @@ mod tests {
         verify_no_island_trampoline(&tramp, 0x20000, 0x1004);
     }
 
-    #[test]
-    fn test_adr_out_of_range_errors() {
-        // ADR x2, +0x80 at VA 0x1000 → target = 0x1080
-        // ADR range is ±1 MiB. Place trampoline >1 MiB away.
-        let rd = 2u32;
-        let imm21 = 0x80u32;
-        let immhi = (imm21 >> 2) & 0x7_FFFF;
-        let immlo = imm21 & 0x3;
-        let raw_adr = (immlo << 29) | (0b10000u32 << 24) | (immhi << 5) | rd;
-
-        let result = try_gen_trampoline(0x1000, raw_adr, 0x200000);
-        assert!(
-            result.is_err(),
-            "ADR out of range should error (no island for non-branches)"
+    /// The address that the `adrp` at `at` and the `add` behind it make.
+    fn address_made(adrp: u32, add: u32, at: u64, register: u32) -> u64 {
+        assert_eq!(
+            adrp & 0x9F00_001F,
+            0x9000_0000 | register,
+            "adrp: {adrp:#010x}"
         );
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("non-branch") || err_msg.contains("out of range"),
-            "error should mention non-branch or out of range: {}",
-            err_msg
+        assert_eq!(
+            add & 0xFFC0_03FF,
+            0x9100_0000 | register << 5 | register,
+            "add: {add:#010x}"
         );
+        let pages = ((((adrp >> 5) & 0x7_FFFF) << 2 | (adrp >> 29) & 3) as i64) << 43 >> 43;
+        (at & !0xFFF)
+            .wrapping_add_signed(pages << 12)
+            .wrapping_add(u64::from((add >> 10) & 0xFFF))
     }
 
+    /// An `adr` reaches 1 MiB. From a trampoline that is further from its place it is
+    /// written with an `adrp` and an `add`, and the register gets the same address.
     #[test]
-    fn test_ldr_literal_out_of_range_errors() {
-        // LDR x3, +0x40 at VA 0x1000 → target = 0x1040
-        // LDR literal range is ±1 MiB. Place trampoline >1 MiB away.
-        let rt = 3u32;
-        let imm19 = (0x40i32 / 4) as u32 & 0x7_FFFF;
-        let raw_ldr = 0x5800_0000u32 | (imm19 << 5) | rt;
+    fn an_adr_out_of_reach_is_written_with_an_adrp() {
+        // ADR x2, +0x80 at VA 0x1000 → target = 0x1080; the trampoline is 2 MiB away.
+        let rd = 2u32;
+        let imm21 = 0x80u32;
+        let raw_adr = ((imm21 & 3) << 29) | (0b10000u32 << 24) | ((imm21 >> 2) << 5) | rd;
 
-        let result = try_gen_trampoline(0x1000, raw_ldr, 0x200000);
-        assert!(
-            result.is_err(),
-            "LDR literal out of range should error (no island)"
-        );
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("non-branch") || err_msg.contains("out of range"),
-            "error should mention non-branch or out of range: {}",
-            err_msg
-        );
+        let tramp = try_gen_trampoline(0x1000, raw_adr, 0x200000).expect("an adr, far away");
+        let words = last_n_insns(&tramp.code, 3);
+        let at = 0x200000 + tramp.code.len() as u64 - 12;
+        assert_eq!(address_made(words[0], words[1], at, rd), 0x1080);
+        assert_eq!(decode_b_target(words[2], at + 8), 0x1004);
+
+        // Within its reach it stays one instruction.
+        let near = try_gen_trampoline(0x1000, raw_adr, 0x80000).expect("an adr, near");
+        assert_eq!(near.code.len() + 4, tramp.code.len());
+    }
+
+    /// A load of a general register from a literal reaches 1 MiB as well. Further away the
+    /// address of the literal is made in the register that is loaded, and the load goes
+    /// through it: 32 bits, 64 bits, and 32 bits with their sign.
+    #[test]
+    fn a_literal_load_out_of_reach_goes_through_the_register_it_loads() {
+        let rt = 3u32;
+        let imm19 = (0x40u32 / 4) & 0x7_FFFF;
+        for (what, opcode, through) in [
+            ("ldr w3", 0x1800_0000u32, 0xB940_0063u32),
+            ("ldr x3", 0x5800_0000, 0xF940_0063),
+            ("ldrsw x3", 0x9800_0000, 0xB980_0063),
+        ] {
+            // At VA 0x1000, the literal at 0x1040; the trampoline is 2 MiB away.
+            let raw = opcode | (imm19 << 5) | rt;
+            let tramp = try_gen_trampoline(0x1000, raw, 0x200000).expect(what);
+            let words = last_n_insns(&tramp.code, 4);
+            let at = 0x200000 + tramp.code.len() as u64 - 16;
+            assert_eq!(address_made(words[0], words[1], at, rt), 0x1040, "{what}");
+            assert_eq!(words[2], through, "{what}: the load through x3");
+            assert_eq!(decode_b_target(words[3], at + 12), 0x1004, "{what}");
+        }
+    }
+
+    /// What has no register to make the address in stays out of reach: a load of a vector
+    /// register, a prefetch, and an instruction that names register 31 (the zero register
+    /// there, the stack pointer in an `add`).
+    #[test]
+    fn what_has_no_register_for_the_address_is_still_refused_out_of_reach() {
+        let imm19 = (0x40u32 / 4) & 0x7_FFFF;
+        for (what, raw) in [
+            ("ldr s3, literal", 0x1C00_0000u32 | (imm19 << 5) | 3),
+            ("ldr d3, literal", 0x5C00_0000 | (imm19 << 5) | 3),
+            ("prfm literal", 0xD800_0000 | (imm19 << 5)),
+            ("ldr xzr, literal", 0x5800_0000 | (imm19 << 5) | 31),
+            ("adr xzr", (0b10000u32 << 24) | (0x20 << 5) | 31),
+        ] {
+            let said = try_gen_trampoline(0x1000, raw, 0x200000)
+                .expect_err(what)
+                .to_string();
+            assert!(said.contains("out of range"), "{what}: {said}");
+            // Within reach each of them is moved as it is.
+            try_gen_trampoline(0x1000, raw, 0x80000).expect(what);
+        }
     }
 
     // ── B/BL out of range: should error, NOT panic ──
