@@ -674,20 +674,51 @@ fn no_more_goes_for_one_command_than_one_command_needs() {
     assert!(parsed.has(lc::FUNCTION_STARTS) && parsed.has(lc::DATA_IN_CODE));
 }
 
-/// The rewrite of `input` is refused for lack of room in the header.
+/// The rewrite of `input` is refused for lack of room in the header: what it says.
 #[cfg(feature = "aarch64")]
-fn refused_for_lack_of_room(what: &str, input: &[u8]) {
+fn refused_for_lack_of_room(what: &str, input: &[u8]) -> String {
     match run(input) {
-        Err(msg) => assert!(msg.contains("load command space"), "{what}: {msg}"),
+        Err(msg) => {
+            assert!(msg.contains("load command space"), "{what}: {msg}");
+            msg
+        }
         Ok(out) => panic!("{what}: rewritten, {:?}", check_structure(&out)),
     }
+}
+
+/// What a refusal says of a file that has the room for one command: the room it has and
+/// the room two commands need, as every refusal for room says them, and `why` one command
+/// is not enough for this file.
+#[cfg(feature = "aarch64")]
+fn says_why_one_command_will_not_do(what: &str, said: &str, why: &str) {
+    let first = said.lines().next().unwrap_or_default();
+    assert!(
+        first.ends_with(&format!(
+            "insufficient load command space: 88 bytes available in the header, 160 needed \
+             for the new segment load commands and the one of the code signature. 88 bytes \
+             would do, with the page of data of the new code as the end of a segment of the \
+             file, but {why}."
+        )),
+        "{what}: {said}"
+    );
+    assert!(
+        said.contains("-headerpad_max_install_names"),
+        "{what}: {said}"
+    );
 }
 
 #[cfg(feature = "aarch64")]
 #[test]
 fn one_command_needs_its_room_and_a_segment_that_stays_writable() {
-    // Less room than one command and the signature need.
-    refused_for_lack_of_room("80 bytes", &arm64_with_data(ONE - 8).build().bytes);
+    // Less room than one command and the signature need: the numbers say it all.
+    let said = refused_for_lack_of_room("80 bytes", &arm64_with_data(ONE - 8).build().bytes);
+    assert!(
+        said.lines().next().is_some_and(|first| first.ends_with(
+            "insufficient load command space: 80 bytes available in the header, 160 needed \
+             for the new segment load commands and the one of the code signature."
+        )),
+        "{said}"
+    );
 
     let built = arm64_with_data(ONE).build();
     let data = built.lc_at(&Lc::Data).unwrap();
@@ -698,19 +729,46 @@ fn one_command_needs_its_room_and_a_segment_that_stays_writable() {
     // A segment that the loader makes read-only once it has put the addresses in.
     let mut constant = built.bytes.clone();
     constant[data + 68..data + 72].copy_from_slice(&0x10_u32.to_le_bytes());
-    refused_for_lack_of_room("a segment that becomes read-only", &constant);
+    let said = refused_for_lack_of_room("a segment that becomes read-only", &constant);
+    says_why_one_command_will_not_do(
+        "a segment that becomes read-only",
+        &said,
+        "the segment in front of __LINKEDIT (__DATA) is read-only once the loader has put the \
+         addresses in",
+    );
 
     // A segment that the program may not write to.
     let mut read_only = built.bytes.clone();
     read_only[data + 60..data + 64].copy_from_slice(&1_u32.to_le_bytes());
-    refused_for_lack_of_room("a read-only segment", &read_only);
+    let said = refused_for_lack_of_room("a read-only segment", &read_only);
+    says_why_one_command_will_not_do(
+        "a read-only segment",
+        &said,
+        "the segment in front of __LINKEDIT (__DATA) is not one the program may write to",
+    );
 
     // A segment that does not end where __LINKEDIT begins: the page of data would not
     // lie behind it.
     let mut apart = built.bytes.clone();
     let moved = rd_u64(&apart, linkedit + 24) + PAGE;
     apart[linkedit + 24..linkedit + 32].copy_from_slice(&moved.to_le_bytes());
-    refused_for_lack_of_room("a gap in front of __LINKEDIT", &apart);
+    let said = refused_for_lack_of_room("a gap in front of __LINKEDIT", &apart);
+    says_why_one_command_will_not_do(
+        "a gap in front of __LINKEDIT",
+        &said,
+        "no segment of the file ends where __LINKEDIT begins",
+    );
+
+    // A name that cannot be printed is not put on the terminal as it is.
+    let mut odd = constant.clone();
+    odd[data + 8..data + 24].copy_from_slice(b"__D\x1b[31mA\x07\0\0\0\0\0\0");
+    let said = refused_for_lack_of_room("a name with an escape sequence", &odd);
+    says_why_one_command_will_not_do(
+        "a name with an escape sequence",
+        &said,
+        "the segment in front of __LINKEDIT (__D?[31mA?) is read-only once the loader has put \
+         the addresses in",
+    );
 }
 
 #[test]
@@ -774,7 +832,15 @@ fn a_hook_that_is_on_from_the_start_needs_the_command_of_the_data() {
         rewrite(&config).map_err(|e| format!("{e:#}"))
     };
     let refused = hooked(ONE).expect_err("a page of data that is not all zeros");
-    assert!(refused.contains("load command space"), "{refused}");
+    assert!(
+        refused.lines().next().is_some_and(|first| first.ends_with(
+            "insufficient load command space: 88 bytes available in the header, 160 needed \
+             for the new segment load commands and the one of the code signature. 88 bytes \
+             would do for a rewrite whose page of data begins as zeros, and the one of this \
+             rewrite does not: a hook that is on from the start has its switch there."
+        )),
+        "{refused}"
+    );
     // With room for both commands the same hook goes in.
     let result = hooked(TWO).expect("room for two commands");
     assert_eq!(result.hooks_applied, 1);

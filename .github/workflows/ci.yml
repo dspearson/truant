@@ -567,7 +567,7 @@ jobs:
                 fi
               elif grep -q 'insufficient load command space' "$log"; then
                 ((NOROOM++)) || true
-                echo "  no room in the header of the x86-64 slice of $name: $(grep -o '[0-9]* bytes available in the header, [0-9]* needed' "$log" | head -n 1)"
+                echo "  no room in the header of the x86-64 slice of $name: $(grep -o '[0-9]* bytes available in the header, [0-9]* needed' "$log" | head -n 1)$(grep -o ', but [^.]*' "$log" | head -n 1)"
               else
                 ((FAIL++)) || true
                 echo "  FAIL: the x86-64 slice of $name"; tail -n 6 "$log"
@@ -579,7 +579,7 @@ jobs:
               ((WHOLE++)) || true
             elif grep -q 'insufficient load command space' "$log"; then
               ((NOROOM++)) || true
-              echo "  no room in a header of $name: $(grep -o '[0-9]* bytes available in the header, [0-9]* needed' "$log" | head -n 1)"
+              echo "  no room in a header of $name: $(grep -o '[0-9]* bytes available in the header, [0-9]* needed' "$log" | head -n 1)$(grep -o ', but [^.]*' "$log" | head -n 1)"
             else
               ((FAIL++)) || true
               echo "  FAIL: $name"; tail -n 6 "$log"

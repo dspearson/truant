@@ -134,6 +134,42 @@ fn data_host(data: &[u8], ctx: &MachOContext, ncmds: u32) -> Option<DataHost> {
         })
 }
 
+/// Why [`data_host`] has no segment for the page of data, for the message of a refusal:
+/// what is wrong with the segment that ends where `__LINKEDIT` begins, or that there is
+/// none.
+fn no_data_host(data: &[u8], ctx: &MachOContext, ncmds: u32) -> String {
+    let in_front = list_load_commands(data, ctx.header_size, ncmds, ctx.lc_end_offset as usize)
+        .into_iter()
+        .filter(|lc| lc.cmd == LC_SEGMENT_64 && lc.size >= LC_SEGMENT_64_SIZE as usize)
+        .find_map(|lc| {
+            let field = data.get(lc.offset..lc.offset + LC_SEGMENT_64_SIZE as usize)?;
+            let u64_at = |at: usize| u64::from_le_bytes(field[at..at + 8].try_into().expect("8"));
+            let u32_at = |at: usize| u32::from_le_bytes(field[at..at + 4].try_into().expect("4"));
+            let (vmaddr, vmsize) = (u64_at(24), u64_at(32));
+            (vmaddr.checked_add(vmsize) == Some(ctx.linkedit_vmaddr)).then(|| {
+                // The name is 16 bytes of the file: only what can be printed is said.
+                let name: String = field[8..24]
+                    .iter()
+                    .take_while(|&&b| b != 0)
+                    .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
+                    .collect();
+                (name, u32_at(60) & VM_PROT_WRITE != 0)
+            })
+        });
+    match in_front {
+        None => "no segment of the file ends where __LINKEDIT begins".to_string(),
+        Some((name, false)) => {
+            format!(
+                "the segment in front of __LINKEDIT ({name}) is not one the program may write to"
+            )
+        }
+        Some((name, true)) => format!(
+            "the segment in front of __LINKEDIT ({name}) is read-only once the loader has put \
+             the addresses in"
+        ),
+    }
+}
+
 /// Align a value up to the given alignment.
 fn align_up(val: u64, align: u64) -> u64 {
     (val + align - 1) & !(align - 1)
@@ -1691,21 +1727,30 @@ fn patch_macho(
     // Step 2: Verify the new load commands fit before the first section. They are written
     // over the free space after the existing commands; if it is too small they would
     // overwrite the start of __text.
-    let no_room = || {
+    // (`why` is a sentence more: what keeps a file that has the room for one command from
+    // getting by with one.)
+    let no_room = |why: &str| {
         anyhow::anyhow!(
             "insufficient load command space: {} bytes available in the header, {} needed for \
-             the new segment load commands and the one of the code signature.\n\
+             the new segment load commands and the one of the code signature.{}\n\
              Rebuild the binary with -headerpad_max_install_names (or -headerpad <bytes>)",
             reachable,
             lc_needed,
+            why,
         )
     };
     if available_lc_space < wanted {
-        return Err(no_room());
+        return Err(no_room(""));
     }
     // (Where its command lies is known only now: the commands have moved together.)
     let host = if one_command {
-        Some(data_host(&data, ctx, ncmds).ok_or_else(no_room)?)
+        Some(data_host(&data, ctx, ncmds).ok_or_else(|| {
+            no_room(&format!(
+                " {wanted} bytes would do, with the page of data of the new code as the end \
+                 of a segment of the file, but {}.",
+                no_data_host(&data, ctx, ncmds)
+            ))
+        })?)
     } else {
         None
     };
@@ -1798,7 +1843,11 @@ fn patch_macho(
     // switches of hooks that are on from the start are not: such a rewrite needs the
     // command that the header has no room for.)
     if layout.data_host.is_some() && segment_data.iter().any(|&byte| byte != 0) {
-        return Err(no_room());
+        return Err(no_room(&format!(
+            " {wanted} bytes would do for a rewrite whose page of data begins as zeros, and \
+             the one of this rewrite does not: a hook that is on from the start has its \
+             switch there."
+        )));
     }
 
     // Step 10: Patch code sites (basic blocks, hooks, persistent, heap san).
