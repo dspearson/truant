@@ -368,6 +368,70 @@ fn a_rewriter_that_writes_no_file_is_a_finding() {
 
 /// What tells the check to make programs for Windows.
 #[cfg(target_os = "linux")]
+/// A Mach-O file whose header has no room is refused, and that is a known limit: such a
+/// build is counted and no failure. The refusals come in kinds (less room than one load
+/// command needs; the room for one, and no segment that can take the page of data), and
+/// the check says at its end how often each kind came.
+#[test]
+fn the_kinds_of_refusal_for_room_are_counted_at_the_end() {
+    if !require_tools(&TOOLS) {
+        return;
+    }
+    const HEAD: &str = "Error: patching failed: insufficient load command space: ";
+    const NEEDED: &str = "160 needed for the new segment load commands and the one of the \
+                          code signature.";
+    const REASON: &str = "the segment in front of __LINKEDIT (__DATA_CONST) is read-only once \
+                          the loader has put the addresses in";
+    let dir = test_dir();
+    for (name, said, kind) in [
+        (
+            "short",
+            format!("{HEAD}72 bytes available in the header, {NEEDED}"),
+            "72 bytes available in the header, 160 needed".to_string(),
+        ),
+        (
+            "no-segment",
+            format!(
+                "{HEAD}88 bytes available in the header, {NEEDED} 88 bytes would do, with the \
+                 page of data of the new code as the end of a segment of the file, but {REASON}."
+            ),
+            format!("88 bytes available in the header, 160 needed, but {REASON}"),
+        ),
+    ] {
+        let refuses = stand_in(
+            dir.path(),
+            name,
+            &format!("echo '{said}' >&2\necho 'Rebuild the binary' >&2\nexit 1"),
+        );
+        let (status, lines) =
+            differential(&refuses, 1, 2, &dir.path().join(format!("{name}-kept")));
+        let text = lines.join("\n");
+        let refused = counted(&lines, "NO-ROOM");
+        if refused == 0 && counted(&lines, "SKIP") > 0 {
+            eprintln!("SKIP: none of the builds of the sample links here:\n{text}");
+            return;
+        }
+        // No failure, no line for a single build, and one line for the kind.
+        assert_eq!(status, Some(0), "{name}: {text}");
+        assert!(refused > 0, "{name}: {text}");
+        assert!(
+            lines.contains(&format!("NOTE no room ({refused} times): {kind}")),
+            "{name}: {text}"
+        );
+        assert_eq!(
+            lines.iter().filter(|line| line.contains("no room")).count(),
+            1,
+            "{name}: {text}"
+        );
+        // (The last line is the one of the counts.)
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("NO-ROOM ")).count(),
+            1,
+            "{name}: {text}"
+        );
+    }
+}
+
 fn windows() -> Vec<(&'static str, String)> {
     vec![("DIFF_PE", "1".to_string())]
 }

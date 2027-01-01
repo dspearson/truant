@@ -36,7 +36,8 @@ One line for every build that is not as it should be, and one line of counts at 
   GENERATOR     the original itself does not end as a program of this kind should
   SKIP          this compiler does not build the program this way here
   NO-ROOM       counted only: the header of this Mach-O file has no room for the load
-                commands that a rewrite adds, and the rewrite says so (a known limit)
+                commands that a rewrite adds, and the rewrite says so (a known limit); a
+                line NOTE at the end says how often each kind of refusal came
   OK, OK-HOOKED counted only
 The exit status is 1 when there was a MISMATCH, a REWRITE-FAIL or a GENERATOR line."""
 import os, platform, random, re, shutil, subprocess, sys
@@ -519,7 +520,9 @@ def one(seed):
         if status != 0:
             room = re.search(r"insufficient load command space: (\d+ bytes available in the header, \d+ needed)", said)
             if room:
-                results.append((name, "NO-ROOM", f"{what}: {room.group(1)}"))
+                # (What the refusal says of a file that has the room for one command.)
+                why = re.search(r", but ([^.\n]*)\.", said)
+                results.append((name, "NO-ROOM", room.group(1) + (f", but {why.group(1)}" if why else "")))
                 forget(d)
                 continue
             keep_rewrite(d, [exe, "-o", cov, "--no-forkserver"], status, said)
@@ -549,10 +552,15 @@ def one(seed):
 
 if __name__ == "__main__":
     counts = Counter()
+    rooms = Counter()
     for seed in range(FIRST, FIRST + COUNT):
         for name, verdict, detail in one(seed):
             counts[verdict] += 1
-            if not verdict.startswith("OK") and verdict != "NO-ROOM":
+            if verdict == "NO-ROOM":
+                rooms[detail] += 1
+            elif not verdict.startswith("OK"):
                 print(f"{verdict} {name}: {detail}", flush=True)
+    for detail, times in sorted(rooms.items()):
+        print(f"NOTE no room ({times} times): {detail}", flush=True)
     print(" ".join(f"{k} {v}" for k, v in sorted(counts.items())))
     sys.exit(1 if counts["MISMATCH"] or counts["REWRITE-FAIL"] or counts["GENERATOR"] else 0)
