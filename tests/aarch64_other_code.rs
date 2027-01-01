@@ -1,12 +1,15 @@
 //! AArch64: code in a section besides `.text`.
 //!
-//! A block that starts with `ADRP` displaces two instructions: the `ADRP` computes a page
-//! address that the next instruction consumes, so the pair moves to the trampoline as a
-//! unit and a NOP takes the place of the second one. That is only right while nothing
+//! A block that starts with `ADRP` once displaced two instructions: the `ADRP` computes a
+//! page address that the next instruction consumes, so the pair moved to the trampoline as
+//! a unit and a NOP took the place of the second one. That is only right while nothing
 //! branches to the second instruction. The branches of the text itself were looked at;
 //! those of code in other sections were not. BOLT puts the cold parts of functions into
 //! `.text.cold`, and such a part branches back into the middle of the part it was split
 //! from: when it came back to the instruction behind an `ADRP`, it found the NOP.
+//!
+//! Now an `ADRP` is displaced alone, like every other instruction (see
+//! `aarch64_one_instruction`), whatever branches to the instruction behind it.
 //!
 //! Static-only: the rewritten file is read, not run (`other_code_sections_e2e` runs the
 //! same layout, built by a compiler, on an AArch64 machine).
@@ -106,16 +109,22 @@ fn split_text(elf: &[u8], hot_words: usize) -> Vec<u8> {
     out
 }
 
+/// The file for a function whose cold part ends with `last`: its hot part is `.text`, its
+/// cold part a section of its own.
+fn split_file(last: u32) -> Vec<u8> {
+    let whole = build_elf(
+        &words(&function(last)),
+        TEXT_VA,
+        &[Sym::func("classify", TEXT_VA, HOT_WORDS as u64 * 4)],
+    );
+    split_text(&whole, HOT_WORDS)
+}
+
 /// The split file for a function whose cold part ends with `last`, rewritten: the words
 /// of the hot part and of the cold part as they are afterwards.
 fn rewritten(last: u32) -> (Vec<u32>, Vec<u32>) {
     let program = function(last);
-    let whole = build_elf(
-        &words(&program),
-        TEXT_VA,
-        &[Sym::func("classify", TEXT_VA, HOT_WORDS as u64 * 4)],
-    );
-    let split = split_text(&whole, HOT_WORDS);
+    let split = split_file(last);
     // The file is what the test says it is: two sections of code.
     let elf = goblin::elf::Elf::parse(&split).expect("the split file parses");
     let code: Vec<(&str, u64)> = elf
@@ -167,12 +176,44 @@ fn the_instruction_behind_an_adrp_stays_when_another_section_branches_to_it() {
     assert_eq!(cold, [ADRP_X1, MOVZ_W0_41, b(8, 3)]);
 }
 
-/// The same function with a cold part that does not come back: the pair moves as a unit,
-/// as it did before. (That the test above passes for the right reason.)
+/// The same function with a cold part that does not come back: the instruction behind
+/// the `ADRP` stays all the same. Nothing that this file says branches to it, and that is
+/// no reason to move it: a file does not say everything that enters its code.
 #[test]
-fn the_pair_still_moves_as_a_unit_when_nothing_branches_into_it() {
+fn the_instruction_behind_an_adrp_stays_when_nothing_is_seen_to_branch_to_it() {
     let (hot, cold) = rewritten(RET);
     assert!(is_branch(hot[2]), "{hot:08x?}");
-    assert_eq!(hot[3], NOP, "{hot:08x?}");
+    assert_eq!(hot[3], LDR_W1_X1_16, "{hot:08x?}");
     assert_eq!(cold, [ADRP_X1, MOVZ_W0_41, RET]);
+}
+
+/// What the rewrite says of the other section: how much code it is, and that it is not
+/// instrumented. Where that code comes into the text is nothing a patch of one instruction
+/// has to keep clear of, so nothing is said of it (on x86 the line ends with the number of
+/// such places).
+#[test]
+fn the_other_section_is_named_without_a_word_on_where_it_comes_in() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = dir.path().join("split");
+    std::fs::write(&input, split_file(b(8, 3))).expect("write input");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_truant"))
+        .arg(&input)
+        .arg("-o")
+        .arg(dir.path().join("split.cov"))
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run truant");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    let line = said
+        .lines()
+        .find(|line| line.contains("other sections than .text"))
+        .unwrap_or_else(|| panic!("no line on the other section:\n{said}"));
+    assert!(
+        line.ends_with(
+            "12 bytes of code are in other sections than .text (24 bytes): text (12 bytes). \
+             That code is not instrumented and reports no coverage"
+        ),
+        "{line}"
+    );
 }

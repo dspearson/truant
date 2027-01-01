@@ -1,8 +1,9 @@
 //! Tracing probes (SDT, the notes of `.note.stapsdt`) in AArch64 code. A probe is a NOP
 //! that a tracer puts a breakpoint over, and the breakpoint is only seen when the NOP is
-//! run. A patch at an ADRP displaces the instruction behind it as well and leaves padding
-//! in its place: a probe there would never be seen again. `tracing_probe_e2e` runs a
-//! program with such a probe.
+//! run. A patch at an ADRP once displaced the instruction behind it as well and left
+//! padding in its place: a probe there would never have been seen again. A patch is one
+//! instruction now, with or without a probe behind it. `tracing_probe_e2e` runs a program
+//! with such a probe.
 //!
 //! Static-only: the rewritten files are decoded with capstone.
 #![cfg(feature = "aarch64")]
@@ -75,8 +76,9 @@ fn a_probe_is_not_displaced_together_with_the_adrp_in_front_of_it() {
     assert_eq!(returns_to(&out), Some(TEXT_VA + 4));
     assert_eq!(read_va(&out, TEXT_VA + 4, 4), words(&[NOP]));
 
-    // Without the note the two are displaced as one, and the NOP is run in the trampoline.
+    // And so it does without the note: what is behind an ADRP stays where it is.
     let plain = file_with_a_probe(".note.other");
     let (_, out) = rewrite_bytes(&plain, |_| {}).expect("rewrite");
-    assert_eq!(returns_to(&out), Some(TEXT_VA + 8));
+    assert_eq!(returns_to(&out), Some(TEXT_VA + 4));
+    assert_eq!(read_va(&out, TEXT_VA + 4, 4), words(&[NOP]));
 }

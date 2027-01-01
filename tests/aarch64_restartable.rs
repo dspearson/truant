@@ -135,7 +135,7 @@ fn a_restartable_sequence_and_what_belongs_to_it_stay_as_they_are() {
 
 #[test]
 fn the_instruction_that_announces_a_sequence_is_not_displaced() {
-    // A patch at an ADRP displaces the instruction behind it as well. In front of a
+    // A patch at an ADRP once displaced the instruction behind it as well. In front of a
     // sequence that is the one that announces it.
     let elf = file_with_a_sequence(ADRP_X3, "__rseq_cs");
     let (_, out) = rewrite_bytes(&elf, |_| {}).expect("rewrite");
@@ -146,9 +146,10 @@ fn the_instruction_that_announces_a_sequence_is_not_displaced() {
     let plain = file_with_a_sequence(ADRP_X3, ".data");
     let (_, out) = rewrite_bytes(&plain, |_| {}).expect("rewrite");
     assert!(patched(&out, F), "the function start is not instrumented");
-    assert_ne!(
+    // Where there is no sequence, the instruction behind the ADRP stays as well.
+    assert_eq!(
         read_va(&out, F + 4, 4),
         read_va(&plain, F + 4, 4),
-        "the instruction behind the ADRP was expected to go with it"
+        "the instruction behind the ADRP went with it"
     );
 }

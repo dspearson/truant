@@ -170,7 +170,7 @@ fn analysis_goes_on_after_a_word_capstone_does_not_know() {
 
 #[test]
 fn adrp_before_data_is_not_paired_with_a_data_word() {
-    // An `adrp` is displaced together with the instruction after it (the pair is
+    // An `adrp` was once displaced together with the instruction after it (the pair was
     // relocated as a unit). When that next word is data, it must stay where it is.
     //
     //   f: 0x401000  adrp x0, <page>

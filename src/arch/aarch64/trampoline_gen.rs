@@ -326,9 +326,11 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
             code.extend_from_slice(&asm::encode_nop());
         }
 
-        if block.displaced_len == 4 {
-            let bytes = &block.displaced_bytes;
-            let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if let (4, Some(bytes)) = (
+            block.displaced_len,
+            block.displaced_bytes.first_chunk::<4>(),
+        ) {
+            let raw = u32::from_le_bytes(*bytes);
             let displaced_insn_va = trampoline_va + code.len() as u64;
 
             if let Some(call) = decode_call(raw, block.va) {
@@ -373,59 +375,15 @@ impl TrampolineGenerator for AArch64TrampolineGenerator {
             } else {
                 code.extend_from_slice(bytes);
             }
-        } else if block.displaced_len == 8 {
-            // Two-instruction displacement (typically ADRP+ADD/LDR/STR pair).
-            // Relocate each instruction independently.
-            // NB: capture base offset BEFORE loop — code.len() grows as we emit.
-            let pair_base_va = trampoline_va + code.len() as u64;
-            for i in 0..2 {
-                let offset = i * 4;
-                let insn_bytes = &block.displaced_bytes[offset..offset + 4];
-                let raw = u32::from_le_bytes([
-                    insn_bytes[0],
-                    insn_bytes[1],
-                    insn_bytes[2],
-                    insn_bytes[3],
-                ]);
-                let original_insn_va = block.va + offset as u64;
-                let displaced_insn_va = pair_base_va + offset as u64;
-
-                if let Some(call) = decode_call(raw, original_insn_va) {
-                    // Only the last instruction of a window can be a call: nothing after
-                    // it would run.
-                    if i != 1 {
-                        return Err(anyhow::anyhow!(
-                            "call in the middle of the displaced pair at 0x{:x}",
-                            block.va
-                        ));
-                    }
-                    let call_va = trampoline_va + code.len() as u64;
-                    emit_call_as_jump(&mut code, call, original_insn_va, call_va)?;
-                } else if is_pc_relative(raw) {
-                    match relocate_pc_relative(raw, original_insn_va, displaced_insn_va) {
-                        Ok(relocated) => {
-                            code.extend_from_slice(&relocated.to_le_bytes());
-                        }
-                        Err(e) => {
-                            return Err(anyhow::anyhow!(
-                                "PC-relative relocation failed for instruction {} of pair at 0x{:x}: {e}",
-                                i,
-                                block.va
-                            ));
-                        }
-                    }
-                } else {
-                    code.extend_from_slice(insn_bytes);
-                }
-            }
         } else {
-            // Unexpected length — copy raw bytes as fallback.
-            tracing::warn!(
-                "AArch64: unexpected displaced_len={} for block at 0x{:x}",
+            // One instruction is what a patch takes the place of (see the block finder):
+            // anything else is not put into a trampoline as it stands.
+            anyhow::bail!(
+                "a patch takes the place of one instruction on AArch64, not of {} bytes \
+                 (block at 0x{:x})",
                 block.displaced_len,
                 block.va
             );
-            code.extend_from_slice(&block.displaced_bytes);
         }
 
         // ── Branch back to original code ─────────────────────────────────
@@ -1712,6 +1670,65 @@ mod tests {
         let rewritten_bne = rewrite_branch_to_island(bne, 8);
         assert_eq!(rewritten_bne & 0xF, 0x1, "B.NE condition code preserved");
         assert_eq!((rewritten_bne >> 5) & 0x7_FFFF, 2, "B.NE offset = +2 insns");
+    }
+
+    /// A patch takes the place of one instruction. Two words were once moved as one where
+    /// the first was an `adrp`; whatever came into the code at the second found padding.
+    #[test]
+    fn a_window_of_more_than_one_instruction_is_refused() {
+        let adrp_x0 = 0x9000_0000u32;
+        let add_x0_x0_16 = 0x9100_4000u32;
+        let generator = AArch64TrampolineGenerator::new();
+        let block = |words: &[u32], displaced_len: usize| BasicBlock {
+            va: 0x1000,
+            file_offset: 0x1000,
+            displaced_len,
+            displaced_bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            block_id: 42,
+        };
+        let said = generator
+            .generate_trampoline(0x80000, 0x82000, &block(&[adrp_x0, add_x0_x0_16], 8))
+            .expect_err("two instructions in one window")
+            .to_string();
+        assert!(said.contains("one instruction"), "{said}");
+        assert!(said.contains("8 bytes"), "{said}");
+        assert!(said.contains("0x1000"), "{said}");
+        // A window that says four bytes and has fewer is none either.
+        let mut short = block(&[adrp_x0], 4);
+        short.displaced_bytes.truncate(3);
+        assert!(
+            generator
+                .generate_trampoline(0x80000, 0x82000, &short)
+                .is_err()
+        );
+        // The `adrp` alone is what a patch displaces: it is computed again for the place
+        // it runs at, and the page is the same.
+        let alone = generator
+            .generate_trampoline(0x80000, 0x82000, &block(&[adrp_x0], 4))
+            .expect("one instruction");
+        let words: Vec<u32> = alone
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        let back = words.len() - 1;
+        let moved = words[back - 1];
+        assert_eq!(moved & 0x9F00_001F, 0x9000_0000, "adrp x0: {moved:#010x}");
+        let pages = (((moved >> 5) & 0x7_FFFF) << 2 | (moved >> 29) & 3) as i64;
+        let pages = (pages << 43) >> 43;
+        let at = 0x80000 + 4 * (back as i64 - 1);
+        assert_eq!(
+            (at & !0xFFF) + (pages << 12),
+            0x1000,
+            "the page of the block"
+        );
+        // And the trampoline comes back to the word behind the `adrp`.
+        let b = words[back];
+        assert_eq!(b & 0xFC00_0000, 0x1400_0000, "{b:#010x}");
+        let distance = ((b & 0x03FF_FFFF) as i64) << 38 >> 36;
+        assert_eq!(0x80000 + 4 * back as i64 + distance, 0x1004);
     }
 
     #[test]

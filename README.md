@@ -746,8 +746,8 @@ Things to know:
 - Tracing probes (SDT, USDT) stay usable. A probe is a NOP in the code and a note in
   `.note.stapsdt` that says where it is; `perf`, bpftrace and SystemTap put a breakpoint over
   the NOP while the program is traced. No coverage patch reaches over a probe: on x86-64 a
-  block ends in front of one, and on AArch64 a patch at an ADRP does not take a probe behind
-  it along. A hook or a persistent address whose patch covers a probe is not refused (the
+  block ends in front of one, and on AArch64 a patch is one instruction. A hook or a
+  persistent address whose patch covers a probe is not refused (the
   first five bytes of `pthread_cond_broadcast` of glibc do): the rewrite warns, and that
   probe must not be traced in the rewritten file. (On the system this was tried on, 121 of
   the 1,936 probes in 93 files lay in the address of a patch before, in 87 of the files: four
@@ -892,6 +892,20 @@ Things to know:
   and a tenth of the blocks of the programs this was measured on: 8% in git, cargo and the
   library of Node, 5% in python3, 10% in the C library. Most of them are two to four bytes
   long. The rewrite says how many there are and how long.
+- On AArch64 a patch takes the place of one instruction, whatever the instruction is, and
+  every other word of the code stays where it was. So nothing that comes into the code can
+  find a patch in its way, known to the rewrite or not: the case of a `switch` (no jump table
+  is read on AArch64), a label whose address the program keeps, a return address, the code
+  of another section. An `adrp` was the one exception at first: it went to the trampoline
+  together with the instruction behind it, which uses its page address, and padding took the
+  place of that one. That needed a rule for everything that may stand or arrive behind an
+  `adrp` (a word of data, a literal, a trap, a tracing probe, the start of a restartable
+  sequence, a branch from another section), and the rules did not know of jump tables. A
+  program for macOS (clang `-Oz`, one of a hundred programs that a run of the CI made at
+  random) had a `switch` with a case that begins right behind an `adrp`: the compiler had the
+  page address in a register on that path already. The case ran the padding where its load
+  had been, and the program went to its end with another sum and another exit status,
+  without a crash. An `adrp` is displaced alone now, computed again for the place it runs at.
 - An instruction that only traps stays where it is, and what stands behind it is code only as
   far as something is known to lead there (x86 and x86-64, in ELF, PE and Mach-O files).
   `ud2`, `int3`, `hlt` and their like (`ud0`, `ud1`, `int1`, `into`, and a software interrupt
@@ -918,10 +932,9 @@ Things to know:
   instruction of the patch does: the `ud2` at the end of a straight line of code is such a
   one, the padding behind a function that is shorter than the patch is not.
   In AArch64 code the words that only trap are `brk`, `hlt` and `udf`, and a patch is one
-  instruction there (two for an `adrp` and the instruction that uses its page address). A
-  block that begins with such a word gets no patch, the word is not taken along behind an
-  `adrp`, and a hook or the entry of persistent mode on one is refused. What stands behind
-  such a word needs no rule there: it begins a block only where a branch or a name says so.
+  instruction there. A block that begins with such a word gets no patch, and a hook or the
+  entry of persistent mode on one is refused. What stands behind such a word needs no rule
+  there: it begins a block only where a branch or a name says so.
   A test program with five such traps, each with a byte or two behind it that its handler
   reads, printed nothing and ended with status 3 after a rewrite, and with a hook that does
   nothing on one of the five functions as well; it prints its five results and the five
@@ -1488,7 +1501,7 @@ behind a pipe from being started.
 | `hook_align_e2e`, `hook_chain_e2e`, `hook_condition_e2e`, `hook_config_e2e`, `hook_preload_e2e`, `hook_return_e2e`, `hook_symbols_e2e`, `hook_vector_e2e`, `hook_regctx_header` | Hooks in detail: stack alignment, hooks that share a target, conditions, configuration checks, the companion library, return hooks (recursion, threads, every register as the function left it), symbol resolution, vector state, the C header |
 | `sanitiser_heap`, `sanitiser_sidecar`, `sanitiser_cli`, `sanitiser_targets` | The preload heap sanitiser and the sidecar sanitiser on Linux, what the command line prints, and the files a sanitiser option is refused for |
 | `macho_*`, `fat_e2e` | Mach-O by decoding and against synthetic files: load commands, linkedit data and chained fixups, block discovery, hooks, hostile headers, forkserver code, universal binaries |
-| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections, the words that only trap |
+| `aarch64_*` | The AArch64 generators by decoding and in the test interpreter (`tests/aarch64_common/emu.rs`), on any host: calls, data in the text, exclusive and restartable sequences, tracing probes, the cancellable system call of a C library, the trampoline table of libffi, init code, persistent mode, hooks, clang-built programs, the function-name filter, the reach of a branch, what Go code needs, the memory the analysis of a big text takes, code in other sections, the words that only trap, a `switch` whose case begins behind an `adrp` (a patch is one instruction) |
 | `trap_e2e` | A program that traps on purpose in five functions (`ud2`, `int3`, `hlt`), keeps a byte or two behind each trap that its handler reads, and goes on behind them: in one function the code decodes out of step from the byte on, in another the byte decodes as a `nop`. The same results and the same five bytes after the rewrite, linked three ways; a hook whose patch would carry such a trap off is refused, and one on the function that calls them works |
 | `data_in_function_e2e` | A function with a byte of data in it that the code jumps over: the patch that the sweep, out of step behind that byte, plans in the middle of an instruction is withdrawn, and the program computes what it computed |
 | `bisect_e2e` | `--bisect` on a program that prints a number made from its own code: the one patch that changes the number is found, the file that is left has that patch and no other, and with the block left out the program passes again; two patches that break it only together are both named, with blocks between them; of two patches that each break it one is named with the note that there is another, which a second search with the first left out finds; a program that fails with any patch is not blamed on one; a search with nothing to look for, without a working original, or over its own input says so; the original is put at the output as a new file (a second name of the input keeps the input) with the permissions of an output |

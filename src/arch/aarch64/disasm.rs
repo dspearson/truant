@@ -29,6 +29,9 @@ impl AArch64Disassembler {
 use crate::disasm::fnv_hash_u16;
 use crate::ranges::Ranges;
 
+/// What a patch takes the place of: one instruction.
+const PATCH_LEN: usize = 4;
+
 /// `Some(false)` for the name of a symbol that starts code (`$x`), `Some(true)` for one that
 /// starts data (`$d`), each optionally followed by `.` and a suffix; `None` for any other.
 fn mapping_symbol_kind(name: &str) -> Option<bool> {
@@ -322,49 +325,6 @@ fn branch_target(word: u32, va: u64) -> Option<u64> {
     Some(va.wrapping_add_signed(offset))
 }
 
-/// The addresses in the text that code in other sections of an ELF file branches to.
-///
-/// BOLT, and a link with `-z keep-text-section-prefix`, put the cold parts of functions
-/// into sections of their own, and those parts branch back into the middle of the
-/// functions they were split from. They are not instrumented, but where they enter the
-/// text matters: the instruction behind an `ADRP` must not be displaced with it when
-/// other code branches to it.
-///
-/// Every word of the other sections that is not declared data is read as an instruction.
-/// A word that only looks like a branch gives an address too many, which costs nothing
-/// but the pairing of one `ADRP`.
-fn entered_from_other_code(
-    file: &[u8],
-    other_code: &[crate::elf_targets::OtherCode],
-    text_va: u64,
-    text_end: u64,
-) -> BTreeSet<u64> {
-    let mut entered = BTreeSet::new();
-    for other in other_code {
-        let region = &other.region;
-        let Some(bytes) = file.get(region.file_offset..region.file_offset + region.size) else {
-            continue;
-        };
-        let data = data_ranges(
-            &elf_mapping_symbols(file, region.va, region.end()),
-            region.end(),
-        );
-        for (i, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            let va = region.va.wrapping_add(i as u64 * 4);
-            if data.overlaps(va, va.saturating_add(4)) {
-                continue;
-            }
-            if let Some(target) = branch_target(u32::from_le_bytes(*word), va)
-                && target >= text_va
-                && target < text_end
-            {
-                entered.insert(target);
-            }
-        }
-    }
-    entered
-}
-
 impl Disassembler for AArch64Disassembler {
     fn find_basic_blocks(
         &self,
@@ -444,10 +404,9 @@ impl Disassembler for AArch64Disassembler {
         // Is the word at `va` (partly) declared data?
         let is_data = |va: u64| data.overlaps(va, va.saturating_add(4));
 
-        // Code in other sections of an ELF file, and where it enters the text.
-        // And its restartable sequences (see `elf_targets::restartable_sequences`) and
-        // tracing probes (see `elf_targets::tracing_probes`).
-        let (other_code, restartable, probes, mut cancellable, relocated) =
+        // Code in other sections of an ELF file, and its restartable sequences (see
+        // `elf_targets::restartable_sequences`).
+        let (other_code, restartable, mut cancellable, relocated) =
             match ctx
                 .as_any()
                 .downcast_ref::<crate::elf_impl::context::ElfBinaryContext>()
@@ -466,10 +425,6 @@ impl Disassembler for AArch64Disassembler {
                         );
                         let restartable =
                             crate::elf_targets::restartable_sequences(&elf, binary_data);
-                        let probes: HashSet<u64> =
-                            crate::elf_targets::tracing_probes(&elf, binary_data)
-                                .into_iter()
-                                .collect();
                         let cancellable = crate::elf_targets::cancellable_syscalls(&elf);
                         let relocated = crate::elf_targets::relocated_by_the_loader(
                             &elf,
@@ -477,7 +432,7 @@ impl Disassembler for AArch64Disassembler {
                             text_va,
                             text_end,
                         );
-                        (other_code, restartable, probes, cancellable, relocated)
+                        (other_code, restartable, cancellable, relocated)
                     })
                     .unwrap_or_default(),
                 None => Default::default(),
@@ -507,8 +462,8 @@ impl Disassembler for AArch64Disassembler {
                 cancellable.len()
             );
         }
-        let entered = entered_from_other_code(binary_data, &other_code, text_va, text_end);
-        crate::disasm::report_other_code(&other_code, text_size, entered.len());
+        // Where that code comes into the text does not matter here: a patch is one word.
+        crate::disasm::report_other_code(&other_code, text_size, None);
 
         // Phase 1: Linear sweep to collect instructions and branch targets.
         let kinds = sweep_words(&cs, text_bytes)?;
@@ -793,56 +748,28 @@ impl Disassembler for AArch64Disassembler {
             // Whether a word has to stay where it is because it can fault on a nil pointer.
             let must_stay = |word: u32| faults_in_place.is_some_and(|known| may_fault(word, known));
 
-            // What is displaced when the patch goes to `va`, in bytes, and whether any of
-            // it has to stay for a fault. An ADRP is displaced together with the
-            // instruction after it (8 bytes): it computes a page address that the next
-            // instruction consumes, so the two are relocated as a unit. The second word
-            // has to be code of the same text: an ADRP at the end of a stretch of code is
-            // displaced alone, the data behind it stays where it is, and so does a word
-            // that only traps (`aarch64_only_traps`). It must not be a block
-            // start either (something branches to it independently), nor a place that
-            // code in another section branches to, nor an instruction that has to stay
-            // where it is: the one in front of a restartable sequence, and a tracing probe
-            // (a tracer writes a breakpoint over that NOP, which has to be run for the
-            // probe to be seen; behind a patch of two instructions it is not).
-            let window = |va: u64| -> (usize, bool) {
-                let raw = word_at(va).unwrap_or(0);
-                let next_va = va.saturating_add(4);
-                let is_adrp = (raw & 0x9F00_0000) == 0x9000_0000;
-                if is_adrp
-                    && next_va.saturating_add(4) <= text_end
-                    && !block_starts.contains(&next_va)
-                    && !entered.contains(&next_va)
-                    && !is_data(next_va)
-                    && !literals.contains(&next_va)
-                    && !is_not_code_word(next_va)
-                    && !exclusive.overlaps(next_va, next_va.saturating_add(1))
-                    && !probes.contains(&next_va)
-                    && let Some(next) = word_at(next_va)
-                    && !crate::disasm::aarch64_only_traps(next)
-                {
-                    // What is read through the page address the ADRP computed is a
-                    // variable of the program: no nil pointer there.
-                    let through_page = (next >> 5) & 31 == raw & 31;
-                    (8, must_stay(next) && !through_page)
-                } else {
-                    (4, must_stay(raw))
-                }
-            };
-
+            // A patch displaces one instruction, whatever it is: the branch that takes
+            // its place is one word long, and every other word of the text stays where
+            // it was. So a patch is right whatever comes into the code behind it, known
+            // to this sweep or not: the case of a `switch` (no jump table is read here),
+            // a label whose address the program keeps, a return address, the code of
+            // another section. An ADRP is no exception. (It once was: it went to the
+            // trampoline together with the instruction that uses its page address, and
+            // code that came in at that second instruction found padding there.)
+            //
             // The patch goes to the start of the block; where faults have to stay in
             // place, to the first instruction further in that cannot fault. Everything in
             // a block before its last instruction runs on to the next one.
             // A word that only traps stays where it is, for whatever handles the trap, and
             // nothing behind it runs when the block does: the block gets no patch then.
             let mut patch_va = block_va;
-            let displaced_len = loop {
-                if word_at(patch_va).is_some_and(crate::disasm::aarch64_only_traps) {
+            let found = loop {
+                let word = word_at(patch_va);
+                if word.is_some_and(crate::disasm::aarch64_only_traps) {
                     break Err(SkipReason::TrapInWindow);
                 }
-                let (len, stays) = window(patch_va);
-                if !stays {
-                    break Ok(len);
+                if !must_stay(word.unwrap_or(0)) {
+                    break Ok(());
                 }
                 patch_va += 4;
                 if patch_va >= block_end
@@ -855,21 +782,18 @@ impl Disassembler for AArch64Disassembler {
                     break Err(SkipReason::FaultInWindow);
                 }
             };
-            let displaced_len = match displaced_len {
-                Ok(len) => len,
-                Err(why) => {
-                    skipped.push((block_va, why));
-                    continue;
-                }
-            };
+            if let Err(why) = found {
+                skipped.push((block_va, why));
+                continue;
+            }
 
             let file_offset = text_offset + (patch_va - text_va) as usize;
-            let displaced_bytes = binary_data[file_offset..file_offset + displaced_len].to_vec();
+            let displaced_bytes = binary_data[file_offset..file_offset + PATCH_LEN].to_vec();
 
             blocks.push(BasicBlock {
                 va: patch_va,
                 file_offset: file_offset as u64,
-                displaced_len,
+                displaced_len: PATCH_LEN,
                 displaced_bytes,
                 block_id: fnv_hash_u16(patch_va),
             });

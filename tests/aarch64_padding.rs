@@ -1,10 +1,12 @@
 //! What fills the rest of a displaced window after the branch to the trampoline.
 //!
-//! A coverage block that starts with `ADRP` displaces two instructions (the pair is
-//! relocated as a unit), but the branch that replaces them is one instruction long. The
+//! A coverage block that starts with `ADRP` once displaced two instructions (the pair was
+//! relocated as a unit), while the branch that replaces them is one instruction long. The
 //! patch loops filled everything after the branch with `0x90`, the x86 NOP: on AArch64 that
 //! is a different instruction (`0x90909090` decodes as `adrp x16, ...`). The filler has to
-//! be an AArch64 NOP.
+//! be an AArch64 NOP, and the generator says so still. No window of AArch64 code is longer
+//! than its branch any more: an `ADRP` is displaced alone (see `aarch64_one_instruction`),
+//! and nothing is left to fill.
 //!
 //! Static-only: nothing AArch64 runs on the machine these tests are written on, so the
 //! rewritten file is decoded with capstone instead.
@@ -24,7 +26,7 @@ const MOVZ_W1_0: u32 = 0x5280_0001;
 /// A function that begins with an `ADRP` + `ADD` pair, then a second function.
 fn adrp_pair_binary() -> Vec<u8> {
     let text = words(&[
-        ADRP_X0_NEXT_PAGE, // 0x401000: block start, the pair is displaced as a unit
+        ADRP_X0_NEXT_PAGE, // 0x401000: block start, the `ADRP` is displaced
         ADD_X0_X0_16,      // 0x401004
         MOVZ_W1_0,         // 0x401008
         RET,               // 0x40100c
@@ -42,7 +44,7 @@ fn adrp_pair_binary() -> Vec<u8> {
 }
 
 #[test]
-fn displaced_adrp_pair_is_padded_with_an_aarch64_nop() {
+fn a_block_that_starts_with_an_adrp_leaves_no_padding() {
     let elf = adrp_pair_binary();
     let (result, out) = rewrite_bytes(&elf, |_| {}).expect("rewrite");
     assert!(
@@ -57,12 +59,11 @@ fn displaced_adrp_pair_is_padded_with_an_aarch64_nop() {
     assert!(tramp > TEXT_VA, "the trampoline lives in the added segment");
     assert_eq!(
         head[1].word,
-        0xD503_201F,
-        "the second word of the displaced pair must be an AArch64 NOP, got {:#010x} ({})",
+        ADD_X0_X0_16,
+        "the instruction behind the `ADRP` stays where it is, got {:#010x} ({})",
         head[1].word,
         head[1].text()
     );
-    assert_eq!(head[1].mnemonic, "nop");
 
     // The code after the pair is untouched.
     assert_eq!(

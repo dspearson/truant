@@ -664,7 +664,7 @@ pub fn find_basic_blocks(
         }
     }
     tracing::debug!("entry-point sources: {:?}", hints.stats);
-    report_other_code(&other_code, text_len, entered_from_other_code);
+    report_other_code(&other_code, text_len, Some(entered_from_other_code));
 
     result.facts = Some(CodeFacts {
         text_start: region.va,
@@ -724,11 +724,14 @@ pub(crate) fn report_trampoline_pages(pages: &[(u64, u64)]) {
 
 /// Say what code of the file is not instrumented because it is not in the text: a warning
 /// when it is a twentieth of the text or more, a note for a sliver (some programs keep a
-/// few hundred bytes in a section of their own).
+/// few hundred bytes in a section of their own). `entered` is the number of places where
+/// that code comes into the text, where a patch has to keep clear of them: on x86, whose
+/// patch can take the place of several instructions. A patch of one instruction (AArch64)
+/// has nothing to keep clear of.
 pub(crate) fn report_other_code(
     other_code: &[elf_targets::OtherCode],
     text_len: usize,
-    entered: usize,
+    entered: Option<usize>,
 ) {
     if other_code.is_empty() {
         return;
@@ -740,13 +743,14 @@ pub(crate) fn report_other_code(
         .collect::<Vec<_>>()
         .join(", ");
     let entered = match entered {
-        0 => "no place where it enters .text was found".to_string(),
-        1 => "the one place where it enters .text is left whole".to_string(),
-        n => format!("the {n} places where it enters .text are left whole"),
+        None => String::new(),
+        Some(0) => "; no place where it enters .text was found".to_string(),
+        Some(1) => "; the one place where it enters .text is left whole".to_string(),
+        Some(n) => format!("; the {n} places where it enters .text are left whole"),
     };
     let message = format!(
         "{bytes} bytes of code are in other sections than .text ({text_len} bytes): {sections}. \
-         That code is not instrumented and reports no coverage; {entered}"
+         That code is not instrumented and reports no coverage{entered}"
     );
     if bytes >= text_len / 20 {
         tracing::warn!("{message}");

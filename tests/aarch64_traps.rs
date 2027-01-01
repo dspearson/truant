@@ -99,8 +99,9 @@ fn an_undefined_word_at_the_start_of_a_block_is_not_displaced() {
     assert_ne!(word(&out, 0x10), NOP);
 }
 
-/// An `adrp` is displaced together with the instruction behind it, which uses the page
-/// address. A trap behind it is not that instruction: the `adrp` goes alone.
+/// An `adrp` was once displaced together with the instruction behind it, which uses the
+/// page address. A trap behind it is not that instruction: the `adrp` goes alone, as it
+/// does in front of everything else now.
 #[test]
 fn a_trap_is_not_displaced_as_the_second_word_behind_an_adrp() {
     let text = words(&[

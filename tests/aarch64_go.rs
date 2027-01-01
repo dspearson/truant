@@ -158,8 +158,8 @@ const FAULTS_STAY: [u64; 9] = [
     // 0x24: the load is all there is of that block, so it gets no patch
     0x28, // through sp
     0x30, // through sp
-    0x38, // adrp and the load through its page, as a pair
-    0x4c, // behind the adrp (whose partner can fault) and the load
+    0x38, // the adrp: the load through its page stays behind it
+    0x44, // the adrp again: the load behind it, which can fault, stays where it is
     0x58, // behind the store pair; the load pair goes through x29
 ];
 
